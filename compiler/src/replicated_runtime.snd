@@ -1,0 +1,1397 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// The replicated-mode runtime (RFC-0018). The compiler appends this file to every program built
+// with --replicas, after the rule checks, together with `rep_list_text()`, which returns the
+// --replicas list as a NUL-terminated string. The program reaches the network only through
+// rep_listen, rep_accept, rep_read, rep_write and rep_close: each one consumes the next entry of
+// the replicated log. The leader performs the real operation and appends its result; a follower
+// returns the recorded result and performs no output.
+//
+// Step 1 of the MVP: replica 0 is the fixed leader. Elections, persistence and the tie-break rule
+// come in later steps; the quorum test is already written for them.
+
+let REP_SYS_read = 0
+let REP_SYS_write = 1
+let REP_SYS_open = 2
+let REP_SYS_close = 3
+let REP_SYS_poll = 7
+let REP_SYS_fsync = 74
+let REP_SYS_ftruncate = 77
+let REP_SYS_rename = 82
+let REP_SYS_mmap = 9
+let REP_SYS_socket = 41
+let REP_SYS_accept = 43
+let REP_SYS_sendto = 44
+let REP_SYS_connect = 42
+let REP_SYS_bind = 49
+let REP_SYS_listen = 50
+let REP_SYS_setsockopt = 54
+let REP_SYS_fcntl = 72
+let REP_SYS_clock_gettime = 228
+let REP_SYS_exit = 60
+
+let REP_EAGAIN = 0 - 11
+let REP_EINPROGRESS = 0 - 115
+
+// Entry kinds. Kind 0 is a no-op that a leader appends; it is never consumed by the program.
+let REP_E_NOOP = 0
+let REP_E_ACCEPT = 1
+let REP_E_READ = 2
+let REP_E_WRITE = 3
+let REP_E_CLOSE = 4
+
+// Message types on the Raft wire.
+let REP_M_APPEND = 1
+let REP_M_APPEND_REPLY = 2
+let REP_M_VOTE_REQ = 3
+let REP_M_VOTE_REPLY = 4
+
+let REP_MAXENT = 65536
+let REP_DATA_SIZE = 67108864
+let REP_RBUF_SIZE = 262144
+let REP_SLOTS = 16
+let REP_CONNS = 16
+let REP_MAXPEERS = 16
+let REP_BATCH = 8
+let REP_HB_MS = 20
+let REP_RETRY_MS = 200
+let REP_MAXREAD = 4096
+
+// Words of the state block (REP_MEM), by index.
+let REP_F_ID = 0
+let REP_F_N = 1
+let REP_F_TERM = 2
+let REP_F_ROLE = 3
+let REP_F_COMMIT = 4
+let REP_F_LOGLEN = 5
+let REP_F_CURSOR = 6
+let REP_F_LIVE = 7
+let REP_F_LFD = 8
+let REP_F_PORT = 9
+let REP_F_RFD = 10
+let REP_F_HBDUE = 11
+let REP_F_SBLEN = 12
+let REP_F_BOOTED = 13
+let REP_F_DATAPOS = 14
+let REP_F_SELF_SLOT = 15
+let REP_F_ELDL = 16
+let REP_F_VOTED = 17
+let REP_F_VOTES = 18
+let REP_F_LOGBYTES = 19
+let REP_F_LOGFD = 20
+let REP_F_DIRLEN = 21
+let REP_F_LISTHASH = 23
+let REP_F_BINHASH = 24
+let REP_F_NAMEPOS = 22
+// Arrays inside the state block, indexed by replica id or by slot.
+let REP_A_NEXT = 64
+let REP_A_MATCH = 128
+let REP_A_IP = 192
+let REP_A_PORT = 256
+let REP_A_RETRY = 320
+let REP_A_CID = 400
+let REP_A_CFD = 432
+let REP_A_SLOT = 512
+let REP_A_SLOTS = 1024
+// Replica names: where each name's bytes start in REP_NAMES, its length, and whether the entry is a name.
+let REP_A_NAMEPOS = 2048
+let REP_A_NAMELEN = 2080
+let REP_A_ISNAME = 2112
+
+let mut REP_MEM = 0
+let mut REP_ENT = 0
+let mut REP_DATA = 0
+let mut REP_RBUF = 0
+let mut REP_SB = 0
+let mut REP_SCR = 0
+let mut REP_ENVBUF = 0
+let mut REP_LST = 0
+let mut REP_PP = 0
+let mut REP_DIR = 0
+let mut REP_PA = 0
+let mut REP_PB = 0
+let mut REP_HDR = 0
+let mut REP_OFFS = 0
+let mut REP_LOAD = 0
+let mut REP_NAMES = 0
+let mut REP_HOSTS = 0
+let mut REP_HP = 0
+
+// Room for /etc/hosts (read whole on each lookup).
+let REP_HOSTS_SIZE = 1048576
+
+// Room for the whole log file: the data region plus 48 bytes of record header per entry.
+let REP_LOAD_SIZE = 70254592
+
+fn rep_fatal(code: i64) {
+    syscall(REP_SYS_exit, code)
+}
+
+fn rep_get(i: i64) -> i64 {
+    *((REP_MEM + i * 8) as *i64)
+}
+
+fn rep_set(i: i64, v: i64) {
+    *((REP_MEM + i * 8) as *i64) = v
+}
+
+fn rep_map(size: i64) -> i64 {
+    // PROT_READ|PROT_WRITE = 3; MAP_PRIVATE|MAP_ANONYMOUS = 34; fd = -1; offset = 0.
+    let base = syscall(REP_SYS_mmap, 0, size, 3, 34, 0 - 1, 0)
+    if base < 0 { rep_fatal(70) }
+    base
+}
+
+fn rep_now_ms() -> i64 {
+    let ts: i64[2]
+    syscall(REP_SYS_clock_gettime, 1, ts)
+    ts[0] * 1000 + ts[1] / 1000000
+}
+
+// ---- log entries: five words each (kind, term, value, len, data address) -------------------
+
+fn rep_e_kind(i: i64) -> i64 { *((REP_ENT + i * 40) as *i64) }
+fn rep_e_term(i: i64) -> i64 { *((REP_ENT + i * 40 + 8) as *i64) }
+fn rep_e_value(i: i64) -> i64 { *((REP_ENT + i * 40 + 16) as *i64) }
+fn rep_e_len(i: i64) -> i64 { *((REP_ENT + i * 40 + 24) as *i64) }
+fn rep_e_data(i: i64) -> i64 { *((REP_ENT + i * 40 + 32) as *i64) }
+
+// Copies n bytes from src into the data region and returns their address there.
+fn rep_store(src: i64, n: i64) -> i64 {
+    let pos = rep_get(REP_F_DATAPOS)
+    if pos + n > REP_DATA_SIZE { rep_fatal(72) }
+    let p = REP_DATA + pos
+    let mut i = 0
+    for i < n {
+        *((p + i) as *u8) = *((src + i) as *u8)
+        i = i + 1
+    }
+    rep_set(REP_F_DATAPOS, pos + ((n + 7) / 8) * 8)
+    p
+}
+
+// Appends one entry in memory only (used when the log is loaded from disk).
+fn rep_append_mem(kind: i64, term: i64, value: i64, len: i64, src: i64) -> i64 {
+    let i = rep_get(REP_F_LOGLEN)
+    if i >= REP_MAXENT { rep_fatal(73) }
+    let mut d = 0
+    if len > 0 { d = rep_store(src, len) }
+    *((REP_ENT + i * 40) as *i64) = kind
+    *((REP_ENT + i * 40 + 8) as *i64) = term
+    *((REP_ENT + i * 40 + 16) as *i64) = value
+    *((REP_ENT + i * 40 + 24) as *i64) = len
+    *((REP_ENT + i * 40 + 32) as *i64) = d
+    rep_set(REP_F_LOGLEN, i + 1)
+    i
+}
+
+// Appends one entry and returns its index. The record reaches the disk, fsynced, before this returns:
+// a replica acknowledges an entry only after it has been appended here.
+fn rep_append(kind: i64, term: i64, value: i64, len: i64, src: i64) -> i64 {
+    let i = rep_append_mem(kind, term, value, len, src)
+    rep_persist(i, kind, term, value, len, src)
+    i
+}
+
+// ---- the log file: per record, an 8-byte body length, then kind, term, value, len, data -----
+
+fn rep_write_all(fd: i64, p: i64, n: i64) {
+    let mut done = 0
+    for done < n {
+        let r = syscall(REP_SYS_write, fd, p + done, n - done)
+        if r <= 0 { rep_fatal(78) }
+        done = done + r
+    }
+}
+
+// Reads until end of file (or cap bytes) and returns how many bytes were read.
+fn rep_read_all(fd: i64, p: i64, cap: i64) -> i64 {
+    let mut tot = 0
+    for tot < cap {
+        let r = syscall(REP_SYS_read, fd, p + tot, cap - tot)
+        if r == 0 { return tot }
+        if r < 0 && r != 0 - 4 { rep_fatal(80) }
+        if r > 0 { tot = tot + r }
+    }
+    tot
+}
+
+// A record on disk: an 8-byte length of the body that follows, then kind, term, value and len (32
+// bytes), the data (len bytes), and a checksum of everything from kind to the end of the data.
+// Recovery accepts a record only when its checksum matches.
+// A running checksum of the n bytes at p, continuing from h (a prime modulus keeps it small).
+fn rep_sum(p: i64, n: i64, h: i64) -> i64 {
+    let mut acc = h
+    let mut i = 0
+    for i < n {
+        acc = (acc * 31 + *((p + i) as *u8)) % 1000000007
+        i = i + 1
+    }
+    acc
+}
+
+// The same checksum over a NUL-terminated string.
+fn rep_hash_cstr(p: i64) -> i64 {
+    let mut acc = 7
+    let mut k = 0
+    for *((p + k) as *u8) != 0 {
+        acc = (acc * 31 + *((p + k) as *u8)) % 1000000007
+        k = k + 1
+    }
+    acc
+}
+
+// The checksum of this program's own binary, so a replica refuses the state of another program.
+fn rep_hash_self() -> i64 {
+    let s: string = "/proc/self/exe"
+    let fd = syscall(REP_SYS_open, s.utf8, 0, 0)
+    if fd < 0 { rep_fatal(82) }
+    let mut acc = 7
+    let mut k = 0
+    for k < 1000000 {
+        let r = syscall(REP_SYS_read, fd, REP_SCR, REP_MAXREAD)
+        if r == 0 {
+            syscall(REP_SYS_close, fd)
+            return acc
+        }
+        if r < 0 && r != 0 - 4 { rep_fatal(82) }
+        if r > 0 { acc = rep_sum(REP_SCR, r, acc) }
+        k = k + 1
+    }
+    acc
+}
+
+fn rep_persist(idx: i64, kind: i64, term: i64, value: i64, len: i64, src: i64) {
+    *((REP_HDR + 0) as *i64) = 40 + len
+    *((REP_HDR + 8) as *i64) = kind
+    *((REP_HDR + 16) as *i64) = term
+    *((REP_HDR + 24) as *i64) = value
+    *((REP_HDR + 32) as *i64) = len
+    let mut h = rep_sum(REP_HDR + 8, 32, 7)
+    if len > 0 { h = rep_sum(src, len, h) }
+    *((REP_HDR + 40) as *i64) = h
+    let fd = rep_get(REP_F_LOGFD)
+    *((REP_OFFS + idx * 8) as *i64) = rep_get(REP_F_LOGBYTES)
+    rep_write_all(fd, REP_HDR, 40)
+    if len > 0 { rep_write_all(fd, src, len) }
+    rep_write_all(fd, REP_HDR + 40, 8)
+    rep_set(REP_F_LOGBYTES, rep_get(REP_F_LOGBYTES) + 48 + len)
+    syscall(REP_SYS_fsync, fd)
+}
+
+// A conflicting suffix is dropped from memory and from the file.
+fn rep_truncate_log(idx: i64) {
+    rep_set(REP_F_LOGLEN, idx)
+    let off = *((REP_OFFS + idx * 8) as *i64)
+    rep_set(REP_F_LOGBYTES, off)
+    syscall(REP_SYS_ftruncate, rep_get(REP_F_LOGFD), off)
+    syscall(REP_SYS_fsync, rep_get(REP_F_LOGFD))
+}
+
+// Recovery: every complete record is loaded; the first incomplete or inconsistent record (a torn
+// tail from a crash mid-write) and everything after it is cut off the file.
+fn rep_load_log() {
+    let s: string = "/log"
+    rep_path(REP_PB, s.utf8, 4)
+    let fd = syscall(REP_SYS_open, REP_PB, 1090, 420)
+    if fd < 0 { rep_fatal(79) }
+    rep_set(REP_F_LOGFD, fd)
+    let total = rep_read_all(fd, REP_LOAD, REP_LOAD_SIZE)
+    let mut pos = 0
+    let mut go = 1
+    for go == 1 {
+        if pos + 8 > total { go = 0 }
+        if go == 1 {
+            let body = *((REP_LOAD + pos) as *i64)
+            if body < 40 || pos + 8 + body > total { go = 0 }
+            if go == 1 {
+                let rl = *((REP_LOAD + pos + 32) as *i64)
+                if rl != body - 40 { go = 0 }
+                if go == 1 {
+                    let mut h = rep_sum(REP_LOAD + pos + 8, 32, 7)
+                    if rl > 0 { h = rep_sum(REP_LOAD + pos + 40, rl, h) }
+                    if h != *((REP_LOAD + pos + 40 + rl) as *i64) { go = 0 }
+                }
+                if go == 1 {
+                    if rep_get(REP_F_LOGLEN) >= REP_MAXENT { rep_fatal(73) }
+                    *((REP_OFFS + rep_get(REP_F_LOGLEN) * 8) as *i64) = pos
+                    rep_append_mem(*((REP_LOAD + pos + 8) as *i64), *((REP_LOAD + pos + 16) as *i64), *((REP_LOAD + pos + 24) as *i64), rl, REP_LOAD + pos + 40)
+                    pos = pos + 8 + body
+                }
+            }
+        }
+    }
+    rep_set(REP_F_LOGBYTES, pos)
+    if pos < total { syscall(REP_SYS_ftruncate, fd, pos) }
+}
+
+// ---- the meta file: the term and the vote, written atomically (temporary file, fsync, rename) ----
+
+// Writes SOND_REPLICA_DIR/<name> from the directory and the name bytes, NUL-terminated.
+fn rep_path(buf: i64, name: i64, n: i64) {
+    let dl = rep_get(REP_F_DIRLEN)
+    let mut i = 0
+    for i < dl {
+        *((buf + i) as *u8) = *((REP_DIR + i) as *u8)
+        i = i + 1
+    }
+    let mut k = 0
+    for k < n {
+        *((buf + dl + k) as *u8) = *((name + k) as *u8)
+        k = k + 1
+    }
+    *((buf + dl + n) as *u8) = 0
+}
+
+// Must be called after the term or the vote changes, and before any reply that depends on them.
+fn rep_save_meta() {
+    let s1: string = "/meta.tmp"
+    let s2: string = "/meta"
+    rep_path(REP_PA, s1.utf8, 9)
+    rep_path(REP_PB, s2.utf8, 5)
+    let fd = syscall(REP_SYS_open, REP_PA, 577, 420)
+    if fd < 0 { rep_fatal(78) }
+    *((REP_HDR + 0) as *i64) = rep_get(REP_F_TERM)
+    *((REP_HDR + 8) as *i64) = rep_get(REP_F_VOTED)
+    *((REP_HDR + 16) as *i64) = rep_get(REP_F_LISTHASH)
+    *((REP_HDR + 24) as *i64) = rep_get(REP_F_BINHASH)
+    rep_write_all(fd, REP_HDR, 32)
+    syscall(REP_SYS_fsync, fd)
+    syscall(REP_SYS_close, fd)
+    if syscall(REP_SYS_rename, REP_PA, REP_PB) < 0 { rep_fatal(78) }
+    let dfd = syscall(REP_SYS_open, REP_DIR, 65536, 0)
+    if dfd >= 0 {
+        syscall(REP_SYS_fsync, dfd)
+        syscall(REP_SYS_close, dfd)
+    }
+}
+
+// The term and the vote, and the identity they were written under. A directory written by another
+// replica list or another program is refused (exit 81): its log would not be this cluster's.
+fn rep_load_meta() {
+    let s: string = "/meta"
+    rep_path(REP_PB, s.utf8, 5)
+    let fd = syscall(REP_SYS_open, REP_PB, 0, 0)
+    if fd < 0 { return }
+    let n = rep_read_all(fd, REP_HDR, 32)
+    syscall(REP_SYS_close, fd)
+    if n == 32 {
+        if *((REP_HDR + 16) as *i64) != rep_get(REP_F_LISTHASH) { rep_fatal(81) }
+        if *((REP_HDR + 24) as *i64) != rep_get(REP_F_BINHASH) { rep_fatal(81) }
+        rep_set(REP_F_TERM, *((REP_HDR + 0) as *i64))
+        rep_set(REP_F_VOTED, *((REP_HDR + 8) as *i64))
+    }
+}
+
+// The value of SOND_REPLICA_DIR, copied to REP_DIR and NUL-terminated. Without it the replica has
+// no disk and must not start.
+fn rep_env_dir() {
+    let key: string = "SOND_REPLICA_DIR="
+    let mut i = 0
+    let mut found = 0 - 1
+    for i < 16300 {
+        let mut k = 0
+        let mut same = 1
+        for k < 17 {
+            if *((REP_ENVBUF + i + k) as *u8) != *((key.utf8 + k) as *u8) { same = 0 }
+            k = k + 1
+        }
+        if same == 1 && found < 0 { found = i + 17 }
+        i = i + 1
+    }
+    if found < 0 { rep_fatal(77) }
+    let mut d = 0
+    let mut go = 1
+    for go == 1 {
+        let c = *((REP_ENVBUF + found + d) as *u8)
+        if c == 0 { go = 0 }
+        if c != 0 {
+            if d >= 4000 { rep_fatal(77) }
+            *((REP_DIR + d) as *u8) = c
+            d = d + 1
+        }
+    }
+    *((REP_DIR + d) as *u8) = 0
+    rep_set(REP_F_DIRLEN, d)
+}
+
+// ---- connections the program sees (conn ids are the index of their ACCEPT entry) ----------
+
+fn rep_conn_fd(cid: i64) -> i64 {
+    let mut k = 0
+    let mut fd = 0 - 1
+    for k < REP_CONNS {
+        if rep_get(REP_A_CID + k) == cid { fd = rep_get(REP_A_CFD + k) }
+        k = k + 1
+    }
+    fd
+}
+
+fn rep_conn_add(cid: i64, fd: i64) {
+    let mut k = 0
+    for k < REP_CONNS {
+        if rep_get(REP_A_CID + k) == 0 - 1 {
+            rep_set(REP_A_CID + k, cid)
+            rep_set(REP_A_CFD + k, fd)
+            return
+        }
+        k = k + 1
+    }
+    rep_fatal(74)
+}
+
+fn rep_conn_close(cid: i64) {
+    let mut k = 0
+    for k < REP_CONNS {
+        if rep_get(REP_A_CID + k) == cid {
+            syscall(REP_SYS_close, rep_get(REP_A_CFD + k))
+            rep_set(REP_A_CID + k, 0 - 1)
+            rep_set(REP_A_CFD + k, 0 - 1)
+        }
+        k = k + 1
+    }
+}
+
+// ---- sockets -----------------------------------------------------------------------------
+
+fn rep_nonblock(fd: i64) {
+    let fl = syscall(REP_SYS_fcntl, fd, 3, 0)
+    syscall(REP_SYS_fcntl, fd, 4, fl | 2048)
+}
+
+// sockaddr_in for IPv4: family 2, port in network order, the address as a little-endian word.
+fn rep_addr_set(sa: i64[2], ip_le: i64, port: i64) {
+    let hi = port / 256
+    let lo = port % 256
+    sa[0] = 2 + hi * 65536 + lo * 16777216 + ip_le * 4294967296
+    sa[1] = 0
+}
+
+// A listening TCP socket on INADDR_ANY:port, or -1.
+fn rep_listen_on(port: i64) -> i64 {
+    let fd = syscall(REP_SYS_socket, 2, 1, 0)
+    if fd < 0 { return 0 - 1 }
+    let one: i64[1]
+    one[0] = 1
+    syscall(REP_SYS_setsockopt, fd, 1, 2, one, 4)
+    let sa: i64[2]
+    rep_addr_set(sa, 0, port)
+    if syscall(REP_SYS_bind, fd, sa, 16) < 0 {
+        syscall(REP_SYS_close, fd)
+        return 0 - 1
+    }
+    if syscall(REP_SYS_listen, fd, 16) < 0 {
+        syscall(REP_SYS_close, fd)
+        return 0 - 1
+    }
+    rep_nonblock(fd)
+    fd
+}
+
+// ---- raft connections: slots of four words (fd, peer, rlen, state) -----------------------
+
+fn rep_slot_fd(s: i64) -> i64 { rep_get(REP_A_SLOTS + s * 4) }
+fn rep_slot_peer(s: i64) -> i64 { rep_get(REP_A_SLOTS + s * 4 + 1) }
+fn rep_slot_rlen(s: i64) -> i64 { rep_get(REP_A_SLOTS + s * 4 + 2) }
+fn rep_slot_state(s: i64) -> i64 { rep_get(REP_A_SLOTS + s * 4 + 3) }
+
+fn rep_slot_add(fd: i64, peer: i64, state: i64) -> i64 {
+    let mut s = 0
+    for s < REP_SLOTS {
+        if rep_slot_fd(s) < 0 {
+            rep_set(REP_A_SLOTS + s * 4, fd)
+            rep_set(REP_A_SLOTS + s * 4 + 1, peer)
+            rep_set(REP_A_SLOTS + s * 4 + 2, 0)
+            rep_set(REP_A_SLOTS + s * 4 + 3, state)
+            return s
+        }
+        s = s + 1
+    }
+    syscall(REP_SYS_close, fd)
+    0 - 1
+}
+
+fn rep_slot_close(s: i64) {
+    let fd = rep_slot_fd(s)
+    if fd >= 0 { syscall(REP_SYS_close, fd) }
+    rep_set(REP_A_SLOTS + s * 4, 0 - 1)
+    rep_set(REP_A_SLOTS + s * 4 + 2, 0)
+    let peer = rep_slot_peer(s)
+    if peer >= 0 { rep_set(REP_A_RETRY + peer, rep_now_ms() + REP_RETRY_MS) }
+}
+
+// The connected outgoing slot to peer j, or -1.
+fn rep_out_slot(j: i64) -> i64 {
+    let mut s = 0
+    let mut found = 0 - 1
+    for s < REP_SLOTS {
+        if rep_slot_fd(s) >= 0 && rep_slot_peer(s) == j { found = s }
+        s = s + 1
+    }
+    found
+}
+
+fn rep_connect(j: i64) {
+    if rep_get(REP_A_ISNAME + j) == 1 {
+        let ip = rep_hosts_lookup(j)
+        if ip < 0 {
+            rep_set(REP_A_RETRY + j, rep_now_ms() + REP_RETRY_MS)
+            return
+        }
+        rep_set(REP_A_IP + j, ip)
+    }
+    let fd = syscall(REP_SYS_socket, 2, 1, 0)
+    if fd < 0 {
+        rep_set(REP_A_RETRY + j, rep_now_ms() + REP_RETRY_MS)
+        return
+    }
+    rep_nonblock(fd)
+    let sa: i64[2]
+    rep_addr_set(sa, rep_get(REP_A_IP + j), rep_get(REP_A_PORT + j))
+    let r = syscall(REP_SYS_connect, fd, sa, 16)
+    if r < 0 && r != REP_EINPROGRESS {
+        syscall(REP_SYS_close, fd)
+        rep_set(REP_A_RETRY + j, rep_now_ms() + REP_RETRY_MS)
+        return
+    }
+    let mut state = 1
+    if r == 0 { state = 2 }
+    rep_slot_add(fd, j, state)
+}
+
+// ---- wire frames: a length word, then words and raw bytes ---------------------------------
+
+fn rep_sb_begin() {
+    rep_set(REP_F_SBLEN, 8)
+}
+
+fn rep_sb_w(v: i64) {
+    let p = rep_get(REP_F_SBLEN)
+    *((REP_SB + p) as *i64) = v
+    rep_set(REP_F_SBLEN, p + 8)
+}
+
+fn rep_sb_bytes(src: i64, n: i64) {
+    let p = rep_get(REP_F_SBLEN)
+    let mut i = 0
+    for i < n {
+        *((REP_SB + p + i) as *u8) = *((src + i) as *u8)
+        i = i + 1
+    }
+    rep_set(REP_F_SBLEN, p + n)
+}
+
+// Sends the frame on slot s. A short write breaks the stream, so the slot is closed.
+fn rep_sb_flush(s: i64) {
+    let total = rep_get(REP_F_SBLEN)
+    *((REP_SB + 0) as *i64) = total - 8
+    let r = syscall(REP_SYS_sendto, rep_slot_fd(s), REP_SB, total, 16384, 0, 0)
+    if r != total { rep_slot_close(s) }
+}
+
+// Leader: sends the entries from NEXT[j] (up to REP_BATCH) to peer j.
+fn rep_send_append(j: i64) {
+    let s = rep_out_slot(j)
+    if s < 0 { return }
+    if rep_slot_state(s) != 2 { return }
+    let nx = rep_get(REP_A_NEXT + j)
+    let loglen = rep_get(REP_F_LOGLEN)
+    let mut cnt = loglen - nx
+    if cnt > REP_BATCH { cnt = REP_BATCH }
+    let mut pt = 0
+    if nx - 1 >= 0 { pt = rep_e_term(nx - 1) }
+    rep_sb_begin()
+    rep_sb_w(REP_M_APPEND)
+    rep_sb_w(rep_get(REP_F_ID))
+    rep_sb_w(rep_get(REP_F_TERM))
+    rep_sb_w(nx - 1)
+    rep_sb_w(pt)
+    rep_sb_w(rep_get(REP_F_COMMIT))
+    rep_sb_w(cnt)
+    let mut k = 0
+    for k < cnt {
+        let idx = nx + k
+        rep_sb_w(rep_e_kind(idx))
+        rep_sb_w(rep_e_term(idx))
+        rep_sb_w(rep_e_value(idx))
+        rep_sb_w(rep_e_len(idx))
+        rep_sb_bytes(rep_e_data(idx), rep_e_len(idx))
+        k = k + 1
+    }
+    rep_sb_flush(s)
+}
+
+// Follower: the reply to an APPEND goes back on the connection it came in on.
+fn rep_reply_append(s: i64, success: i64, match_idx: i64, hint: i64) {
+    rep_sb_begin()
+    rep_sb_w(REP_M_APPEND_REPLY)
+    rep_sb_w(rep_get(REP_F_ID))
+    rep_sb_w(rep_get(REP_F_TERM))
+    rep_sb_w(success)
+    rep_sb_w(match_idx)
+    rep_sb_w(hint)
+    rep_sb_flush(s)
+}
+
+// Follower: an APPEND from the leader at slot s; p is the payload address.
+fn rep_on_append(s: i64, p: i64) {
+    let term = *((p + 16) as *i64)
+    let pidx = *((p + 24) as *i64)
+    let pterm = *((p + 32) as *i64)
+    let lcommit = *((p + 40) as *i64)
+    let cnt = *((p + 48) as *i64)
+    if term < rep_get(REP_F_TERM) {
+        rep_reply_append(s, 0, 0, rep_get(REP_F_LOGLEN))
+        return
+    }
+    if term > rep_get(REP_F_TERM) || rep_get(REP_F_ROLE) != 0 {
+        rep_become_follower(term)
+    }
+    rep_reset_election()
+    if pidx >= rep_get(REP_F_LOGLEN) || (pidx >= 0 && rep_e_term(pidx) != pterm) {
+        rep_reply_append(s, 0, 0, rep_get(REP_F_LOGLEN))
+        return
+    }
+    let mut off = 56
+    let mut idx = pidx + 1
+    let mut k = 0
+    for k < cnt {
+        let kind = *((p + off) as *i64)
+        let eterm = *((p + off + 8) as *i64)
+        let val = *((p + off + 16) as *i64)
+        let len = *((p + off + 24) as *i64)
+        let dp = p + off + 32
+        off = off + 32 + len
+        if idx < rep_get(REP_F_LOGLEN) && rep_e_term(idx) != eterm {
+            rep_truncate_log(idx)
+        }
+        if idx >= rep_get(REP_F_LOGLEN) {
+            rep_append(kind, eterm, val, len, dp)
+        }
+        idx = idx + 1
+        k = k + 1
+    }
+    let matched = pidx + 1 + cnt
+    if *((p + 40) as *i64) > rep_get(REP_F_COMMIT) {
+        let mut c = lcommit
+        if matched < c { c = matched }
+        if c > rep_get(REP_F_COMMIT) { rep_set(REP_F_COMMIT, c) }
+    }
+    rep_reply_append(s, 1, matched, 0)
+}
+
+// Leader: a reply from a follower.
+fn rep_on_append_reply(p: i64) {
+    let j = *((p + 8) as *i64)
+    let rterm = *((p + 16) as *i64)
+    let success = *((p + 24) as *i64)
+    let matched = *((p + 32) as *i64)
+    let hint = *((p + 40) as *i64)
+    if j < 0 || j >= rep_get(REP_F_N) { return }
+    if rterm > rep_get(REP_F_TERM) {
+        rep_become_follower(rterm)
+        return
+    }
+    if rep_get(REP_F_ROLE) != 2 || rterm != rep_get(REP_F_TERM) { return }
+    if success == 1 {
+        if matched > rep_get(REP_A_MATCH + j) { rep_set(REP_A_MATCH + j, matched) }
+        rep_set(REP_A_NEXT + j, matched)
+    } else {
+        let mut nx = rep_get(REP_A_NEXT + j) - 1
+        if hint < nx { nx = hint }
+        if nx < 0 { nx = 0 }
+        rep_set(REP_A_NEXT + j, nx)
+    }
+    rep_advance_commit()
+}
+
+fn rep_dispatch(s: i64, p: i64) {
+    let typ = *((p + 0) as *i64)
+    if typ == REP_M_APPEND { rep_on_append(s, p) }
+    if typ == REP_M_APPEND_REPLY { rep_on_append_reply(p) }
+    if typ == REP_M_VOTE_REQ { rep_on_vote_req(s, p) }
+    if typ == REP_M_VOTE_REPLY { rep_on_vote_reply(p) }
+}
+
+// ---- quorum (RFC-0018 section 3) ---------------------------------------------------------
+
+// True when the set of replicas in mask is a quorum: more than half, or exactly half including
+// the first replica.
+fn rep_quorum(mask: i64) -> i64 {
+    let n = rep_get(REP_F_N)
+    let mut cnt = 0
+    let mut j = 0
+    for j < n {
+        if ((mask >> j) & 1) == 1 { cnt = cnt + 1 }
+        j = j + 1
+    }
+    if 2 * cnt > n { return 1 }
+    if 2 * cnt == n && (mask & 1) == 1 { return 1 }
+    0
+}
+
+// Leader: commits the newest entry of the current term that a quorum holds.
+fn rep_advance_commit() {
+    let n = rep_get(REP_F_N)
+    let self = rep_get(REP_F_ID)
+    let loglen = rep_get(REP_F_LOGLEN)
+    let commit = rep_get(REP_F_COMMIT)
+    let term = rep_get(REP_F_TERM)
+    let mut idx = loglen - 1
+    let mut done = 0
+    for idx >= commit && done == 0 {
+        if rep_e_term(idx) == term {
+            let mut mask = 0
+            let mut j = 0
+            for j < n {
+                let m = rep_get(REP_A_MATCH + j)
+                let have = m
+                if j == self { have = loglen }
+                if have > idx { mask = mask | (1 << j) }
+                j = j + 1
+            }
+            if rep_quorum(mask) == 1 {
+                rep_set(REP_F_COMMIT, idx + 1)
+                done = 1
+            }
+        }
+        idx = idx - 1
+    }
+}
+
+// ---- elections (RFC-0018 section 3) -------------------------------------------------------
+
+// A randomised, id-dependent timeout: the replica with the smallest one tends to win first.
+fn rep_reset_election() {
+    let now = rep_now_ms()
+    rep_set(REP_F_ELDL, now + 150 + (rep_get(REP_F_ID) * 53 + now) % 150)
+}
+
+fn rep_conn_close_all() {
+    let mut k = 0
+    for k < REP_CONNS {
+        if rep_get(REP_A_CID + k) >= 0 {
+            syscall(REP_SYS_close, rep_get(REP_A_CFD + k))
+            rep_set(REP_A_CID + k, 0 - 1)
+            rep_set(REP_A_CFD + k, 0 - 1)
+        }
+        k = k + 1
+    }
+}
+
+// A replica that sees a higher term, or loses its leadership, becomes a follower of that term. A
+// former leader drops its client listener and its client connections: its program is replayed from
+// the log, and the new leader serves the clients.
+fn rep_become_follower(term: i64) {
+    // The vote belongs to a term: it is cleared only when the term moves on, so a candidate that
+    // voted for itself cannot vote again in the same term.
+    if term > rep_get(REP_F_TERM) {
+        rep_set(REP_F_TERM, term)
+        rep_set(REP_F_VOTED, 0 - 1)
+        rep_save_meta()
+    }
+    rep_set(REP_F_ROLE, 0)
+    if rep_get(REP_F_LFD) >= 0 {
+        syscall(REP_SYS_close, rep_get(REP_F_LFD))
+        rep_set(REP_F_LFD, 0 - 1)
+    }
+    rep_conn_close_all()
+    rep_reset_election()
+}
+
+fn rep_become_leader() {
+    rep_set(REP_F_ROLE, 2)
+    let n = rep_get(REP_F_N)
+    let loglen = rep_get(REP_F_LOGLEN)
+    let mut j = 0
+    for j < n {
+        rep_set(REP_A_NEXT + j, loglen)
+        rep_set(REP_A_MATCH + j, 0)
+        j = j + 1
+    }
+    // A no-op of this term: a leader commits only entries of its own term, so this one lets the
+    // entries of earlier terms commit. The program never consumes it.
+    rep_append(REP_E_NOOP, rep_get(REP_F_TERM), 0, 0, 0)
+    rep_set(REP_F_HBDUE, 0)
+}
+
+fn rep_quorum_of_votes() -> i64 {
+    rep_quorum(rep_get(REP_F_VOTES))
+}
+
+// Candidate: a new term, a vote for itself, and a RequestVote to every peer.
+fn rep_start_election() {
+    rep_set(REP_F_TERM, rep_get(REP_F_TERM) + 1)
+    rep_set(REP_F_ROLE, 1)
+    rep_set(REP_F_VOTED, rep_get(REP_F_ID))
+    rep_save_meta()
+    rep_set(REP_F_VOTES, 1 << rep_get(REP_F_ID))
+    rep_reset_election()
+    let n = rep_get(REP_F_N)
+    let self = rep_get(REP_F_ID)
+    let mut j = 0
+    for j < n {
+        if j != self { rep_send_vote_req(j) }
+        j = j + 1
+    }
+    if rep_quorum_of_votes() == 1 { rep_become_leader() }
+}
+
+fn rep_send_vote_req(j: i64) {
+    let s = rep_out_slot(j)
+    if s < 0 { return }
+    if rep_slot_state(s) != 2 { return }
+    let loglen = rep_get(REP_F_LOGLEN)
+    let mut lterm = 0
+    if loglen > 0 { lterm = rep_e_term(loglen - 1) }
+    rep_sb_begin()
+    rep_sb_w(REP_M_VOTE_REQ)
+    rep_sb_w(rep_get(REP_F_ID))
+    rep_sb_w(rep_get(REP_F_TERM))
+    rep_sb_w(loglen - 1)
+    rep_sb_w(lterm)
+    rep_sb_flush(s)
+}
+
+fn rep_reply_vote(s: i64, granted: i64) {
+    rep_sb_begin()
+    rep_sb_w(REP_M_VOTE_REPLY)
+    rep_sb_w(rep_get(REP_F_ID))
+    rep_sb_w(rep_get(REP_F_TERM))
+    rep_sb_w(granted)
+    rep_sb_flush(s)
+}
+
+// A candidate's RequestVote. One vote per term, and only for a candidate whose log is at least as
+// up to date as ours (the last term first, then the last index).
+fn rep_on_vote_req(s: i64, p: i64) {
+    let cand = *((p + 8) as *i64)
+    let term = *((p + 16) as *i64)
+    let lidx = *((p + 24) as *i64)
+    let lterm = *((p + 32) as *i64)
+    if term > rep_get(REP_F_TERM) { rep_become_follower(term) }
+    let mut grant = 0
+    if term == rep_get(REP_F_TERM) {
+        let mylast = rep_get(REP_F_LOGLEN) - 1
+        let mut myterm = 0
+        if mylast >= 0 { myterm = rep_e_term(mylast) }
+        let upto = (lterm > myterm) || (lterm == myterm && lidx >= mylast)
+        let voted = rep_get(REP_F_VOTED)
+        if (voted < 0 || voted == cand) && upto {
+            grant = 1
+            rep_set(REP_F_VOTED, cand)
+            rep_save_meta()
+            rep_reset_election()
+        }
+    }
+    rep_reply_vote(s, grant)
+}
+
+fn rep_on_vote_reply(p: i64) {
+    let j = *((p + 8) as *i64)
+    let rterm = *((p + 16) as *i64)
+    let granted = *((p + 24) as *i64)
+    if j < 0 || j >= rep_get(REP_F_N) { return }
+    if rterm > rep_get(REP_F_TERM) {
+        rep_become_follower(rterm)
+        return
+    }
+    if rep_get(REP_F_ROLE) != 1 || rterm != rep_get(REP_F_TERM) { return }
+    if granted == 1 {
+        rep_set(REP_F_VOTES, rep_get(REP_F_VOTES) | (1 << j))
+        if rep_quorum_of_votes() == 1 { rep_become_leader() }
+    }
+}
+
+// ---- the event loop -----------------------------------------------------------------------
+
+// One round: wait up to timeout_ms for sockets, handle what is ready, then the timers.
+fn rep_pump(timeout_ms: i64) {
+    // Fixed positions: 0 is the Raft listener, 1 + s is slot s. A free slot or no listener is
+    // fd -1, which poll ignores, so the array index never depends on a running count.
+    let pfd: i64[17]
+    let who: i64[17]
+    if rep_get(REP_F_RFD) >= 0 {
+        pfd[0] = rep_get(REP_F_RFD) + 4294967296
+    } else {
+        pfd[0] = 0 - 1
+    }
+    who[0] = 0 - 1
+    let mut s = 0
+    for s < REP_SLOTS {
+        if rep_slot_fd(s) >= 0 {
+            let mut ev = 1
+            if rep_slot_state(s) == 1 { ev = 4 }
+            pfd[s + 1] = rep_slot_fd(s) + ev * 4294967296
+        } else {
+            pfd[s + 1] = 0 - 1
+        }
+        who[s + 1] = s
+        s = s + 1
+    }
+    syscall(REP_SYS_poll, pfd, REP_SLOTS + 1, timeout_ms)
+    let mut k = 0
+    for k < REP_SLOTS + 1 {
+        let rev = (pfd[k] >>> 48) & 65535
+        let w = who[k]
+        if w < 0 && rev != 0 {
+            let c = syscall(REP_SYS_accept, rep_get(REP_F_RFD), 0, 0)
+            if c >= 0 {
+                rep_nonblock(c)
+                rep_slot_add(c, 0 - 1, 2)
+            }
+        }
+        if w >= 0 && rev != 0 && rep_slot_fd(w) >= 0 {
+            rep_service_slot(w, rev)
+        }
+        k = k + 1
+    }
+    rep_tick()
+}
+
+// A slot with something to say: finish a connect, or read and dispatch the complete frames.
+fn rep_service_slot(s: i64, rev: i64) {
+    if rep_slot_state(s) == 1 {
+        if (rev & 24) != 0 {
+            rep_slot_close(s)
+            return
+        }
+        if (rev & 4) != 0 { rep_set(REP_A_SLOTS + s * 4 + 3, 2) }
+        return
+    }
+    let base = REP_RBUF + s * REP_RBUF_SIZE
+    let rlen = rep_slot_rlen(s)
+    let r = syscall(REP_SYS_read, rep_slot_fd(s), base + rlen, REP_RBUF_SIZE - rlen)
+    if r == 0 || (r < 0 && r != REP_EAGAIN) {
+        rep_slot_close(s)
+        return
+    }
+    if r < 0 { return }
+    let total = rlen + r
+    rep_set(REP_A_SLOTS + s * 4 + 2, total)
+    let mut consumed = 0
+    let mut more = 1
+    for more == 1 {
+        if total - consumed < 8 {
+            more = 0
+        } else {
+            let flen = *((base + consumed) as *i64)
+            if flen < 0 || flen > REP_RBUF_SIZE - 8 {
+                rep_slot_close(s)
+                more = 0
+            } else if total - consumed - 8 < flen {
+                more = 0
+            } else {
+                rep_dispatch(s, base + consumed + 8)
+                consumed = consumed + 8 + flen
+                if rep_slot_fd(s) < 0 { more = 0 }
+            }
+        }
+    }
+    if rep_slot_fd(s) >= 0 {
+        let left = total - consumed
+        let mut i = 0
+        for i < left {
+            *((base + i) as *u8) = *((base + consumed + i) as *u8)
+            i = i + 1
+        }
+        rep_set(REP_A_SLOTS + s * 4 + 2, left)
+    }
+}
+
+// Timers: heartbeats and appends from the leader, reconnects to every peer.
+fn rep_tick() {
+    let now = rep_now_ms()
+    let n = rep_get(REP_F_N)
+    let self = rep_get(REP_F_ID)
+    let mut j = 0
+    for j < n {
+        if j != self {
+            if rep_out_slot(j) < 0 && now >= rep_get(REP_A_RETRY + j) { rep_connect(j) }
+        }
+        j = j + 1
+    }
+    if rep_get(REP_F_ROLE) != 2 && now >= rep_get(REP_F_ELDL) {
+        rep_start_election()
+    }
+    // The commit index also moves when no follower replies: a leader that is alone in a
+    // two-replica cluster is exactly half and holds replica 0, so its own log is the quorum.
+    if rep_get(REP_F_ROLE) == 2 { rep_advance_commit() }
+    if rep_get(REP_F_ROLE) == 2 && now >= rep_get(REP_F_HBDUE) {
+        j = 0
+        for j < n {
+            if j != self { rep_send_append(j) }
+            j = j + 1
+        }
+        rep_set(REP_F_HBDUE, now + REP_HB_MS)
+    }
+}
+
+// ---- the client side: the leader's listening socket ---------------------------------------
+
+fn rep_bind_client() {
+    let fd = rep_listen_on(rep_get(REP_F_PORT))
+    if fd >= 0 { rep_set(REP_F_LFD, fd) }
+}
+
+// The leader does one non-blocking step of a live call. A call that has to wait does nothing
+// here: the caller pumps the event loop and tries again.
+fn rep_live(kind: i64, conn: i64, buf: i64, cap: i64) {
+    let loglen = rep_get(REP_F_LOGLEN)
+    let term = rep_get(REP_F_TERM)
+    if kind == REP_E_ACCEPT {
+        if rep_get(REP_F_LFD) < 0 { rep_bind_client() }
+        if rep_get(REP_F_LFD) < 0 { return }
+        let c = syscall(REP_SYS_accept, rep_get(REP_F_LFD), 0, 0)
+        if c < 0 { return }
+        rep_nonblock(c)
+        rep_conn_add(loglen, c)
+        rep_append(REP_E_ACCEPT, term, loglen, 0, 0)
+        return
+    }
+    if kind == REP_E_READ {
+        let fd = rep_conn_fd(conn)
+        if fd < 0 {
+            rep_append(REP_E_READ, term, conn, 0 - 1, 0)
+            return
+        }
+        let mut want = cap
+        if want > REP_MAXREAD { want = REP_MAXREAD }
+        let r = syscall(REP_SYS_read, fd, REP_SCR, want)
+        if r == REP_EAGAIN { return }
+        if r < 0 {
+            rep_append(REP_E_READ, term, conn, 0 - 1, 0)
+            return
+        }
+        rep_append(REP_E_READ, term, conn, r, REP_SCR)
+        return
+    }
+    if kind == REP_E_WRITE {
+        rep_append(REP_E_WRITE, term, conn, cap, buf)
+        rep_set(REP_F_LIVE, loglen)
+        return
+    }
+    if kind == REP_E_CLOSE {
+        rep_append(REP_E_CLOSE, term, conn, 0, 0)
+        rep_set(REP_F_LIVE, loglen)
+    }
+}
+
+// The result of a committed entry, as the program sees it. Outputs happen only for the entry this
+// replica appended live (REP_F_LIVE): a replayed entry performs no output.
+fn rep_apply(idx: i64, buf: i64, cap: i64) -> i64 {
+    let kind = rep_e_kind(idx)
+    if kind == REP_E_ACCEPT { return rep_e_value(idx) }
+    if kind == REP_E_READ {
+        let len = rep_e_len(idx)
+        if len < 0 { return len }
+        let mut m = len
+        if m > cap { m = cap }
+        let src = rep_e_data(idx)
+        let mut i = 0
+        for i < m {
+            *((buf + i) as *u8) = *((src + i) as *u8)
+            i = i + 1
+        }
+        return m
+    }
+    if kind == REP_E_WRITE {
+        if idx == rep_get(REP_F_LIVE) {
+            let fd = rep_conn_fd(rep_e_value(idx))
+            if fd >= 0 { syscall(REP_SYS_sendto, fd, rep_e_data(idx), rep_e_len(idx), 16384, 0, 0) }
+        }
+        return rep_e_len(idx)
+    }
+    if kind == REP_E_CLOSE {
+        if idx == rep_get(REP_F_LIVE) { rep_conn_close(rep_e_value(idx)) }
+        return 0
+    }
+    0
+}
+
+// One intercepted call. The cursor is the next log entry this process consumes; it advances only
+// when an entry is committed, so a replayed program and the live one see the same sequence.
+fn rep_call(kind: i64, conn: i64, buf: i64, cap: i64) -> i64 {
+    rep_boot()
+    for 1 == 1 {
+        let cur = rep_get(REP_F_CURSOR)
+        let commit = rep_get(REP_F_COMMIT)
+        if cur < commit && rep_e_kind(cur) == REP_E_NOOP {
+            rep_set(REP_F_CURSOR, cur + 1)
+            continue
+        }
+        if cur < commit {
+            if rep_e_kind(cur) != kind { rep_fatal(71) }
+            rep_set(REP_F_CURSOR, cur + 1)
+            return rep_apply(cur, buf, cap)
+        }
+        if rep_get(REP_F_ROLE) == 2 && cur == rep_get(REP_F_LOGLEN) {
+            rep_live(kind, conn, buf, cap)
+        }
+        rep_pump(10)
+    }
+    0
+}
+
+// ---- boot: identity, the replica list, the Raft listener ----------------------------------
+
+// Reads a decimal number at the list cursor.
+fn rep_num() -> i64 {
+    let mut v = 0
+    let mut c = *((REP_LST + REP_PP) as *u8)
+    for c >= 48 && c <= 57 {
+        v = v * 10 + c - 48
+        REP_PP = REP_PP + 1
+        c = *((REP_LST + REP_PP) as *u8)
+    }
+    v
+}
+
+fn rep_pow256(k: i64) -> i64 {
+    let mut p = 1
+    let mut i = 0
+    for i < k {
+        p = p * 256
+        i = i + 1
+    }
+    p
+}
+
+// Parses "a.b.c.d:port,..." or "name:port,..." into the peer arrays. A name is looked up in
+// /etc/hosts each time its peer is connected (rep_connect), so it follows the file.
+fn rep_parse_list(lst: i64) {
+    REP_LST = lst
+    REP_PP = 0
+    let mut j = 0
+    for *((REP_LST + REP_PP) as *u8) != 0 {
+        let c0 = *((REP_LST + REP_PP) as *u8)
+        if c0 >= 48 && c0 <= 57 {
+            let mut ip = 0
+            let mut k = 0
+            for k < 4 {
+                let o = rep_num()
+                ip = ip + o * rep_pow256(k)
+                k = k + 1
+                if *((REP_LST + REP_PP) as *u8) == 46 { REP_PP = REP_PP + 1 }
+            }
+            rep_set(REP_A_IP + j, ip)
+            rep_set(REP_A_ISNAME + j, 0)
+        }
+        if c0 < 48 || c0 > 57 {
+            let start = rep_get(REP_F_NAMEPOS)
+            let mut len = 0
+            for *((REP_LST + REP_PP) as *u8) != 58 && *((REP_LST + REP_PP) as *u8) != 44 && *((REP_LST + REP_PP) as *u8) != 0 {
+                *((REP_NAMES + start + len) as *u8) = *((REP_LST + REP_PP) as *u8)
+                len = len + 1
+                REP_PP = REP_PP + 1
+            }
+            rep_set(REP_A_NAMEPOS + j, start)
+            rep_set(REP_A_NAMELEN + j, len)
+            rep_set(REP_A_ISNAME + j, 1)
+            rep_set(REP_F_NAMEPOS, start + len)
+        }
+        if *((REP_LST + REP_PP) as *u8) == 58 { REP_PP = REP_PP + 1 }
+        let port = rep_num()
+        rep_set(REP_A_PORT + j, port)
+        j = j + 1
+        if *((REP_LST + REP_PP) as *u8) == 44 { REP_PP = REP_PP + 1 }
+    }
+    rep_set(REP_F_N, j)
+}
+
+// The IPv4 address at REP_HOSTS + p0 (little-endian, as rep_addr_set takes it); REP_HP is set to
+// the position after it.
+fn rep_hosts_ip(p0: i64) -> i64 {
+    let mut p = p0
+    let mut ip = 0
+    let mut k = 0
+    for k < 4 {
+        let mut v = 0
+        let mut c = *((REP_HOSTS + p) as *u8)
+        for c >= 48 && c <= 57 {
+            v = v * 10 + c - 48
+            p = p + 1
+            c = *((REP_HOSTS + p) as *u8)
+        }
+        ip = ip + v * rep_pow256(k)
+        k = k + 1
+        if *((REP_HOSTS + p) as *u8) == 46 { p = p + 1 }
+    }
+    REP_HP = p
+    ip
+}
+
+// Whether the token at REP_HOSTS + a is the name nm (nl bytes).
+fn rep_tok_eq(a: i64, nm: i64, nl: i64) -> i64 {
+    let mut k = 0
+    for k < nl {
+        if *((REP_HOSTS + a + k) as *u8) != *((nm + k) as *u8) { return 0 }
+        k = k + 1
+    }
+    1
+}
+
+// The address /etc/hosts gives the name of peer j, or -1. The file is read on every call, so a
+// peer that is connected again is resolved again.
+fn rep_hosts_lookup(j: i64) -> i64 {
+    let s: string = "/etc/hosts"
+    let fd = syscall(REP_SYS_open, s.utf8, 0, 0)
+    if fd < 0 { return 0 - 1 }
+    let n = rep_read_all(fd, REP_HOSTS, REP_HOSTS_SIZE)
+    syscall(REP_SYS_close, fd)
+    let nm = REP_NAMES + rep_get(REP_A_NAMEPOS + j)
+    let nl = rep_get(REP_A_NAMELEN + j)
+    let mut ans = 0 - 1
+    let mut p = 0
+    for p < n && ans < 0 {
+        for p < n && (*((REP_HOSTS + p) as *u8) == 32 || *((REP_HOSTS + p) as *u8) == 9) { p = p + 1 }
+        let c = *((REP_HOSTS + p) as *u8)
+        if c >= 48 && c <= 57 {
+            let ip = rep_hosts_ip(p)
+            p = REP_HP
+            for p < n && *((REP_HOSTS + p) as *u8) != 10 && ans < 0 {
+                for p < n && (*((REP_HOSTS + p) as *u8) == 32 || *((REP_HOSTS + p) as *u8) == 9) { p = p + 1 }
+                if p < n && *((REP_HOSTS + p) as *u8) == 35 {
+                    for p < n && *((REP_HOSTS + p) as *u8) != 10 { p = p + 1 }
+                }
+                if p < n && *((REP_HOSTS + p) as *u8) != 10 && *((REP_HOSTS + p) as *u8) != 35 {
+                    let a = p
+                    for p < n && *((REP_HOSTS + p) as *u8) != 32 && *((REP_HOSTS + p) as *u8) != 9 && *((REP_HOSTS + p) as *u8) != 10 {
+                        p = p + 1
+                    }
+                    if p - a == nl && rep_tok_eq(a, nm, nl) == 1 { ans = ip }
+                }
+            }
+        }
+        for p < n && *((REP_HOSTS + p) as *u8) != 10 { p = p + 1 }
+        p = p + 1
+    }
+    ans
+}
+
+// The value of SOND_REPLICA_ID from /proc/self/environ, or -1.
+fn rep_env_id() -> i64 {
+    let fd = syscall(REP_SYS_open, "/proc/self/environ", 0, 0)
+    if fd < 0 { return 0 - 1 }
+    let n = syscall(REP_SYS_read, fd, REP_ENVBUF, 16384)
+    syscall(REP_SYS_close, fd)
+    let key: string = "SOND_REPLICA_ID="
+    let mut i = 0
+    let mut found = 0 - 1
+    for i < n {
+        let mut k = 0
+        let mut same = 1
+        for k < 16 {
+            if *((REP_ENVBUF + i + k) as *u8) != *((key.utf8 + k) as *u8) { same = 0 }
+            k = k + 1
+        }
+        if same == 1 && found < 0 {
+            REP_LST = REP_ENVBUF + i + 16
+            REP_PP = 0
+            found = rep_num()
+        }
+        let mut e = i
+        for e < n && *((REP_ENVBUF + e) as *u8) != 0 {
+            e = e + 1
+        }
+        i = e + 1
+    }
+    found
+}
+
+fn rep_boot() {
+    // The state block is the first thing mapped: until it is, REP_MEM is 0 and no state can be read.
+    if REP_MEM != 0 { return }
+    REP_MEM = rep_map(1048576)
+    rep_set(REP_F_BOOTED, 1)
+    REP_ENT = rep_map(REP_MAXENT * 40)
+    REP_DATA = rep_map(REP_DATA_SIZE)
+    REP_RBUF = rep_map(REP_SLOTS * REP_RBUF_SIZE)
+    REP_SB = rep_map(4194304)
+    REP_SCR = rep_map(REP_MAXREAD)
+    REP_ENVBUF = rep_map(16384)
+    REP_DIR = rep_map(4096)
+    REP_PA = rep_map(4096)
+    REP_PB = rep_map(4096)
+    REP_HDR = rep_map(64)
+    REP_OFFS = rep_map(REP_MAXENT * 8)
+    REP_LOAD = rep_map(REP_LOAD_SIZE)
+    REP_NAMES = rep_map(4096)
+    REP_HOSTS = rep_map(REP_HOSTS_SIZE)
+    rep_parse_list(rep_list_text())
+    let id = rep_env_id()
+    let n = rep_get(REP_F_N)
+    if id < 0 || id >= n { rep_fatal(75) }
+    rep_set(REP_F_ID, id)
+    rep_env_dir()
+    rep_set(REP_F_TERM, 0)
+    rep_set(REP_F_ROLE, 0)
+    rep_set(REP_F_VOTED, 0 - 1)
+    rep_set(REP_F_LISTHASH, rep_hash_cstr(rep_list_text()))
+    rep_set(REP_F_BINHASH, rep_hash_self())
+    rep_load_meta()
+    rep_load_log()
+    rep_save_meta()
+    rep_reset_election()
+    rep_set(REP_F_LFD, 0 - 1)
+    rep_set(REP_F_LIVE, 0 - 1)
+    rep_set(REP_F_HBDUE, 0)
+    let mut k = 0
+    for k < REP_CONNS {
+        rep_set(REP_A_CID + k, 0 - 1)
+        rep_set(REP_A_CFD + k, 0 - 1)
+        k = k + 1
+    }
+    k = 0
+    for k < REP_SLOTS {
+        rep_set(REP_A_SLOTS + k * 4, 0 - 1)
+        k = k + 1
+    }
+    let rfd = rep_listen_on(rep_get(REP_A_PORT + id))
+    if rfd < 0 { rep_fatal(76) }
+    rep_set(REP_F_RFD, rfd)
+}
+
+// ---- the interceptors the program calls (RFC-0018 section 5) ------------------------------
+
+fn rep_listen(port: i64) -> i64 {
+    rep_boot()
+    rep_set(REP_F_PORT, port)
+    0
+}
+
+fn rep_accept(l: i64) -> i64 {
+    rep_call(REP_E_ACCEPT, l, 0, 0)
+}
+
+fn rep_read(c: i64, buf: u8[], cap: i64) -> i64 {
+    rep_call(REP_E_READ, c, buf.ptr, cap)
+}
+
+fn rep_write(c: i64, buf: u8[], n: i64) -> i64 {
+    rep_call(REP_E_WRITE, c, buf.ptr, n)
+}
+
+fn rep_close(c: i64) -> i64 {
+    rep_call(REP_E_CLOSE, c, 0, 0)
+}
+
+// A byte buffer for the program's reads and replies, carved from the runtime's region. A typed
+// array cannot be passed as the i64 address that rep_read and rep_write take, so the program gets
+// its buffers here.
+fn rep_buf(n: i64) -> i64 {
+    rep_boot()
+    let pos = rep_get(REP_F_DATAPOS)
+    if pos + n > REP_DATA_SIZE { rep_fatal(72) }
+    rep_set(REP_F_DATAPOS, pos + ((n + 7) / 8) * 8)
+    REP_DATA + pos
+}
+
+// The same replicated memory as rep_buf, as an n-byte view: a program indexes it, checked, instead
+// of reaching it by address.
+fn rep_bytes(n: i64) -> u8[] {
+    let b: u8[] = ptr_from_int(rep_buf(n), n)
+    b
+}
+
