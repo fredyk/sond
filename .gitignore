@@ -1,0 +1,7 @@
+*.db-shm
+*.db-wal
+
+# compiled example binaries
+*.out
+tools/vscode-sond/node_modules/
+/dist/
