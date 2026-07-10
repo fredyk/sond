@@ -1,0 +1,98 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// FAT16 small-dir: directory-entry parsing for Sond / UEFI
+// Entry: [name 8 + ext 3] (0) attr(11) … first_cluster le16(26) size le32(28)
+
+unsafe
+
+fn get_le16(buf: i64, off: i64) -> i64 {
+    unsafe {
+        let lo = *((buf + off) as *u8)
+        let hi = *((buf + off + 1) as *u8)
+    }
+    hi << 8 | lo
+}
+
+fn get_le32(buf: i64, off: i64) -> i64 {
+    unsafe {
+        let b0 = *((buf + off) as *u8)
+        let b1 = *((buf + off + 1) as *u8)
+        let b2 = *((buf + off + 2) as *u8)
+        let b3 = *((buf + off + 3) as *u8)
+    }
+    b0 | b1 << 8 | b2 << 16 | b3 << 24
+}
+
+fn efi_main() -> i64 {
+    // allocate 32-byte fake directory entry for "HELLOWORLD"
+    let buf = alloc(32)
+
+    // name: "HELLOWORLD"
+    unsafe {
+        *((buf + 0) as *u8) = 'H'
+        *((buf + 1) as *u8) = 'E'
+        *((buf + 2) as *u8) = 'L'
+        *((buf + 3) as *u8) = 'L'
+        *((buf + 4) as *u8) = 'O'
+        *((buf + 5) as *u8) = 'W'
+        *((buf + 6) as *u8) = 'O'
+        *((buf + 7) as *u8) = 'R'
+        *((buf + 8) as *u8) = 'L'
+        *((buf + 9) as *u8) = 'D'
+
+        // ext: none (padding)
+        *((buf + 10) as *u8) = 0
+        *((buf + 11) as *u8) = 0
+        *((buf + 12) as *u8) = 0
+
+        // attr = FILE (0x20)  [offset 11]
+        *((buf + 11) as *u8) = 0x20
+    }
+
+    // first cluster = 0x0002  (le16 at 26)
+    unsafe {
+        *((buf + 26) as *u8) = 2
+        *((buf + 27) as *u8) = 0
+
+        // file size = 100  (le32 at 28)
+        *((buf + 28) as *u8) = 100
+        *((buf + 29) as *u8) = 0
+        *((buf + 30) as *u8) = 0
+        *((buf + 31) as *u8) = 0
+    }
+
+    print("first_cluster=")
+    // first cluster = le16 at offset 26
+    let dirent_first_cluster = fn(buf: i64) -> i64 {
+        get_le16(buf, 26)
+    }
+    print_int(dirent_first_cluster(buf))
+
+    print(" size=")
+    // file size = le32 at offset 28
+    let dirent_size = fn(buf: i64) -> i64 {
+        get_le32(buf, 28)
+    }
+    print_int(dirent_size(buf))
+
+    print(" valid=")
+    // is_valid_file: entry in use & not directory/volume/long-name
+    // cond1: b0 != 0x00 AND b0 != 0xE5  →  hi(nibble of b0) == 0  (since 0xE5>>4==0xE≠0, 0x00>>4==0)
+    // cond2: (attr & 0x18) == 0  →  (attr | 0x18) == attr  →  (attr | 0x18) >> 5 == attr >> 5
+    let is_valid_file = fn(buf: i64) -> i64 {
+        unsafe { let b0 = *(buf as *u8) }
+        // attr at offset 11
+        let dirent_attr = fn(buf: i64) -> i64 {
+            unsafe { *((buf + 11) as *u8) }
+        }
+        let a = dirent_attr(buf)
+        let c1 = if b0 >> 4 == 0 { 1 } else { 0 }
+        let c2 = if (a | 0x18) >> 5 == a >> 5 { 1 } else { 0 }
+        let c3 = if a >> 4 == 0 { 1 } else { 0 }
+        if c1 == 1 & c2 == 1 & c3 == 1 { 1 } else { 0 }
+    }
+    print_int(is_valid_file(buf))
+
+    0
+}

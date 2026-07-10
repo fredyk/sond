@@ -1,0 +1,121 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// lib/x86_64/net/dhcp.snd: a minimal DHCP client (RFC 2131) over the virtio-net
+// driver. dhcp_lease() performs the DISCOVER -> OFFER -> REQUEST -> ACK handshake
+// and returns 1 on success, 0 on failure. On success `dhcp_ip` holds the leased
+// IPv4 address (as a 32-bit big-endian integer).
+//
+// Why it matters: some hosts (VirtualBox NAT) only route inbound traffic /
+// port-forwards to a guest that has actually completed a DHCP lease, a hardcoded
+// static IP is never registered. Running dhcp_lease() before listening makes the
+// guest reachable. (QEMU user-net also answers DHCP, so it is safe on both.)
+// Clean-room from RFC 2131 / RFC 826 and the IPv4/UDP headers.
+
+unsafe
+
+include "../drivers/net/virtio-net.snd"
+
+let mut dhcp_ip = 0 // leased IPv4 address (big-endian), valid after a successful lease
+
+// One's-complement Internet checksum over `len` bytes at `p` (len must be even).
+
+// Build a broadcast DHCP frame at `f`: Ethernet + IPv4 + UDP(68->67) + BOOTP.
+// `msgtype` 1 = DISCOVER, 3 = REQUEST. For REQUEST, `ryip`/`svip` fill options 50
+// (requested IP) and 54 (server id). Returns the total frame length.
+fn dhcp_build(f: i64, msgtype: i64, ryip: i64, svip: i64) -> i64 {
+    let mut z = 0
+    unsafe {
+        for z < 400 { *((f + z) as *u8) = 0;  z = z + 1 }
+        for z < 6 { *((f + z) as *u8) = 0xff;  z = z + 1 } // dst broadcast
+        *((f + 6) as *u8) = 0x52; *((f + 7) as *u8) = 0x54; *((f + 8) as *u8) = 0x00
+        *((f + 9) as *u8) = 0x12; *((f + 10) as *u8) = 0x34; *((f + 11) as *u8) = 0x56 // src MAC
+        *((f + 12) as *u8) = 0x08; *((f + 13) as *u8) = 0x00 // ethertype IPv4
+        let ip = f + 14
+        *((ip + 0) as *u8) = 0x45; *((ip + 2) as *u8) = (272 >> 8) & 0xFF; *((ip + 3) as *u8) = 272 & 0xFF
+        *((ip + 8) as *u8) = 64; *((ip + 9) as *u8) = 17 // TTL, proto UDP
+        *((ip + 16) as *u8) = 0xff; *((ip + 17) as *u8) = 0xff; *((ip + 18) as *u8) = 0xff; *((ip + 19) as *u8) = 0xff // dst broadcast
+    }
+    let dhcp_cksum = fn(p: i64, len: i64) -> i64 {
+        let mut sum = 0
+        let mut i = 0
+        unsafe { for i < len { sum = sum + ((*((p + i) as *u8) << 8) | *((p + i + 1) as *u8))  i = i + 2 } }
+        for sum > 0xFFFF { sum = (sum & 0xFFFF) + (sum >>> 16) }
+        (~sum) & 0xFFFF
+    }
+    let c = dhcp_cksum(ip, 20)
+    unsafe {
+        *((ip + 10) as *u8) = (c >> 8) & 0xFF; *((ip + 11) as *u8) = c & 0xFF
+        let udp = ip + 20
+        *((udp + 0) as *u8) = 0; *((udp + 1) as *u8) = 68; *((udp + 2) as *u8) = 0; *((udp + 3) as *u8) = 67
+        *((udp + 4) as *u8) = (252 >> 8) & 0xFF; *((udp + 5) as *u8) = 252 & 0xFF
+        let dh = udp + 8
+        *((dh + 0) as *u8) = 1; *((dh + 1) as *u8) = 1; *((dh + 2) as *u8) = 6 // op, htype, hlen
+        *((dh + 4) as *u8) = 0x39; *((dh + 5) as *u8) = 0x03; *((dh + 6) as *u8) = 0xF3; *((dh + 7) as *u8) = 0x26 // xid
+        *((dh + 10) as *u8) = 0x80 // flags: broadcast
+        *((dh + 28) as *u8) = 0x52; *((dh + 29) as *u8) = 0x54; *((dh + 30) as *u8) = 0x00
+        *((dh + 31) as *u8) = 0x12; *((dh + 32) as *u8) = 0x34; *((dh + 33) as *u8) = 0x56 // chaddr
+        *((dh + 236) as *u8) = 0x63; *((dh + 237) as *u8) = 0x82; *((dh + 238) as *u8) = 0x53; *((dh + 239) as *u8) = 0x63 // magic
+        *((dh + 240) as *u8) = 53; *((dh + 241) as *u8) = 1; *((dh + 242) as *u8) = msgtype
+    }
+    if msgtype == 3 {
+        unsafe {
+            *((dh + 243) as *u8) = 50; *((dh + 244) as *u8) = 4
+            *((dh + 245) as *u8) = (ryip >> 24) & 0xFF; *((dh + 246) as *u8) = (ryip >> 16) & 0xFF
+            *((dh + 247) as *u8) = (ryip >> 8) & 0xFF; *((dh + 248) as *u8) = ryip & 0xFF
+            *((dh + 249) as *u8) = 54; *((dh + 250) as *u8) = 4
+            *((dh + 251) as *u8) = (svip >> 24) & 0xFF; *((dh + 252) as *u8) = (svip >> 16) & 0xFF
+            *((dh + 253) as *u8) = (svip >> 8) & 0xFF; *((dh + 254) as *u8) = svip & 0xFF
+            *((dh + 255) as *u8) = 255
+        }
+    } else {
+        unsafe { *((dh + 243) as *u8) = 255 }
+    }
+    14 + 272
+}
+
+// Poll RX for a DHCP server reply (UDP src port 67) of message type `want`
+// (2 = OFFER, 5 = ACK), copying it into `out`. Returns 1 if seen, 0 on timeout.
+fn dhcp_poll(out: i64, want: i64) -> i64 {
+    let mut s = 0
+    let mut hit = 0
+    for s < 4000 {
+        let flen = rx_poll(out)
+        if flen > 0 {
+            unsafe {
+                if ((*((out + 12) as *u8) << 8) | *((out + 13) as *u8)) == 2048 {
+                    if *((out + 23) as *u8) == 17 {
+                        if ((*((out + 34) as *u8) << 8) | *((out + 35) as *u8)) == 67 {
+                            if *((out + 14 + 28 + 240 + 2) as *u8) == want { hit = 1  s = 4000 }
+                        }
+                    }
+                }
+            }
+        }
+        let mut d = 0
+        for d < 100000 { d = d + 1 }
+        s = s + 1
+    }
+    hit
+}
+
+// Perform a full DHCP lease. Returns 1 on success (dhcp_ip set), 0 on failure.
+pub fn dhcp_lease() -> i64 {
+    let f = alloc(400)
+    let out = alloc(600)
+    dhcp_build(f, 1, 0, 0)
+    tx_send(f, 14 + 272)
+    if dhcp_poll(out, 2) == 0 {
+        0
+    } else {
+        let d = out + 14 + 28
+        unsafe {
+            let yip = (*((d + 16) as *u8) << 24) | (*((d + 17) as *u8) << 16) | (*((d + 18) as *u8) << 8) | *((d + 19) as *u8)
+            let s = out + 14
+            let sip = (*((s + 12) as *u8) << 24) | (*((s + 13) as *u8) << 16) | (*((s + 14) as *u8) << 8) | *((s + 15) as *u8)
+        }
+        dhcp_build(f, 3, yip, sip)
+        tx_send(f, 14 + 272)
+        if dhcp_poll(out, 5) == 1 { dhcp_ip = yip  1 } else { 0 }
+    }
+}

@@ -1,0 +1,479 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Clean-room IPv4/UDP/DNS over virtio-net from RFCs 791/768/1035. Original work;
+// no third-party source copied.
+//
+// M2: Send a DNS query for example.com to QEMU's resolver (10.0.2.3:53)
+// over virtio-net and receive + print the DNS response A-record IP address.
+
+unsafe
+
+let PAGE = 4096
+let QSZ = 256
+
+fn pci_cfg_read(bus: i64, dev: i64, fn_num: i64, reg: i64) -> i64 {
+    let addr = 0x80000000 | (bus << 16) | (dev << 11) | (fn_num << 8) | ((reg & 0x3F) << 2)
+    outl(0xCF8, addr)
+    inl(0xCFC)
+}
+fn pci_cfg_write32(bus: i64, dev: i64, fn_num: i64, reg: i64, val: i64) {
+    let addr = 0x80000000 | (bus << 16) | (dev << 11) | (fn_num << 8) | ((reg & 0x3F) << 2)
+    outl(0xCF8, addr)
+    outl(0xCFC, val)
+}
+fn vio_w32(b: i64, o: i64, v: i64) { outl(b + o, v) }
+fn vio_w16(b: i64, o: i64, v: i64) { outw(b + o, v) }
+fn vio_w8(b: i64, o: i64, v: i64) { outb(b + o, v) }
+
+fn sp(ch: i64) { serial_putc(ch) }
+fn sp_nib(v: i64) {
+    if v < 10 { sp(48 + v) } else { sp(55 + v) }
+    0
+}
+fn sp_hex(v: i64) {
+    sp_nib((v >> 4) & 0xF)
+    sp_nib(v & 0xF)
+    0
+}
+fn sp_dec(v: i64) {
+    if v >= 10 { sp_dec(v / 10) }
+    sp(48 + v % 10)
+    0
+}
+fn sp_mac(a: i64) {
+    unsafe {
+        sp_hex(*(a as *u8)); sp(58)
+        sp_hex(*((a + 1) as *u8)); sp(58)
+        sp_hex(*((a + 2) as *u8)); sp(58)
+        sp_hex(*((a + 3) as *u8)); sp(58)
+        sp_hex(*((a + 4) as *u8)); sp(58)
+        sp_hex(*((a + 5) as *u8))
+    }
+    0
+}
+
+let mut io_base = 0
+let mut rx_desc = 0
+let mut tx_desc = 0
+let mut tx_buf = 0
+
+fn vq_total() -> i64 {
+    let da = 16 * QSZ + 4 + 2 * QSZ
+    let a_da = (da + PAGE - 1) / PAGE * PAGE
+    let u = 4 + 8 * QSZ
+    let a_u = (u + PAGE - 1) / PAGE * PAGE
+    a_da + a_u
+}
+fn vq_alloc() -> i64 {
+    let raw = alloc(vq_total() + PAGE)
+    let aligned = (raw + PAGE - 1) / PAGE * PAGE
+    let mut z = 0
+    unsafe { for z < vq_total() { *((aligned + z) as *u8) = 0; z = z + 1 } }
+    aligned
+}
+fn post_rx(buf_addr: i64) {
+    let avail_off = 16 * QSZ
+    unsafe {
+        let idx = *((rx_desc + avail_off + 2) as *u16) & (QSZ - 1)
+        *((rx_desc + idx * 16) as *i64) = buf_addr
+        *((rx_desc + idx * 16 + 8) as *u32) = 1526
+        *((rx_desc + idx * 16 + 12) as *u16) = 2
+        *((rx_desc + avail_off + 4 + idx * 2) as *u16) = idx
+        asm("mfence")
+        *((rx_desc + avail_off + 2) as *u16) = *((rx_desc + avail_off + 2) as *u16) + 1
+    }
+    vio_w16(io_base, 0x10, 0)
+}
+fn tx_send(buf: i64, len: i64) {
+    let avail_off = 16 * QSZ
+    unsafe {
+        let idx = *((tx_desc + avail_off + 2) as *u16) & (QSZ - 1)
+        let mut i = 0
+        for i < len { *((tx_buf + i) as *u8) = *((buf + i) as *u8); i = i + 1 }
+        asm("mfence")
+        *((tx_desc + idx * 16) as *i64) = tx_buf
+        *((tx_desc + idx * 16 + 8) as *u32) = len
+        *((tx_desc + idx * 16 + 12) as *u16) = 0
+        *((tx_desc + avail_off + 4 + idx * 2) as *u16) = idx
+        asm("mfence")
+        *((tx_desc + avail_off + 2) as *u16) = *((tx_desc + avail_off + 2) as *u16) + 1
+    }
+    vio_w16(io_base, 0x10, 1)
+}
+
+// Drain all pending RX frames (discard them)
+fn rx_drain() {
+    let avail_off = 16 * QSZ
+    let used_off = rx_desc + (avail_off + 4 + QSZ * 2 + PAGE - 1) / PAGE * PAGE
+    unsafe { let mut seen = *((used_off + 2) as *u16) }
+    let mut limit = 100
+    for limit > 0 {
+        unsafe { let nu = *((used_off + 2) as *u16) }
+        if nu != seen {
+            let ei = (nu - 1) & (QSZ - 1)
+            unsafe {
+                let desc_id = *((used_off + 4 + ei * 8) as *u16)
+                let buf_addr = *((rx_desc + desc_id * 16) as *i64)
+            }
+            post_rx(buf_addr)
+            seen = nu
+        }
+        limit = limit - 1
+    }
+}
+
+fn efi_main() -> i64 {
+    sp(10)
+    serial_print("=== M2: IP+UDP+DNS over virtio-net ===")
+    sp(10)
+
+    // PCI scan
+    let mut found = 0
+    let mut bus = 0
+    for bus < 4 {
+        let mut dev = 0
+        for dev < 32 {
+            let v = pci_cfg_read(bus, dev, 0, 0)
+            if (v & 0xFFFF) == 0x1AF4 {
+                let d = (v >> 16) & 0xFFFF
+                if d == 0x1000 || d == 0x1041 || d == 0x0200 {
+                    serial_print("Found virtio-net")
+                    sp(10)
+                    found = 1
+                    let bar0 = pci_cfg_read(bus, dev, 0, 4)
+                    io_base = bar0 & ~3
+                    let cmd = pci_cfg_read(bus, dev, 0, 1)
+                    pci_cfg_write32(bus, dev, 0, 1, cmd | 5)
+                }
+            }
+            dev = dev + 1
+        }
+        bus = bus + 1
+    }
+    if !(found == 1) {
+        serial_print("FATAL: no virtio-net")
+        sp(10)
+        halt()
+    }
+
+    // Legacy virtio init
+    vio_w8(io_base, 0x12, 0)
+    vio_w8(io_base, 0x12, 1)
+    vio_w8(io_base, 0x12, 3)
+    vio_w32(io_base, 0x04, 0)
+
+    // RX queue
+    vio_w16(io_base, 0x0E, 0)
+    rx_desc = vq_alloc()
+    vio_w32(io_base, 0x08, rx_desc / PAGE)
+
+    // TX queue
+    vio_w16(io_base, 0x0E, 1)
+    tx_desc = vq_alloc()
+    vio_w32(io_base, 0x08, tx_desc / PAGE)
+
+    vio_w8(io_base, 0x12, 4)
+
+    // TX buffer
+    tx_buf = alloc(1526)
+    let mut z = 0
+    unsafe {
+        for z < 1526 { *((tx_buf + z) as *u8) = 0; z = z + 1 }
+
+        // Post 8 RX buffers
+        let rxb0 = alloc(1526)
+        let rxb1 = alloc(1526)
+        let rxb2 = alloc(1526)
+        let rxb3 = alloc(1526)
+        let rxb4 = alloc(1526)
+        let rxb5 = alloc(1526)
+        let rxb6 = alloc(1526)
+        let rxb7 = alloc(1526)
+        z = 0
+        for z < 1526 { *((rxb0 + z) as *u8) = 0; z = z + 1 }
+        z = 0
+        for z < 1526 { *((rxb1 + z) as *u8) = 0; z = z + 1 }
+        z = 0
+        for z < 1526 { *((rxb2 + z) as *u8) = 0; z = z + 1 }
+        z = 0
+        for z < 1526 { *((rxb3 + z) as *u8) = 0; z = z + 1 }
+    }
+    z = 0
+    unsafe {
+        for z < 1526 { *((rxb4 + z) as *u8) = 0; z = z + 1 }
+        z = 0
+        for z < 1526 { *((rxb5 + z) as *u8) = 0; z = z + 1 }
+        z = 0
+        for z < 1526 { *((rxb6 + z) as *u8) = 0; z = z + 1 }
+        z = 0
+        for z < 1526 { *((rxb7 + z) as *u8) = 0; z = z + 1 }
+    }
+    post_rx(rxb0)
+    post_rx(rxb1)
+    post_rx(rxb2)
+    post_rx(rxb3)
+    post_rx(rxb4)
+    post_rx(rxb5)
+    post_rx(rxb6)
+    post_rx(rxb7)
+
+    // --- Phase 1: ARP-resolve 10.0.2.3 ---
+    serial_print("ARP-resolving 10.0.2.3...")
+    sp(10)
+
+    let arp_buf = alloc(52)
+    let mut i = 0
+    unsafe {
+        for i < 52 { *((arp_buf + i) as *u8) = 0; i = i + 1 }
+        let eth = arp_buf + 10
+        *(eth as *u32) = 0xFFFFFFFF
+        *((eth + 4) as *u16) = 0xFFFF
+        *((eth + 6) as *u16) = 0x5452
+        *((eth + 8) as *u32) = 0x56341200
+        *((eth + 12) as *u16) = 0x0608
+        let p = eth + 14
+        *(p as *u16) = 0x0100
+        *((p + 2) as *u16) = 0x0008
+        *((p + 4) as *u8) = 6
+        *((p + 5) as *u8) = 4
+        *((p + 6) as *u16) = 0x0100
+        *((p + 8) as *u16) = 0x5452
+        *((p + 10) as *u32) = 0x56341200
+        *((p + 14) as *u32) = 0x0F02000A
+        *((p + 18) as *u32) = 0
+        *((p + 22) as *u16) = 0
+        *((p + 24) as *u32) = 0x0302000A
+    }
+
+    tx_send(arp_buf, 52)
+
+    // Poll for ARP reply
+    let avail_off = 16 * QSZ
+    let used_off = rx_desc + (avail_off + 4 + QSZ * 2 + PAGE - 1) / PAGE * PAGE
+    unsafe { let mut seen = *((used_off + 2) as *u16) }
+    let mut dns_mac = 0
+    let mut mac_ok = 0
+    let mut t = 300000000
+    let mut arp_cnt = 0
+
+    for t > 0 {
+        unsafe { let nu = *((used_off + 2) as *u16) }
+        if nu != seen {
+            let ei = (nu - 1) & (QSZ - 1)
+            unsafe {
+                let desc_id = *((used_off + 4 + ei * 8) as *u16)
+                let wlen = *((used_off + 4 + ei * 8 + 4) as *u32)
+                let buf_addr = *((rx_desc + desc_id * 16) as *i64)
+                let frame = buf_addr + 10
+                let ethtype = (*((frame + 12) as *u8) << 8) | *((frame + 13) as *u8)
+            }
+            if ethtype == 0x0806 {
+                unsafe { let arp_op = (*((frame + 20) as *u8) << 8) | *((frame + 21) as *u8) }
+                if arp_op == 2 {
+                    serial_print("MAC=")
+                    sp_mac(frame + 22)
+                    sp(10)
+                    unsafe { dns_mac = (*((frame + 22) as *u8) << 40) | (*((frame + 23) as *u8) << 32) | (*((frame + 24) as *u8) << 24) | (*((frame + 25) as *u8) << 16) | (*((frame + 26) as *u8) << 8) | *((frame + 27) as *u8) }
+                    mac_ok = 1
+                    t = 0
+                }
+            }
+            post_rx(buf_addr)
+            seen = nu
+        }
+        arp_cnt = arp_cnt + 1
+        if arp_cnt == 50000000 {
+            tx_send(arp_buf, 52)
+            arp_cnt = 0
+        }
+        t = t - 1
+    }
+    if !(mac_ok == 1) {
+        serial_print("ARP TIMEOUT")
+        sp(10)
+        halt()
+    }
+
+    // --- Phase 2: Send DNS query for example.com ---
+    // DNS query: 12 hdr + 13 QNAME + 2 QTYPE + 2 QCLASS = 29 bytes
+    // UDP: 8 + 29 = 37 bytes;  IP: 20 + 37 = 57 bytes
+    serial_print("Sending DNS query for example.com ...")
+    sp(10)
+
+    let pkt = alloc(90)
+    i = 0
+    unsafe {
+        for i < 90 { *((pkt + i) as *u8) = 0; i = i + 1 }
+
+        // Ethernet header at pkt+10
+        let e = pkt + 10
+        // dst MAC
+        *((e + 0) as *u8) = (dns_mac >> 40) & 0xFF
+        *((e + 1) as *u8) = (dns_mac >> 32) & 0xFF
+        *((e + 2) as *u8) = (dns_mac >> 24) & 0xFF
+        *((e + 3) as *u8) = (dns_mac >> 16) & 0xFF
+        *((e + 4) as *u8) = (dns_mac >> 8) & 0xFF
+        *((e + 5) as *u8) = dns_mac & 0xFF
+        // src MAC 52:54:00:12:34:56
+        *((e + 6) as *u8) = 0x52; *((e + 7) as *u8) = 0x54
+        *((e + 8) as *u8) = 0x00; *((e + 9) as *u8) = 0x12
+        *((e + 10) as *u8) = 0x34; *((e + 11) as *u8) = 0x56
+        // EtherType = IPv4
+        *((e + 12) as *u8) = 0x08; *((e + 13) as *u8) = 0x00
+    }
+
+    // IPv4 header at e+14
+    let ip = e + 14
+    unsafe {
+        *((ip + 0) as *u8) = 0x45
+        *((ip + 2) as *u8) = 0x00; *((ip + 3) as *u8) = 0x39  // total=57
+        *((ip + 4) as *u8) = 0xAB; *((ip + 5) as *u8) = 0xCD
+        *((ip + 6) as *u8) = 0x40; *((ip + 7) as *u8) = 0x00
+        *((ip + 8) as *u8) = 64    // TTL
+        *((ip + 9) as *u8) = 17    // UDP
+        // src IP 10.0.2.15
+        *((ip + 12) as *u8) = 0x0A; *((ip + 13) as *u8) = 0x00
+        *((ip + 14) as *u8) = 0x02; *((ip + 15) as *u8) = 0x0F
+        // dst IP 10.0.2.3
+        *((ip + 16) as *u8) = 0x0A; *((ip + 17) as *u8) = 0x00
+        *((ip + 18) as *u8) = 0x02; *((ip + 19) as *u8) = 0x03
+    }
+    // IPv4 checksum
+    let mut sum = 0
+    i = 0
+    for i < 20 {
+        unsafe { sum = sum + ((*((ip + i) as *u8) << 8) | *((ip + i + 1) as *u8)) }
+        i = i + 2
+    }
+    sum = (sum & 0xFFFF) + (sum >> 16)
+    sum = (sum & 0xFFFF) + (sum >> 16)
+    let csum = ~sum & 0xFFFF
+    unsafe {
+        *((ip + 10) as *u8) = (csum >> 8) & 0xFF
+        *((ip + 11) as *u8) = csum & 0xFF
+
+        // UDP header at ip+20
+        let udp = ip + 20
+        *((udp + 0) as *u8) = 0x30; *((udp + 1) as *u8) = 0x39  // src port 12345
+        *((udp + 2) as *u8) = 0x00; *((udp + 3) as *u8) = 0x35  // dst port 53
+        *((udp + 4) as *u8) = 0x00; *((udp + 5) as *u8) = 0x25  // UDP len=37
+        *((udp + 6) as *u8) = 0x00; *((udp + 7) as *u8) = 0x00  // checksum=0 (skip)
+
+        // DNS query at udp+8
+        let dns = udp + 8
+        *((dns + 0) as *u8) = 0xD2; *((dns + 1) as *u8) = 0x07  // ID
+        *((dns + 2) as *u8) = 0x01; *((dns + 3) as *u8) = 0x00  // flags RD=1
+        *((dns + 4) as *u8) = 0x00; *((dns + 5) as *u8) = 0x01  // QDCOUNT=1
+        *((dns + 6) as *u8) = 0x00; *((dns + 7) as *u8) = 0x00  // ANCOUNT=0
+        *((dns + 8) as *u8) = 0x00; *((dns + 9) as *u8) = 0x00  // NSCOUNT=0
+        *((dns + 10) as *u8) = 0x00; *((dns + 11) as *u8) = 0x00 // ARCOUNT=0
+        // QNAME: example.com
+        *((dns + 12) as *u8) = 7
+    }
+    unsafe {
+        *((dns + 13) as *u8) = 'e'; *((dns + 14) as *u8) = 'x'; *((dns + 15) as *u8) = 'a'
+        *((dns + 16) as *u8) = 'm'; *((dns + 17) as *u8) = 'p'; *((dns + 18) as *u8) = 'l'
+        *((dns + 19) as *u8) = 'e'
+        *((dns + 20) as *u8) = 3
+        *((dns + 21) as *u8) = 'c'; *((dns + 22) as *u8) = 'o'; *((dns + 23) as *u8) = 'm'
+        *((dns + 24) as *u8) = 0
+        *((dns + 25) as *u8) = 0x00; *((dns + 26) as *u8) = 0x01 // QTYPE=A
+        *((dns + 27) as *u8) = 0x00; *((dns + 28) as *u8) = 0x01 // QCLASS=IN
+
+        tx_send(pkt, 81)
+        serial_print("Query sent, waiting...")
+        sp(10)
+
+        // --- Phase 3: Poll for DNS response ---
+        seen = *((used_off + 2) as *u16)
+    }
+    t = 300000000
+    let mut got_dns = 0
+    arp_cnt = 0
+
+    for t > 0 {
+        unsafe { let nu = *((used_off + 2) as *u16) }
+        if nu != seen {
+            let ei = (nu - 1) & (QSZ - 1)
+            unsafe {
+                let desc_id = *((used_off + 4 + ei * 8) as *u16)
+                let wlen = *((used_off + 4 + ei * 8 + 4) as *u32)
+                let buf_addr = *((rx_desc + desc_id * 16) as *i64)
+                let frame = buf_addr + 10
+                let ethtype = (*((frame + 12) as *u8) << 8) | *((frame + 13) as *u8)
+            }
+
+            if ethtype == 0x0800 {
+                unsafe {
+                    let ihl = *((frame + 14) as *u8) & 0x0F
+                    let proto = *((frame + 23) as *u8)
+                }
+                if proto == 17 {
+                    let dns_off = 14 + ihl * 4 + 8
+
+                    serial_print("DNS response received")
+                    sp(10)
+
+                    // Source IP
+                    serial_print("from ")
+                    unsafe {
+                        sp_dec(*((frame + 26) as *u8))
+                        sp(46)
+                        sp_dec(*((frame + 27) as *u8))
+                        sp(46)
+                        sp_dec(*((frame + 28) as *u8))
+                        sp(46)
+                        sp_dec(*((frame + 29) as *u8))
+                        sp(10)
+
+                        // Answer count
+                        let ancount = (*((frame + dns_off + 6) as *u8) << 8) | *((frame + dns_off + 7) as *u8)
+                    }
+                    serial_print("Answers: ")
+                    sp_dec(ancount)
+                    sp(10)
+
+                    if ancount > 0 {
+                        let ans = dns_off + 29
+                        unsafe { let rtype = (*((frame + ans + 2) as *u8) << 8) | *((frame + ans + 3) as *u8) }
+                        if rtype == 1 {
+                            serial_print("A record: ")
+                            unsafe {
+                                sp_dec(*((frame + ans + 12) as *u8))
+                                sp(46)
+                                sp_dec(*((frame + ans + 13) as *u8))
+                                sp(46)
+                                sp_dec(*((frame + ans + 14) as *u8))
+                                sp(46)
+                                sp_dec(*((frame + ans + 15) as *u8))
+                            }
+                            sp(10)
+                        }
+                        got_dns = 1
+                    }
+                    t = 0
+                }
+            }
+
+            post_rx(buf_addr)
+            seen = nu
+        }
+
+        arp_cnt = arp_cnt + 1
+        if arp_cnt == 50000000 {
+            tx_send(arp_buf, 52)
+            arp_cnt = 0
+        }
+        t = t - 1
+    }
+
+    if !(got_dns == 1) {
+        serial_print("TIMEOUT")
+        sp(10)
+    }
+
+    serial_print("=== M2 DONE ===")
+    sp(10)
+    halt()
+}

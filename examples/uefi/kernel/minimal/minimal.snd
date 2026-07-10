@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+fn efi_main() -> i64 {
+    serial_print("Sond bare-metal kernel booting...")
+    exit_boot_services()
+    serial_print("Kernel now owns the machine.")
+    halt()
+}

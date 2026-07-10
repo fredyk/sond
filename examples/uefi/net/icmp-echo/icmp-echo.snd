@@ -1,0 +1,54 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+unsafe
+
+fn icmp_checksum(buf: i64, len: i64) -> i64 {
+    let mut sum = 0
+    let mut i = 0
+    for i + 1 < len {
+        unsafe {
+            let b0 = *((buf + i) as *u8)
+            let b1 = *((buf + i + 1) as *u8)
+        }
+        let word = b0 << 8 | b1
+        sum = sum + word
+        i = i + 2
+    }
+    if i < len {
+        unsafe { let b0 = *((buf + i) as *u8) }
+        sum = sum + b0 << 8
+    }
+    for sum >> 16 != 0 {
+        sum = (sum & 0xffff) + (sum >> 16)
+    }
+    sum ^ 0xffff
+}
+
+fn efi_main() -> i64 {
+    let buf = alloc(64)
+    unsafe {
+        *(buf as *u8) = 8
+        *((buf + 1) as *u8) = 0
+        *((buf + 2) as *u8) = 0
+        *((buf + 3) as *u8) = 0
+    }
+    let build_echo_reply = fn(buf: i64, len: i64) {
+        unsafe {
+            *(buf as *u8) = 0
+            *((buf + 2) as *u8) = 0
+            *((buf + 3) as *u8) = 0
+            let cs = icmp_checksum(buf, len)
+            *((buf + 2) as *u8) = cs >> 8
+            *((buf + 3) as *u8) = cs & 0xff
+        }
+    }
+    build_echo_reply(buf, 64)
+    unsafe {
+        let typ = *(buf as *u8)
+        let cs = *((buf + 2) as *u8) << 8 | *((buf + 3) as *u8)
+    }
+    print_int(typ)
+    print_int(cs)
+    0
+}

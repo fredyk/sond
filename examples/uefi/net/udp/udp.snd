@@ -1,0 +1,44 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+unsafe
+
+fn efi_main() -> i64 {
+    let mut buf: i64
+    buf = alloc(12)
+
+    // Build UDP header: src_port(2) dst_port(2) length(2) checksum(2)
+    // be16 write for src port = 12345
+    unsafe {
+        *((buf + 0) as *u8) = 12345 >> 8
+        *((buf + 1) as *u8) = 12345 & 0xFF
+        // dst port = 53
+        *((buf + 2) as *u8) = 53 >> 8
+        *((buf + 3) as *u8) = 53 & 0xFF
+        // length = 16
+        *((buf + 4) as *u8) = 16 >> 8
+        *((buf + 5) as *u8) = 16 & 0xFF
+        // checksum = 0
+        *((buf + 6) as *u8) = 0 >> 8
+        *((buf + 7) as *u8) = 0 & 0xFF
+
+        // Parse back: be16 read
+        let mut src: i64
+        src = *((buf + 0) as *u8) << 8 | *((buf + 1) as *u8)
+        let mut dst: i64
+        dst = *((buf + 2) as *u8) << 8 | *((buf + 3) as *u8)
+        let mut len: i64
+        len = *((buf + 4) as *u8) << 8 | *((buf + 5) as *u8)
+    }
+
+    serial_int(src)
+    serial_print(" ")
+    serial_int(dst)
+    serial_print(" ")
+    serial_int(len)
+    serial_print("\n")
+    serial_print("udp ok")
+
+    halt()
+    0
+}

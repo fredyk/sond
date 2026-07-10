@@ -1,0 +1,136 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Clean-room SSH banner + KEXINIT over TCP using the TCP-server library.
+// Original work; no third-party source copied.
+
+unsafe
+
+include "x86_64/net/tcp-server.snd"
+
+fn efi_main() -> i64 {
+    tcp_start()
+    let rx = alloc(2048)
+
+    // Build the SSH banner: "SSH-2.0-Sond_0.1\r\n" (18 bytes)
+    let banner = alloc(18)
+    unsafe {
+        *(banner as *u8) = 'S'; *((banner + 1) as *u8) = 'S'; *((banner + 2) as *u8) = 'H'
+        *((banner + 3) as *u8) = '-'; *((banner + 4) as *u8) = '2'; *((banner + 5) as *u8) = '.'
+        *((banner + 6) as *u8) = '0'; *((banner + 7) as *u8) = '-'; *((banner + 8) as *u8) = 'S'
+        *((banner + 9) as *u8) = 'o'; *((banner + 10) as *u8) = 'n'; *((banner + 11) as *u8) = 'd'
+        *((banner + 12) as *u8) = '_'; *((banner + 13) as *u8) = '0'; *((banner + 14) as *u8) = '.'
+        *((banner + 15) as *u8) = '1'; *((banner + 16) as *u8) = 0x0D; *((banner + 17) as *u8) = 0x0A
+
+        // Build the KEXINIT SSH binary packet (192 bytes)
+        // SSH binary packet header: uint32 packet_length, byte padding_length
+        // packet_length = 1 + payload_len(182) + padding_len(5) = 188
+        // (4 + 188) = 192, multiple of 8, >= 16. padding_len = 5 >= 4.
+        let pk = alloc(256)
+        tb32(pk, 188)
+        *((pk + 4) as *u8) = 5
+
+        // Payload starts at pk+5
+        // SSH_MSG_KEXINIT = 20
+        *((pk + 5) as *u8) = 20
+    }
+
+    // 16-byte cookie (all zeros)
+    let mut i = 1
+    for i < 17 {
+        unsafe { *((pk + 5 + i) as *u8) = 0 }
+        i = i + 1
+    }
+
+    // Name-list 1: kex_algorithms = "curve25519-sha256" (17 bytes)
+    tb32(pk + 22, 17)
+    unsafe {
+        *((pk + 26) as *u8) = 'c'; *((pk + 27) as *u8) = 'u'; *((pk + 28) as *u8) = 'r'; *((pk + 29) as *u8) = 'v'
+        *((pk + 30) as *u8) = 'e'; *((pk + 31) as *u8) = '2'; *((pk + 32) as *u8) = '5'; *((pk + 33) as *u8) = '5'
+        *((pk + 34) as *u8) = '1'; *((pk + 35) as *u8) = '9'; *((pk + 36) as *u8) = '-'; *((pk + 37) as *u8) = 's'
+        *((pk + 38) as *u8) = 'h'; *((pk + 39) as *u8) = 'a'; *((pk + 40) as *u8) = '2'; *((pk + 41) as *u8) = '5'
+        *((pk + 42) as *u8) = '6'
+
+        // Name-list 2: server_host_key_algorithms = "ssh-ed25519" (11 bytes)
+        tb32(pk + 43, 11)
+        *((pk + 47) as *u8) = 's'; *((pk + 48) as *u8) = 's'; *((pk + 49) as *u8) = 'h'; *((pk + 50) as *u8) = '-'
+        *((pk + 51) as *u8) = 'e'; *((pk + 52) as *u8) = 'd'; *((pk + 53) as *u8) = '2'; *((pk + 54) as *u8) = '5'
+        *((pk + 55) as *u8) = '5'; *((pk + 56) as *u8) = '1'; *((pk + 57) as *u8) = '9'
+
+        // Name-list 3: encryption_algorithms_client_to_server = "chacha20-poly1305@openssh.com" (29 bytes)
+        tb32(pk + 58, 29)
+        *((pk + 62) as *u8) = 'c'; *((pk + 63) as *u8) = 'h'; *((pk + 64) as *u8) = 'a'; *((pk + 65) as *u8) = 'c'
+        *((pk + 66) as *u8) = 'h'; *((pk + 67) as *u8) = 'a'; *((pk + 68) as *u8) = '2'; *((pk + 69) as *u8) = '0'
+        *((pk + 70) as *u8) = '-'; *((pk + 71) as *u8) = 'p'; *((pk + 72) as *u8) = 'o'; *((pk + 73) as *u8) = 'l'
+        *((pk + 74) as *u8) = 'y'; *((pk + 75) as *u8) = '1'; *((pk + 76) as *u8) = '3'; *((pk + 77) as *u8) = '0'
+        *((pk + 78) as *u8) = '5'; *((pk + 79) as *u8) = '@'; *((pk + 80) as *u8) = 'o'; *((pk + 81) as *u8) = 'p'
+        *((pk + 82) as *u8) = 'e'; *((pk + 83) as *u8) = 'n'; *((pk + 84) as *u8) = 's'; *((pk + 85) as *u8) = 's'
+    }
+    unsafe {
+        *((pk + 86) as *u8) = 'h'; *((pk + 87) as *u8) = '.'; *((pk + 88) as *u8) = 'c'; *((pk + 89) as *u8) = 'o'
+        *((pk + 90) as *u8) = 'm'
+
+        // Name-list 4: encryption_algorithms_server_to_client = "chacha20-poly1305@openssh.com" (29 bytes)
+        tb32(pk + 91, 29)
+        *((pk + 95) as *u8) = 'c'; *((pk + 96) as *u8) = 'h'; *((pk + 97) as *u8) = 'a'; *((pk + 98) as *u8) = 'c'
+        *((pk + 99) as *u8) = 'h'; *((pk + 100) as *u8) = 'a'; *((pk + 101) as *u8) = '2'; *((pk + 102) as *u8) = '0'
+        *((pk + 103) as *u8) = '-'; *((pk + 104) as *u8) = 'p'; *((pk + 105) as *u8) = 'o'; *((pk + 106) as *u8) = 'l'
+        *((pk + 107) as *u8) = 'y'; *((pk + 108) as *u8) = '1'; *((pk + 109) as *u8) = '3'; *((pk + 110) as *u8) = '0'
+        *((pk + 111) as *u8) = '5'; *((pk + 112) as *u8) = '@'; *((pk + 113) as *u8) = 'o'; *((pk + 114) as *u8) = 'p'
+        *((pk + 115) as *u8) = 'e'; *((pk + 116) as *u8) = 'n'; *((pk + 117) as *u8) = 's'; *((pk + 118) as *u8) = 's'
+        *((pk + 119) as *u8) = 'h'; *((pk + 120) as *u8) = '.'; *((pk + 121) as *u8) = 'c'; *((pk + 122) as *u8) = 'o'
+        *((pk + 123) as *u8) = 'm'
+
+        // Name-list 5: mac_algorithms_client_to_server = "hmac-sha2-256" (13 bytes)
+        tb32(pk + 124, 13)
+        *((pk + 128) as *u8) = 'h'; *((pk + 129) as *u8) = 'm'; *((pk + 130) as *u8) = 'a'; *((pk + 131) as *u8) = 'c'
+        *((pk + 132) as *u8) = '-'; *((pk + 133) as *u8) = 's'; *((pk + 134) as *u8) = 'h'; *((pk + 135) as *u8) = 'a'
+        *((pk + 136) as *u8) = '2'; *((pk + 137) as *u8) = '-'; *((pk + 138) as *u8) = '2'; *((pk + 139) as *u8) = '5'
+        *((pk + 140) as *u8) = '6'
+    }
+
+    // Name-list 6: mac_algorithms_server_to_client = "hmac-sha2-256" (13 bytes)
+    tb32(pk + 141, 13)
+    unsafe {
+        *((pk + 145) as *u8) = 'h'; *((pk + 146) as *u8) = 'm'; *((pk + 147) as *u8) = 'a'; *((pk + 148) as *u8) = 'c'
+        *((pk + 149) as *u8) = '-'; *((pk + 150) as *u8) = 's'; *((pk + 151) as *u8) = 'h'; *((pk + 152) as *u8) = 'a'
+        *((pk + 153) as *u8) = '2'; *((pk + 154) as *u8) = '-'; *((pk + 155) as *u8) = '2'; *((pk + 156) as *u8) = '5'
+        *((pk + 157) as *u8) = '6'
+
+        // Name-list 7: compression_algorithms_client_to_server = "none" (4 bytes)
+        tb32(pk + 158, 4)
+        *((pk + 162) as *u8) = 'n'; *((pk + 163) as *u8) = 'o'; *((pk + 164) as *u8) = 'n'; *((pk + 165) as *u8) = 'e'
+
+        // Name-list 8: compression_algorithms_server_to_client = "none" (4 bytes)
+        tb32(pk + 166, 4)
+        *((pk + 170) as *u8) = 'n'; *((pk + 171) as *u8) = 'o'; *((pk + 172) as *u8) = 'n'; *((pk + 173) as *u8) = 'e'
+    }
+
+    // Name-list 9: languages_client_to_server = "" (0 bytes)
+    tb32(pk + 174, 0)
+
+    // Name-list 10: languages_server_to_client = "" (0 bytes)
+    tb32(pk + 178, 0)
+
+    // first_kex_packet_follows = 0
+    unsafe { *((pk + 182) as *u8) = 0 }
+
+    // reserved = uint32 0
+    tb32(pk + 183, 0)
+
+    // padding (5 bytes at pk+187..pk+191) is already zero from alloc
+
+    let mut phase = 0
+    for {
+        let n = tcp_poll(rx)
+        n = n  // suppress unused warning
+        if tcp_established() == 1 {
+            if phase == 0 {
+                tcp_send(banner, 18)
+                tcp_send(pk, 192)
+                phase = 1
+            }
+        }
+    }
+    0
+}

@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+fn efi_main() -> i64 {
+    let mut k = readkey()
+    if k == 121 {
+        print("you said yes")
+    } else {
+        print("not a yes")
+    }
+    0
+}

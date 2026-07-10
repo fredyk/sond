@@ -1,0 +1,94 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Base64 encoding per RFC 4648, Sond program for UEFI
+// Test: "Man" → "TWFu"
+
+unsafe
+
+fn b64_char(v: i64) -> i64 {
+    if v < 26 {
+        'A' + v
+    } else {
+        if v < 52 {
+            'a' + (v - 26)
+        } else {
+            if v < 62 {
+                '0' + (v - 52)
+            } else {
+                if v == 62 {
+                    '+'
+                } else {
+                    '/'
+                }
+            }
+        }
+    }
+}
+
+fn b64_encode(inbuf: i64, inlen: i64, outbuf: i64) -> i64 {
+    let mut i = 0
+    let mut out = outbuf
+    let mut full = inlen / 3
+    let mut left = inlen % 3
+
+    for i < full {
+        unsafe {
+            let mut b0 = *((inbuf + i * 3) as *u8)
+            let mut b1 = *((inbuf + i * 3 + 1) as *u8)
+            let mut b2 = *((inbuf + i * 3 + 2) as *u8)
+
+            *(out as *u8) = b64_char(b0 >> 2)
+            *((out + 1) as *u8) = b64_char(((b0 & 3) << 4) | (b1 >> 4))
+            *((out + 2) as *u8) = b64_char(((b1 & 15) << 2) | (b2 >> 6))
+            *((out + 3) as *u8) = b64_char(b2 & 63)
+        }
+
+        out = out + 4
+        i = i + 1
+    }
+
+    if left == 2 {
+        unsafe {
+            let mut b0 = *((inbuf + i * 3) as *u8)
+            let mut b1 = *((inbuf + i * 3 + 1) as *u8)
+            *(out as *u8) = b64_char(b0 >> 2)
+            *((out + 1) as *u8) = b64_char(((b0 & 3) << 4) | (b1 >> 4))
+            *((out + 2) as *u8) = b64_char((b1 & 15) << 2)
+            *((out + 3) as *u8) = '='
+        }
+    } else {
+        if left == 1 {
+            unsafe {
+                let mut b0 = *((inbuf + i * 3) as *u8)
+                *(out as *u8) = b64_char(b0 >> 2)
+                *((out + 1) as *u8) = b64_char((b0 & 3) << 4)
+                *((out + 2) as *u8) = '='
+                *((out + 3) as *u8) = '='
+            }
+        }
+    }
+
+    0
+}
+
+fn efi_main() -> i64 {
+    let mut input = alloc(3)
+    unsafe {
+        *(input as *u8) = 'M'
+        *((input + 1) as *u8) = 'a'
+        *((input + 2) as *u8) = 'n'
+    }
+
+    let mut output = alloc(4)
+    b64_encode(input, 3, output)
+
+    let mut i = 0
+    for i < 4 {
+        unsafe { print_char(*((output + i) as *u8)) }
+        i = i + 1
+    }
+    print_char('\n')
+
+    0
+}

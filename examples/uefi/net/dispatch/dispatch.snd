@@ -1,0 +1,136 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+unsafe
+
+fn efi_main() -> i64 {
+    // Allocate 42 bytes for the packet buffer
+    let buf = alloc(42)
+
+    // --- Build Ethernet frame ---
+    // dst MAC (6 bytes): 00:11:22:33:44:55
+    unsafe {
+        *((buf + 0) as *u8) = 0x00
+        *((buf + 1) as *u8) = 0x11
+        *((buf + 2) as *u8) = 0x22
+        *((buf + 3) as *u8) = 0x33
+        *((buf + 4) as *u8) = 0x44
+        *((buf + 5) as *u8) = 0x55
+
+        // src MAC (6 bytes): 00:AA:BB:CC:DD:EE
+        *((buf + 6) as *u8) = 0x00
+        *((buf + 7) as *u8) = 0xAA
+        *((buf + 8) as *u8) = 0xBB
+        *((buf + 9) as *u8) = 0xCC
+        *((buf + 10) as *u8) = 0xDD
+        *((buf + 11) as *u8) = 0xEE
+
+        // ethertype at offset 12: 0x0800 (big-endian)
+        *((buf + 12) as *u8) = 0x08
+        *((buf + 13) as *u8) = 0x00
+    }
+
+    // --- Build IPv4 header at offset 14 ---
+    // Byte 0: version=4, IHL=5 => 0x45
+    unsafe {
+        *((buf + 14) as *u8) = 0x45
+
+        // Byte 1: DSCP/ECN = 0
+        *((buf + 15) as *u8) = 0x00
+
+        // Bytes 2-3: total length = 20 (IP) + 8 (ICMP) = 28 => 0x001C
+        *((buf + 16) as *u8) = 0x00
+        *((buf + 17) as *u8) = 0x1C
+
+        // Bytes 4-5: identification = 0
+        *((buf + 18) as *u8) = 0x00
+        *((buf + 19) as *u8) = 0x00
+
+        // Bytes 6-7: flags+fragment offset = 0
+        *((buf + 20) as *u8) = 0x00
+        *((buf + 21) as *u8) = 0x00
+
+        // Byte 8: TTL = 64
+        *((buf + 22) as *u8) = 64
+    }
+
+    // Byte 9: protocol = 1 (ICMP)
+    unsafe {
+        *((buf + 23) as *u8) = 1
+
+        // Bytes 10-11: header checksum = 0 (not needed for this example)
+        *((buf + 24) as *u8) = 0x00
+        *((buf + 25) as *u8) = 0x00
+
+        // Bytes 12-15: src IP = 0xC0A80101 (192.168.1.1) big-endian
+        *((buf + 26) as *u8) = 0xC0
+        *((buf + 27) as *u8) = 0xA8
+        *((buf + 28) as *u8) = 0x01
+        *((buf + 29) as *u8) = 0x01
+
+        // Bytes 16-19: dst IP = 0xC0A80102 (192.168.1.2) big-endian
+        *((buf + 30) as *u8) = 0xC0
+        *((buf + 31) as *u8) = 0xA8
+        *((buf + 32) as *u8) = 0x01
+        *((buf + 33) as *u8) = 0x02
+    }
+
+    // --- Build ICMP header at offset 34 ---
+    // Byte 0: type = 8 (echo request)
+    unsafe {
+        *((buf + 34) as *u8) = 8
+
+        // Byte 1: code = 0
+        *((buf + 35) as *u8) = 0
+
+        // Bytes 2-3: checksum = 0
+        *((buf + 36) as *u8) = 0x00
+        *((buf + 37) as *u8) = 0x00
+
+        // Bytes 4-7: identifier + sequence (not needed for this example)
+        *((buf + 38) as *u8) = 0x00
+        *((buf + 39) as *u8) = 0x00
+        *((buf + 40) as *u8) = 0x00
+        *((buf + 41) as *u8) = 0x00
+
+        // --- Dispatch: walk the layers ---
+
+        // Read ethertype at offset 12 (big-endian 16-bit)
+        let eth_hi = *((buf + 12) as *u8)
+        let eth_lo = *((buf + 13) as *u8)
+    }
+    let ethertype = eth_hi << 8 | eth_lo
+
+    if ethertype == 0x0800 {
+        serial_print("ipv4")
+
+        // Read IP protocol at byte 9 of IP header (offset 23 from buf)
+        unsafe { let ip_proto = *((buf + 23) as *u8) }
+
+        if ip_proto == 1 {
+            serial_print("icmp")
+
+            // Read ICMP type at byte 0 of ICMP header (offset 34 from buf)
+            unsafe { let icmp_type = *((buf + 34) as *u8) }
+
+            if icmp_type == 8 {
+                serial_print("echo-request")
+            }
+        }
+    }
+
+    // serial_int the source IP (be32 at IP header offset 12 = buf+26)
+    unsafe {
+        let ip0 = *((buf + 26) as *u8)
+        let ip1 = *((buf + 27) as *u8)
+        let ip2 = *((buf + 28) as *u8)
+        let ip3 = *((buf + 29) as *u8)
+    }
+    let src_ip = ip0 << 24 | ip1 << 16 | ip2 << 8 | ip3
+    serial_int(src_ip)
+
+    serial_print("dispatch ok")
+
+    halt()
+    0
+}

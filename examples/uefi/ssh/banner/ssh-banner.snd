@@ -1,0 +1,246 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Clean-room SSH version-banner exchange over TCP/IPv4/virtio-net from RFCs
+// 4253/793/791/826. Original work; no third-party source copied.
+
+unsafe
+
+include "x86_64/drivers/net/virtio-net.snd"
+
+let MY_B0 = 10
+let MY_B1 = 0
+let MY_B2 = 2
+let MY_B3 = 15
+// Our MAC is the NIC's real hardware address, read from the device by the driver
+// (vnet_mac); hypervisors assign their own and filter inbound unicast on it.
+
+let mut sseq = 0x12345678
+let mut st = 0
+
+fn poke16b(a: i64, v: i64) {
+    unsafe {
+        *(a as *u8) = (v >> 8) & 0xFF
+        *((a + 1) as *u8) = v & 0xFF
+    }
+}
+
+fn poke32b(a: i64, v: i64) {
+    unsafe {
+        *(a as *u8) = (v >> 24) & 0xFF
+        *((a + 1) as *u8) = (v >> 16) & 0xFF
+        *((a + 2) as *u8) = (v >> 8) & 0xFF
+        *((a + 3) as *u8) = v & 0xFF
+    }
+}
+
+fn peek16b(a: i64) -> i64 {
+    unsafe { (*(a as *u8) << 8) | *((a + 1) as *u8) }
+}
+
+fn macp(a: i64, m0: i64, m1: i64, m2: i64, m3: i64, m4: i64, m5: i64) {
+    unsafe {
+        *(a as *u8) = m0; *((a + 1) as *u8) = m1; *((a + 2) as *u8) = m2
+        *((a + 3) as *u8) = m3; *((a + 4) as *u8) = m4; *((a + 5) as *u8) = m5
+    }
+}
+
+fn ip4p(a: i64, b0: i64, b1: i64, b2: i64, b3: i64) {
+    unsafe { *(a as *u8) = b0; *((a + 1) as *u8) = b1; *((a + 2) as *u8) = b2; *((a + 3) as *u8) = b3 }
+}
+
+fn cks16(buf: i64, len: i64) -> i64 {
+    let mut sum = 0
+    let mut i = 0
+    for i < len / 2 {
+        sum = sum + peek16b(buf + i * 2)
+        i = i + 1
+    }
+    if len & 1 == 1 {
+        unsafe { sum = sum + (*((buf + len - 1) as *u8) << 8) }
+    }
+    sum = (sum & 0xFFFF) + (sum >> 16)
+    sum = (sum & 0xFFFF) + (sum >> 16)
+    ~sum & 0xFFFF
+}
+
+fn tcpcsum(ip: i64, tp: i64, tlen: i64) -> i64 {
+    let t = alloc(512)
+    unsafe {
+        ip4p(t, *((ip + 12) as *u8), *((ip + 13) as *u8), *((ip + 14) as *u8), *((ip + 15) as *u8))
+        ip4p(t + 4, *((ip + 16) as *u8), *((ip + 17) as *u8), *((ip + 18) as *u8), *((ip + 19) as *u8))
+        *((t + 8) as *u8) = 0
+        *((t + 9) as *u8) = 6
+    }
+    poke16b(t + 10, tlen)
+    let mut j = 0
+    for j < tlen {
+        unsafe { *((t + 12 + j) as *u8) = *((tp + j) as *u8) }
+        j = j + 1
+    }
+    poke16b(t + 12 + 16, 0)
+    cks16(t, 12 + tlen)
+}
+
+fn efi_main() -> i64 {
+    // Leave the firmware BEFORE touching the network: from here on the memory comes
+    // from Sond's own heap and logs go to COM1: the NIC is driven by a kernel, not a
+    // UEFI app. The whole driver→TCP→SSH stack runs with Boot Services gone.
+    exit_boot_services()
+    let ok = vnet_init()
+    if ok == 0 {
+        print("vnet_init FAILED")
+        return 1
+    }
+    print("vnet_init ok")
+    let p = alloc(1514)
+    let r = alloc(1514)
+    macp(p, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF)
+    macp(p + 6, vnet_mac(0), vnet_mac(1), vnet_mac(2), vnet_mac(3), vnet_mac(4), vnet_mac(5))
+    poke16b(p + 12, 0x0806)
+    poke16b(p + 14, 1); poke16b(p + 16, 0x0800)
+    unsafe { *((p + 18) as *u8) = 6; *((p + 19) as *u8) = 4 }
+    poke16b(p + 20, 1)
+    macp(p + 22, vnet_mac(0), vnet_mac(1), vnet_mac(2), vnet_mac(3), vnet_mac(4), vnet_mac(5))
+    ip4p(p + 28, MY_B0, MY_B1, MY_B2, MY_B3)
+    macp(p + 32, 0, 0, 0, 0, 0, 0)
+    ip4p(p + 38, MY_B0, MY_B1, MY_B2, MY_B3)
+    tx_send(p, 42)
+
+    for {
+        let n = rx_poll(r)
+        if n > 0 {
+            let et = peek16b(r + 12)
+            if et == 0x0806 {
+                let op = peek16b(r + 20)
+                unsafe {
+                    let ta0 = *((r + 38) as *u8); let ta1 = *((r + 39) as *u8)
+                    let ta2 = *((r + 40) as *u8); let ta3 = *((r + 41) as *u8)
+                }
+                if op == 1 && ta0 == MY_B0 && ta1 == MY_B1 && ta2 == MY_B2 && ta3 == MY_B3 {
+                    unsafe {
+                        macp(p, *((r + 6) as *u8), *((r + 7) as *u8), *((r + 8) as *u8), *((r + 9) as *u8), *((r + 10) as *u8), *((r + 11) as *u8))
+                        macp(p + 6, vnet_mac(0), vnet_mac(1), vnet_mac(2), vnet_mac(3), vnet_mac(4), vnet_mac(5))
+                        poke16b(p + 12, 0x0806)
+                        poke16b(p + 14, 1); poke16b(p + 16, 0x0800)
+                        *((p + 18) as *u8) = 6; *((p + 19) as *u8) = 4
+                        poke16b(p + 20, 2)
+                        macp(p + 22, vnet_mac(0), vnet_mac(1), vnet_mac(2), vnet_mac(3), vnet_mac(4), vnet_mac(5))
+                        ip4p(p + 28, MY_B0, MY_B1, MY_B2, MY_B3)
+                        macp(p + 32, *((r + 22) as *u8), *((r + 23) as *u8), *((r + 24) as *u8), *((r + 25) as *u8), *((r + 26) as *u8), *((r + 27) as *u8))
+                        ip4p(p + 38, *((r + 28) as *u8), *((r + 29) as *u8), *((r + 30) as *u8), *((r + 31) as *u8))
+                    }
+                    tx_send(p, 42)
+                }
+            }
+            if et == 0x0800 {
+                unsafe { let vihl = *((r + 14) as *u8) }
+                if vihl == 0x45 {
+                    unsafe { let pro = *((r + 23) as *u8) }
+                    if pro == 6 {
+                        unsafe {
+                            let d0 = *((r + 30) as *u8); let d1 = *((r + 31) as *u8)
+                            let d2 = *((r + 32) as *u8); let d3 = *((r + 33) as *u8)
+                        }
+                        if d0 == MY_B0 && d1 == MY_B1 && d2 == MY_B2 && d3 == MY_B3 {
+                            let dp = peek16b(r + 36)
+                            if dp == 22 {
+                                unsafe { let fl = *((r + 47) as *u8) }
+                                let peek32b = fn(a: i64) -> i64 {
+                                    unsafe { (*(a as *u8) << 24) | (*((a + 1) as *u8) << 16) | (*((a + 2) as *u8) << 8) | *((a + 3) as *u8) }
+                                }
+                                let ts = peek32b(r + 38)
+                                let tl = peek16b(r + 16)
+                                unsafe {
+                                    let thl = (*((r + 46) as *u8) >> 4) * 4
+                                    let tcpseg = tl - 20
+                                    let dlen = tcpseg - thl
+                                    let cp = peek16b(r + 34)
+                                    let sip0 = *((r + 26) as *u8); let sip1 = *((r + 27) as *u8)
+                                    let sip2 = *((r + 28) as *u8); let sip3 = *((r + 29) as *u8)
+                                }
+                                if fl & 2 == 2 && fl & 16 == 0 {
+                                    unsafe {
+                                        macp(p, *((r + 6) as *u8), *((r + 7) as *u8), *((r + 8) as *u8), *((r + 9) as *u8), *((r + 10) as *u8), *((r + 11) as *u8))
+                                        macp(p + 6, vnet_mac(0), vnet_mac(1), vnet_mac(2), vnet_mac(3), vnet_mac(4), vnet_mac(5))
+                                        poke16b(p + 12, 0x0800)
+                                        *((p + 14) as *u8) = 0x45; *((p + 15) as *u8) = 0
+                                        poke16b(p + 16, 40); poke16b(p + 18, 0); poke16b(p + 20, 0x4000)
+                                        *((p + 22) as *u8) = 64; *((p + 23) as *u8) = 6; poke16b(p + 24, 0)
+                                        ip4p(p + 26, MY_B0, MY_B1, MY_B2, MY_B3)
+                                        ip4p(p + 30, sip0, sip1, sip2, sip3)
+                                        poke16b(p + 34, 22); poke16b(p + 36, cp)
+                                        poke32b(p + 38, sseq); poke32b(p + 42, ts + 1)
+                                        *((p + 46) as *u8) = 0x50; *((p + 47) as *u8) = 0x12
+                                    }
+                                    poke16b(p + 48, 0x2000); poke16b(p + 50, 0); poke16b(p + 52, 0)
+                                    poke16b(p + 24, cks16(p + 14, 20))
+                                    poke16b(p + 50, tcpcsum(p + 14, p + 34, 20))
+                                    tx_send(p, 54)
+                                    sseq = sseq + 1
+                                    st = 1
+                                }
+                                if st == 1 && fl & 16 == 16 && fl & 2 == 0 {
+                                    st = 2
+                                    if dlen > 0 {
+                                        unsafe {
+                                            macp(p, *((r + 6) as *u8), *((r + 7) as *u8), *((r + 8) as *u8), *((r + 9) as *u8), *((r + 10) as *u8), *((r + 11) as *u8))
+                                            macp(p + 6, vnet_mac(0), vnet_mac(1), vnet_mac(2), vnet_mac(3), vnet_mac(4), vnet_mac(5))
+                                            poke16b(p + 12, 0x0800)
+                                            *((p + 14) as *u8) = 0x45; *((p + 15) as *u8) = 0
+                                            poke16b(p + 16, 58); poke16b(p + 18, 0); poke16b(p + 20, 0x4000)
+                                            *((p + 22) as *u8) = 64; *((p + 23) as *u8) = 6; poke16b(p + 24, 0)
+                                            ip4p(p + 26, MY_B0, MY_B1, MY_B2, MY_B3)
+                                            ip4p(p + 30, sip0, sip1, sip2, sip3)
+                                            poke16b(p + 34, 22); poke16b(p + 36, cp)
+                                            poke32b(p + 38, sseq); poke32b(p + 42, ts + dlen)
+                                            *((p + 46) as *u8) = 0x50; *((p + 47) as *u8) = 0x18
+                                            poke16b(p + 48, 0x2000); poke16b(p + 50, 0); poke16b(p + 52, 0)
+                                            *((p + 54) as *u8) = 0x53; *((p + 55) as *u8) = 0x53; *((p + 56) as *u8) = 0x48; *((p + 57) as *u8) = 0x2D
+                                            *((p + 58) as *u8) = 0x32; *((p + 59) as *u8) = 0x2E; *((p + 60) as *u8) = 0x30; *((p + 61) as *u8) = 0x2D
+                                            *((p + 62) as *u8) = 0x53; *((p + 63) as *u8) = 0x6F; *((p + 64) as *u8) = 0x6E; *((p + 65) as *u8) = 0x64
+                                            *((p + 66) as *u8) = 0x5F; *((p + 67) as *u8) = 0x30; *((p + 68) as *u8) = 0x2E; *((p + 69) as *u8) = 0x31
+                                            *((p + 70) as *u8) = 0x0D; *((p + 71) as *u8) = 0x0A
+                                        }
+                                        poke16b(p + 24, cks16(p + 14, 20))
+                                        poke16b(p + 50, tcpcsum(p + 14, p + 34, 38))
+                                        tx_send(p, 72)
+                                        sseq = sseq + 18
+                                        halt()
+                                    }
+                                }
+                                if st == 2 && dlen > 0 {
+                                    unsafe {
+                                        macp(p, *((r + 6) as *u8), *((r + 7) as *u8), *((r + 8) as *u8), *((r + 9) as *u8), *((r + 10) as *u8), *((r + 11) as *u8))
+                                        macp(p + 6, vnet_mac(0), vnet_mac(1), vnet_mac(2), vnet_mac(3), vnet_mac(4), vnet_mac(5))
+                                        poke16b(p + 12, 0x0800)
+                                        *((p + 14) as *u8) = 0x45; *((p + 15) as *u8) = 0
+                                        poke16b(p + 16, 58); poke16b(p + 18, 0); poke16b(p + 20, 0x4000)
+                                        *((p + 22) as *u8) = 64; *((p + 23) as *u8) = 6; poke16b(p + 24, 0)
+                                        ip4p(p + 26, MY_B0, MY_B1, MY_B2, MY_B3)
+                                        ip4p(p + 30, sip0, sip1, sip2, sip3)
+                                        poke16b(p + 34, 22); poke16b(p + 36, cp)
+                                        poke32b(p + 38, sseq); poke32b(p + 42, ts + dlen)
+                                        *((p + 46) as *u8) = 0x50; *((p + 47) as *u8) = 0x18
+                                        poke16b(p + 48, 0x2000); poke16b(p + 50, 0); poke16b(p + 52, 0)
+                                        *((p + 54) as *u8) = 0x53; *((p + 55) as *u8) = 0x53; *((p + 56) as *u8) = 0x48; *((p + 57) as *u8) = 0x2D
+                                        *((p + 58) as *u8) = 0x32; *((p + 59) as *u8) = 0x2E; *((p + 60) as *u8) = 0x30; *((p + 61) as *u8) = 0x2D
+                                        *((p + 62) as *u8) = 0x53; *((p + 63) as *u8) = 0x6F; *((p + 64) as *u8) = 0x6E; *((p + 65) as *u8) = 0x64
+                                        *((p + 66) as *u8) = 0x5F; *((p + 67) as *u8) = 0x30; *((p + 68) as *u8) = 0x2E; *((p + 69) as *u8) = 0x31
+                                        *((p + 70) as *u8) = 0x0D; *((p + 71) as *u8) = 0x0A
+                                    }
+                                    poke16b(p + 24, cks16(p + 14, 20))
+                                    poke16b(p + 50, tcpcsum(p + 14, p + 34, 38))
+                                    tx_send(p, 72)
+                                    sseq = sseq + 18
+                                    halt()
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    0
+}
