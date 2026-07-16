@@ -1,0 +1,105 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// pic-cluster.snd: the PIC compute-cluster host, entirely in Sond.
+//
+// Drives a PIC16F684 node over a USB-serial bridge (e.g. a CP2102 at
+// /dev/ttyUSB0): opens the line raw 9600 8N1, PINGs the node, then asks it to
+// add two bytes (ADD8). The wire framing is lib/any/pic/frame.snd and the line
+// handling is lib/x86_64/linux/serial.snd; this program is just the glue that
+// a PC uses to offload work onto the microcontrollers.
+//
+//   sondc examples/host/pic/pic-cluster/pic-cluster.snd -o /tmp/pic-cluster && /tmp/pic-cluster
+//
+// Exit 0 iff the node answered PING with a valid frame.
+
+include "x86_64/linux/io.snd"
+include "x86_64/linux/serial.snd"
+include "any/strings.snd"
+include "any/text.snd"
+include "any/pic/frame.snd"
+
+let mut decbuf: u8[32]
+
+fn puts(s: string) { write_buf(1, text_view(s), text_len(s)) }
+
+// putdec prints an unsigned integer in base 10.
+fn putdec(n: i64) {
+    let __e0_26: string = "0"
+    if n == 0 { puts(__e0_26); return }
+    let mut d = 0
+    let mut t = n
+    for t > 0 { d = d + 1; t = t / 10 }
+    let mut i = d
+    let mut v = n
+    for i > 0 {
+        i = i - 1
+        if i >= 0 && i < 32 { decbuf[i] = 0x30 + (v % 10) }
+        v = v / 10
+    }
+    write_buf(1, decbuf, d)
+}
+
+// read_full reads exactly n bytes into buf from `at`, respecting the line's read timeout.
+// Returns the number of bytes actually read (< n means the node went silent).
+fn read_full(fd: i64, buf: u8[], at: i64, n: i64) -> i64 {
+    if at < 0 || n < 0 || at + n > buf.len { return 0 }
+    let mut got = 0
+    for got < n {
+        let r = serial_read(fd, buf[at + got:at + n], n - got)
+        if r <= 0 { return got }        // timeout (VTIME) or EOF
+        got = got + r
+    }
+    got
+}
+
+// call sends one command frame and reads the reply frame into rxbuf.
+// Returns the reply's total length, or 0 on timeout / short read.
+fn call(fd: i64, node: i64, code: i64, pay: u8[], plen: i64, rxbuf: u8[]) -> i64 {
+    let txbuf: u8[320]
+    let n = pic_frame_encode(txbuf, node, code, pay, plen)
+    serial_flush(fd)                    // drop stale line noise before the exchange
+    serial_write(fd, txbuf, n)
+    if read_full(fd, rxbuf, 0, 4) < 4 { return 0 }   // STX+node+code+len
+    let rlen = pic_frame_len(rxbuf)
+    if read_full(fd, rxbuf, 4, rlen + 1) < rlen + 1 { return 0 }  // payload + checksum
+    rlen + 5
+}
+
+fn main() -> i64 {
+    let __e0_63: string = "/dev/ttyUSB0"
+    let fd = serial_open_str(__e0_63)
+    let __e1_64: string = "open /dev/ttyUSB0 failed\n"
+    if fd < 0 { puts(__e1_64); return 1 }
+    serial_config(fd, B9600, 0, 20)     // raw 8N1, 2.0s read timeout
+
+    let rx: u8[320]
+    let pay: u8[64]
+
+    // PING is addressed to the broadcast id 255; the node answers with its own id.
+    let n = call(fd, 255, 0, pay, 0, rx)
+    let __e2_73: string = "PING: no reply (timeout)\n"
+    if n <= 0 { puts(__e2_73); serial_close(fd); return 2 }
+    let __e3_75: string = "PING: bad frame/checksum\n"
+    if pic_frame_verify(rx, n) == 0 { puts(__e3_75); serial_close(fd); return 3 }
+
+    let node = pic_frame_node(rx)
+    let __e4_79: string = "PING ok  node="
+    let __e5_79: string = "\n"
+    puts(__e4_79); putdec(node); puts(__e5_79)
+
+    // ADD8: ask the node to compute 5 + 7 on-chip.
+    pay[0] = 5
+    pay[1] = 7
+    let m = call(fd, node, 1, pay, 2, rx)
+    if m > 0 {
+        if pic_frame_verify(rx, m) == 1 {
+            let __e6_89: string = "ADD8 5+7 = "
+            let __e7_89: string = "\n"
+            puts(__e6_89); putdec(pic_at(pic_frame_payload(rx), 0)); puts(__e7_89)
+        }
+    }
+
+    serial_close(fd)
+    0
+}

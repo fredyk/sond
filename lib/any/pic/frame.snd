@@ -1,0 +1,79 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// lib/any/pic/frame.snd: wire framing for the PIC compute cluster.
+//
+// A node is driven over a serial link with fixed little frames:
+//   [STX=0x02][node][code][len][payload_0 .. payload_{len-1}][checksum]
+// The checksum is a bytewise XOR over node, code, len and the payload, so a
+// single flipped bit on the (noisy, bit-banged) line is caught by the receiver.
+// No allocator: the caller owns the output buffer. This layout is the contract
+// shared by the Go host, the Sond host and the on-chip firmware; keep them equal.
+
+let PIC_STX = 0x02
+
+// The byte of `b` at `i`, or 0 outside the view.
+fn pic_at(b: u8[], i: i64) -> i64 {
+    if i >= 0 && i < b.len { b[i] } else { 0 }
+}
+
+// The XOR of node, code, len and the `plen` bytes of `b` from `at`. Returned in 0..255.
+fn pic_frame_sum(node: i64, code: i64, plen: i64, b: u8[], at: i64) -> i64 {
+    let mut cs = (node & 0xff) ^ (code & 0xff) ^ (plen & 0xff)
+    let mut i = 0
+    for i < plen {
+        cs = cs ^ pic_at(b, at + i)
+        i = i + 1
+    }
+    cs & 0xff
+}
+
+// pic_frame_checksum computes the XOR of node, code, len and the first `plen` payload
+// bytes of `pay`. Returned in 0..255.
+fn pic_frame_checksum(node: i64, code: i64, plen: i64, pay: u8[]) -> i64 {
+    pic_frame_sum(node, code, plen, pay, 0)
+}
+
+// pic_frame_encode writes the frame for (node, code, the first `plen` bytes of `pay`) into
+// `out` and returns its total length, 4 + plen + 1; 0, with nothing written, when it does not
+// fit `out` or `plen` is not a length byte.
+fn pic_frame_encode(out: u8[], node: i64, code: i64, pay: u8[], plen: i64) -> i64 {
+    if plen < 0 || plen > 255 || plen > pay.len || 4 + plen + 1 > out.len { return 0 }
+    out[0] = PIC_STX
+    out[1] = node & 0xff
+    out[2] = code & 0xff
+    out[3] = plen & 0xff
+    let mut i = 0
+    for i < plen {
+        let at = 4 + i
+        if at < out.len { out[at] = pic_at(pay, i) }
+        i = i + 1
+    }
+    let last = 4 + plen
+    if last < out.len { out[last] = pic_frame_checksum(node, code, plen, pay) }
+    4 + plen + 1
+}
+
+// Field accessors on a received frame `buf` (already verified); 0 past the view.
+fn pic_frame_node(buf: u8[]) -> i64 { pic_at(buf, 1) }
+fn pic_frame_code(buf: u8[]) -> i64 { pic_at(buf, 2) }
+fn pic_frame_len(buf: u8[]) -> i64 { pic_at(buf, 3) }
+
+// The payload of `buf`: the view from byte 4 on, empty for a frame shorter than its header.
+fn pic_frame_payload(buf: u8[]) -> u8[] {
+    if buf.len < 4 { return buf[0:0] }
+    buf[4:buf.len]
+}
+
+// pic_frame_verify returns 1 iff `buf` holds a well-formed frame of exactly
+// `total` bytes: STX present, declared length consistent, checksum intact.
+fn pic_frame_verify(buf: u8[], total: i64) -> i64 {
+    if total < 5 || total > buf.len { return 0 }
+    if pic_at(buf, 0) != PIC_STX { return 0 }
+    let plen = pic_at(buf, 3)
+    if plen + 5 != total { return 0 }
+    let want = pic_at(buf, 4 + plen)
+    let got = pic_frame_sum(pic_at(buf, 1), pic_at(buf, 2), plen, buf, 4)
+    if got != want { return 0 }
+    1
+}
