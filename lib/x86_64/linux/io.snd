@@ -1,0 +1,181 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// lib/x86_64/linux/io.snd: file I/O on Linux syscalls. No allocator: caller provides buffers.
+// API: open_file(path,flags,mode)->fd|-errno ; open_file_str(text,flags,mode)->fd|-errno ;
+//      File: the linear kind a checked fd is bound into ; read_buf(fd,buf,n) ;
+//      write_buf(fd,buf,n) ; close_fd(f: File) settles it ;
+//      read_file(path,dst,cap)->bytes|-errno ; read_file_slice(path,dst)->bytes|-errno ; remove_file(path)
+// Open flags: O_RDONLY, O_WRONLY, O_RDWR, O_CREAT, O_TRUNC, O_APPEND.
+//
+// Linearity (RFC-0013 step 1): a failed open has NO file to close, so the raw result stays
+// fd|-errno and the error is a plain i64: an error must never wear the kind. Ownership
+// begins at the typed binding `let f: File = fd`, which the use-count check enforces from
+// there: exactly one close_fd(f) on every path: zero is a leak, two is a double close, and
+// both are compile errors. read_buf/write_buf borrow the descriptor by value (it is a word);
+// close_fd is the one primitive that consumes.
+
+unsafe
+
+include "syscall-nums.snd"
+include "x86_64/linux/poll.snd"
+include "any/text.snd"
+
+// A file descriptor OWNED by the binding that names it. The representation is the plain
+// descriptor number; what the kind adds is the obligation `check_linear_uses` enforces.
+linear type File
+
+// The flags `open` takes. They live here, next to open_file, rather than being redeclared by
+// each caller: three modules had their own copy, and a wrong constant does not fail to compile,
+// it opens the file in a different mode.
+let O_RDONLY = 0
+let O_WRONLY = 1
+let O_RDWR = 2
+let O_CREAT = 64
+let O_TRUNC = 512
+let O_APPEND = 1024
+
+// A file bigger than the buffer offered for it. Reported by read_file instead of a short read.
+let EFBIG = 27
+
+fn open_file(path: u8[], flags: i64, mode: i64) -> i64 {
+    // The aarch64 generic ABI (Android included) has no open(2); it has openat(2), which takes a
+    // directory fd first. AT_FDCWD resolves a relative path against the current directory, so
+    // openat(AT_FDCWD, path, flags, mode) is exactly open(path, flags, mode).
+    unsafe {
+        if __target_aarch64__ == 1 {
+            unsafe { return syscall(SYS_openat, AT_FDCWD, path, flags, mode) }
+        }
+    }
+    unsafe { syscall(SYS_open, path, flags, mode) }
+}
+
+fn open_file_str(path: string, flags: i64, mode: i64) -> i64 {
+    open_file(text_view(path), flags, mode)
+}
+
+fn read_buf(fd: i64, buf: u8[], n: i64) -> i64 {
+    unsafe { syscall(SYS_read, fd, buf, n) }
+}
+
+fn write_buf(fd: i64, buf: u8[], n: i64) -> i64 {
+    unsafe { syscall(SYS_write, fd, buf, n) }
+}
+
+// The one primitive that settles a File. `f` arrives owned and leaves consumed: the kernel
+// does the closing, the use-count check makes sure the caller hands it over exactly once.
+fn close_fd(f: File) -> i64 {
+    unsafe { syscall(SYS_close, f) }
+}
+
+// Deletes `path`. Returns 0, or -errno.
+fn remove_file(path: u8[]) -> i64 {
+    unsafe { syscall(SYS_unlink, path) }
+}
+
+// Reads the WHOLE file at `path` into `dst`, and returns how many bytes that was.
+//
+// Errors are negative: -errno from the kernel (-2 for a path that is not there), and -EFBIG if
+// the file does not fit in `cap`. That last one is the reason this function exists. Every
+// project had its own copy of this loop, and every copy filled the buffer and returned `cap`
+// when the file was bigger: handing back a valid-looking PREFIX. A configuration file cut
+// mid-line still parses; it just means something else. Truncation has to be an error, because
+// the caller has no other way to tell it happened.
+//
+// The trick for detecting it without a stat: ask for one byte MORE than the caller's buffer
+// holds, using the last byte twice. If that read comes back non-empty, there was more file.
+fn read_file(path: u8[], dst: u8[], cap: i64) -> i64 {
+    let fd = open_file(path, O_RDONLY, 0)
+    if fd < 0 { return fd }
+    // The error is behind us: from here the descriptor is owned, and every path below must
+    // reach close_fd(f) exactly once.
+    let f: File = fd
+    // A buffer with no room cannot hold a file, not even an empty one, and the probe below
+    // would write at `dst - 1`, OUTSIDE the caller's buffer, which is how a helpful check turns
+    // into the bug it was meant to catch.
+    if cap <= 0 {
+        close_fd(f)
+        return 0 - EFBIG
+    }
+    let mut total = 0
+    for total < cap {
+        let n = read_buf(f, dst[total:cap], cap - total)
+        if n < 0 {
+            close_fd(f)
+            return n
+        }
+        if n == 0 { break }
+        total = total + n
+    }
+    if total == cap {
+        // The buffer is full. Either the file ended exactly here, or it did not: read one more
+        // byte to find out. It goes over the last byte of `dst`, which is already accounted
+        // for: on the truncation path the contents are discarded anyway, and on the exact-fit
+        // path this read returns 0 and writes nothing.
+        let extra = read_buf(f, dst[cap - 1:cap], 1)
+        if extra > 0 {
+            close_fd(f)
+            return 0 - EFBIG
+        }
+    }
+    close_fd(f)
+    total
+}
+
+// `read_file` over slices: `path` holds a NUL-terminated name, and the file is read into `dst`,
+// whose length is the capacity. Same results as `read_file`.
+fn read_file_slice(path: u8[], dst: u8[]) -> i64 {
+    read_file(path, dst, dst.len)
+}
+
+// ── splice: zero-copy kernel forwarding (one fd must be a pipe) ──
+// the relay moves data without copying to user-space.
+
+let SPLICE_F_MOVE = 1
+let SPLICE_F_MORE = 4
+
+// splice(fd_in, NULL, fd_out, NULL, n, MOVE|MORE). Returns nbytes or -errno.
+
+// Moves up to `n` bytes from fd_in→fd_out via a pipe (pipefd = [2] i32 array
+// provided by the caller, created with SYS_pipe). Returns bytes moved (>0),
+// 0 on EOF, -1 on error. fd_in/fd_out can be sockets or files.
+// How long the drain half below waits for a stalled output to become writable
+// before giving up, in milliseconds. A blocking splice into a full output has no
+// bound, so if the peer stops reading the process hangs forever. Overridable.
+let mut io_splice_idle_ms = 120000
+
+fn splice_pump(fd_in: i64, fd_out: i64, pipefd: i32[2], n: i64) -> i64 {
+    // `pipefd` is the buffer SYS_pipe filled: two i32 fds. Typing it as a fixed view lets the
+    // reads below be bounds-checked indexes instead of raw peeks over an integer address.
+    let rd = pipefd[0]
+    let wr = pipefd[1]
+    let splice_fd = fn(fd_in: i64, fd_out: i64, n: i64) -> i64 {
+        unsafe { syscall(SYS_splice, fd_in, 0, fd_out, 0, n, 5) }
+    }
+    let moved = splice_fd(fd_in, wr, n)
+    if moved <= 0 {
+        return moved
+    }
+    let mut out = 0
+    for out < moved {
+        // Drain non-blocking (MOVE|MORE|NONBLOCK = 7). A plain blocking splice here
+        // would hang if fd_out's buffer is full and the peer is not draining, and a
+        // POLLOUT poll before the call is not enough: splice can still try to write
+        // more than the free space and block. So on EAGAIN, wait, bounded, for the
+        // output to become writable and retry.
+        unsafe { let w = syscall(SYS_splice, rd, 0, fd_out, 0, moved - out, 7) }
+        if w == 0 - 11 {
+            let pfd: i64[1]
+            pollfd_set(pfd, 0, fd_from_int(fd_out), POLLOUT)
+            if poll_fds(pfd, 1, io_splice_idle_ms) == 0 {
+                return 0 - 1
+            }
+            continue
+        }
+        if w <= 0 {
+            return 0 - 1
+        }
+        out = out + w
+    }
+    moved
+}

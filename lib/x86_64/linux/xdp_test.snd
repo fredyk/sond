@@ -1,0 +1,498 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Tests for lib/x86_64/linux/xdp.snd.
+//   sond test lib/x86_64/linux/xdp_test.snd
+//
+// The rings are memory shared with the kernel, and every ring function only reads and writes
+// that memory. So they are checked over a socket whose rings and frames are ordinary heap
+// memory, exactly as the kernel would leave them, with no socket behind it. The redirect program
+// is checked instruction by instruction. What needs the kernel (opening a socket, loading and
+// attaching the program) needs CAP_NET_RAW, CAP_BPF and CAP_NET_ADMIN: without them each call
+// must come back with -errno and leave no descriptor open, and with them it must succeed and
+// close cleanly. The tests pass both ways; the coverage threshold is met where the capabilities
+// are held, since without them the paths after a real socket cannot run.
+
+unsafe
+
+include "x86_64/linux/xdp.snd"
+include "x86_64/linux/heap.snd"
+include "x86_64/linux/testing.snd"
+
+let FRAMES = 8
+
+// The lowest descriptor number free right now. A call that leaves a descriptor open moves it.
+fn lowest_free_fd() -> i64 {
+    unsafe {
+        let fd = syscall(SYS_socket, 1, 2, 0)          // AF_UNIX, SOCK_DGRAM
+        syscall(SYS_close, fd)
+    }
+    fd
+}
+
+// 0 while `fd` is open, -EBADF (-9) once it is closed.
+fn fd_state(fd: i64) -> i64 {
+    unsafe { syscall(SYS_fcntl, fd, 1, 0) }             // F_GETFD
+}
+
+// A socket over heap memory: rings of FRAMES entries (producer at +0, consumer at +4, the
+// descriptors from +16) and FRAMES frames. No descriptor and nothing mapped, so `xsk_close`
+// must not be called on it.
+fn fake_xsk(x: *Xsk) {
+    let _m, m = heap_alloc_ret_addr(FRAMES * XSK_FRAME)
+    let _t, t = heap_alloc_ret_addr(16 + FRAMES * 16)
+    let _c, c = heap_alloc_ret_addr(16 + FRAMES * 8)
+    let _r, r = heap_alloc_ret_addr(16 + FRAMES * 16)
+    let _f, f = heap_alloc_ret_addr(16 + FRAMES * 8)
+    x.fd = -1
+    x.umem = m.addr
+    x.frames = FRAMES
+    x.tx_prod = t.addr
+    x.tx_cons = t.addr + 4
+    x.tx_desc = t.addr + 16
+    x.cq_prod = c.addr
+    x.cq_cons = c.addr + 4
+    x.cq_desc = c.addr + 16
+    x.rx_prod = r.addr
+    x.rx_cons = r.addr + 4
+    x.rx_desc = r.addr + 16
+    x.fq_prod = f.addr
+    x.fq_cons = f.addr + 4
+    x.fq_desc = f.addr + 16
+    x.zc = 0
+}
+
+fn ring_get(at: i64) -> i64 {
+    unsafe { *(at as *u32) }
+}
+
+fn ring_set(at: i64, v: i64) {
+    unsafe { *(at as *u32) = v }
+}
+
+fn word_at(at: i64) -> i64 {
+    unsafe { *(at as *i64) }
+}
+
+fn put_word(at: i64, v: i64) {
+    unsafe { *(at as *i64) = v }
+}
+
+// An AF_XDP socket with the first `rings` of its rings sized, in the order xsk_map_rings maps
+// them (transmit, completion, receive, fill), 8 entries each. -EPERM without CAP_NET_RAW.
+fn xdp_socket_with(rings: i64) -> i64 {
+    unsafe { let fd = syscall(SYS_socket, XSK_AF, 3, 0) }
+    if fd < 0 { return fd }
+    if rings > 0 { assert_eq(xsk_ring_size(fd, XSK_OPT_TX_RING, 8), 0) }
+    if rings > 1 { assert_eq(xsk_ring_size(fd, XSK_OPT_COMPLETION_RING, 8), 0) }
+    if rings > 2 { assert_eq(xsk_ring_size(fd, XSK_OPT_RX_RING, 8), 0) }
+    if rings > 3 { assert_eq(xsk_ring_size(fd, XSK_OPT_FILL_RING, 8), 0) }
+    fd
+}
+
+// A private anonymous mapping of `len` bytes, as the kernel hands out the rings.
+fn anon_map(len: i64) -> i64 {
+    // PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS
+    unsafe { let a = syscall(SYS_mmap, 0, len, 3, 0x22, -1, 0) }
+    assert(!xsk_failed(a))
+    a
+}
+
+// -ENOMEM (-12) once the page at `a` is no longer mapped, 0 while it is.
+fn map_state(a: i64) -> i64 {
+    unsafe { syscall(SYS_msync, a, 4096, 1) }                  // MS_ASYNC
+}
+
+// Fields of one encoded BPF instruction.
+fn insn_op(i: i64) -> i64 { i & 255 }
+fn insn_off(i: i64) -> i64 { (i >> 16) & 0xFFFF }
+fn insn_imm(i: i64) -> i64 { (i >> 32) & 0xFFFFFFFF }
+
+test "the constants are the kernel's" {
+    assert_eq(XSK_AF, 44)
+    assert_eq(XSK_SOL, 283)
+    assert_eq(XSK_PGOFF_TX, 0x80000000)
+    assert_eq(XSK_PGOFF_FILL, 0x100000000)
+    assert_eq(XSK_PGOFF_COMPLETION, 0x180000000)
+    assert_eq(XSK_BIND_COPY, 2)
+    assert_eq(XSK_BIND_ZEROCOPY, 4)
+}
+
+test "a frame count that is not a power of two up to 65536 is refused before anything opens" {
+    let before = lowest_free_fd()
+    let x: Xsk
+    assert_eq(xsk_open(x, 1, 0, 0), -22)
+    assert_eq(xsk_open(x, 1, 0, 3), -22)
+    assert_eq(xsk_open(x, 1, 0, 100), -22)
+    assert_eq(xsk_open(x, 1, 0, -4), -22)
+    assert_eq(xsk_open(x, 1, 0, 131072), -22)
+    assert_eq(x.fd, -1)
+    assert_eq(x.umem, 0)
+    assert_eq(lowest_free_fd(), before)
+}
+
+test "opening on loopback either succeeds and closes, or fails with nothing left open" {
+    let before = lowest_free_fd()
+    let x: Xsk
+    let r = xsk_open(x, 1, 0, 64)
+    if r == 0 {
+        assert(x.fd >= 0)
+        assert(x.umem != 0)
+        assert_eq(x.frames, 64)
+        assert_eq(x.zc, 0)
+        // A fresh ring is empty both ways.
+        assert_eq(xsk_completed(x), -1)
+        let got: XskPacket
+        assert_eq(xsk_recv(x, got), 0)
+        assert_eq(xsk_give(x, 0), 0)
+        assert_eq(xsk_close(x), 0)
+    } else {
+        assert(r < 0)
+        assert_eq(x.fd, -1)
+        assert_eq(x.umem, 0)
+        assert_eq(x.tx_map, 0)
+        assert_eq(x.fq_map, 0)
+    }
+    assert_eq(lowest_free_fd(), before)
+}
+
+test "the best bind on an interface that does not exist fails with nothing left open" {
+    let before = lowest_free_fd()
+    let x: Xsk
+    let r = xsk_open_best(x, 0x7FFFFFFF, 0, 64)
+    assert(r < 0)
+    assert_eq(x.fd, -1)
+    assert_eq(x.umem, 0)
+    assert_eq(lowest_free_fd(), before)
+}
+
+test "the helpers under open report the kernel's error for a bad descriptor" {
+    assert_eq(xsk_setopt(-1, XSK_OPT_FILL_RING, 0, 0), -9)
+    assert_eq(xsk_ring_size(-1, XSK_OPT_FILL_RING, 64), -9)
+    let m = xsk_map(-1, 4096, XSK_PGOFF_RX)
+    assert(xsk_failed(m))
+    assert_eq(m, -9)
+    let x: Xsk
+    x.fd = -1
+    x.frames = 64
+    assert_eq(xsk_map_rings(x), -9)
+    assert_eq(x.tx_map, 0)
+}
+
+test "mapping stops at the first ring that does not exist, and close unmaps what was mapped" {
+    let before = lowest_free_fd()
+    for rings in 0..5 {
+        let fd = xdp_socket_with(rings)
+        if fd < 0 {
+            assert_eq(fd, -1)                                   // -EPERM: no CAP_NET_RAW
+        } else {
+            let x: Xsk
+            x.fd = fd
+            x.frames = 8
+            let r = xsk_map_rings(x)
+            if rings == 4 {
+                assert_eq(r, 0)
+                assert(x.fq_map != 0)
+                assert(x.fq_desc > x.fq_map)
+            } else {
+                assert_eq(r, -22)                               // -EINVAL: that ring is missing
+                assert_eq(x.fq_map, 0)
+            }
+            if rings > 0 { assert(x.tx_map != 0) } else { assert_eq(x.tx_map, 0) }
+            if rings > 1 { assert(x.cq_map != 0) } else { assert_eq(x.cq_map, 0) }
+            if rings > 2 { assert(x.rx_map != 0) } else { assert_eq(x.rx_map, 0) }
+            assert_eq(xsk_close(x), 0)
+            assert_eq(fd_state(fd), -9)
+        }
+    }
+    assert_eq(lowest_free_fd(), before)
+}
+
+test "an mmap result is a failure only in the last page of the address space" {
+    assert(xsk_failed(-1))
+    assert(xsk_failed(-4095))
+    assert(!xsk_failed(-4096))
+    assert(!xsk_failed(0))
+    assert(!xsk_failed(0x7f0000000000))
+}
+
+test "close releases the descriptor, the rings and the memory, and leaves the socket closed" {
+    let x: Xsk
+    let fd = lowest_free_fd()
+    unsafe { let s = syscall(SYS_socket, 1, 2, 0) }
+    assert_eq(s, fd)
+    let mem = anon_map(4 * XSK_FRAME)
+    x.fd = s
+    x.umem = mem
+    x.frames = 4
+    x.tx_map = anon_map(4096)
+    x.tx_len = 4096
+    x.cq_map = anon_map(4096)
+    x.cq_len = 4096
+    x.rx_map = anon_map(8192)
+    x.rx_len = 8192
+    x.fq_map = anon_map(4096)
+    x.fq_len = 4096
+    let tx = x.tx_map
+    let cq = x.cq_map
+    let rx = x.rx_map
+    let fq = x.fq_map
+    assert_eq(map_state(rx + 4096), 0)
+    assert_eq(xsk_close(x), 0)
+    assert_eq(fd_state(s), -9)
+    assert_eq(map_state(mem), -12)
+    assert_eq(map_state(tx), -12)
+    assert_eq(map_state(cq), -12)
+    assert_eq(map_state(rx + 4096), -12)
+    assert_eq(map_state(fq), -12)
+    assert_eq(x.fd, -1)
+    assert_eq(x.umem, 0)
+    assert_eq(x.tx_map, 0)
+    assert_eq(x.cq_map, 0)
+    assert_eq(x.rx_map, 0)
+    assert_eq(x.fq_map, 0)
+    // Closing again does nothing.
+    assert_eq(xsk_close(x), 0)
+}
+
+test "abort closes everything and hands back the error it was given" {
+    let x: Xsk
+    let fd = lowest_free_fd()
+    unsafe { let s = syscall(SYS_socket, 1, 2, 0) }
+    assert_eq(s, fd)
+    x.fd = s
+    x.frames = 4
+    x.umem = anon_map(4 * XSK_FRAME)
+    let mem = x.umem
+    assert_eq(xsk_abort(x, -105), -105)                         // -ENOBUFS
+    assert_eq(fd_state(s), -9)
+    assert_eq(map_state(mem), -12)
+    assert_eq(x.fd, -1)
+    assert_eq(lowest_free_fd(), fd)
+}
+
+test "a frame's address is its index times the frame size into the memory" {
+    let x: Xsk
+    fake_xsk(x)
+    assert_eq(xsk_frame(x, 0), x.umem)
+    assert_eq(xsk_frame(x, 3), x.umem + 3 * 2048)
+}
+
+test "send refuses a frame or a length outside the memory" {
+    let x: Xsk
+    fake_xsk(x)
+    assert_eq(xsk_send(x, -1, 60), -22)
+    assert_eq(xsk_send(x, FRAMES, 60), -22)
+    assert_eq(xsk_send(x, 0, 0), -22)
+    assert_eq(xsk_send(x, 0, 2049), -22)
+    assert_eq(ring_get(x.tx_prod), 0)
+}
+
+test "send puts one descriptor on the transmit ring and moves the producer" {
+    let x: Xsk
+    fake_xsk(x)
+    assert_eq(xsk_send(x, 5, 60), 0)
+    assert_eq(ring_get(x.tx_prod), 1)
+    assert_eq(word_at(x.tx_desc), 5 * 2048)                     // offset in the frame memory
+    assert_eq(ring_get(x.tx_desc + 8), 60)                      // length
+    assert_eq(ring_get(x.tx_desc + 12), 0)                      // options
+    assert_eq(xsk_send(x, 6, 2048), 0)
+    assert_eq(word_at(x.tx_desc + 16), 6 * 2048)
+    assert_eq(ring_get(x.tx_prod), 2)
+}
+
+test "send reports a full ring until the kernel consumes" {
+    let x: Xsk
+    fake_xsk(x)
+    for k in 0..FRAMES { assert_eq(xsk_send(x, k, 100), 0) }
+    assert_eq(xsk_send(x, 0, 100), -1)
+    ring_set(x.tx_cons, 1)                                      // the kernel took one
+    assert_eq(xsk_send(x, 0, 100), 0)
+    assert_eq(xsk_send(x, 1, 100), -1)
+}
+
+test "the ring indices wrap at 32 bits" {
+    let x: Xsk
+    fake_xsk(x)
+    ring_set(x.tx_prod, 0xFFFFFFFF)
+    ring_set(x.tx_cons, 0xFFFFFFFF)
+    assert_eq(xsk_send(x, 2, 64), 0)
+    assert_eq(ring_get(x.tx_prod), 0)
+    // The descriptor went to the last slot: index 0xFFFFFFFF of an 8-entry ring.
+    assert_eq(word_at(x.tx_desc + (FRAMES - 1) * 16), 2 * 2048)
+    // One in flight across the wrap, not four billion.
+    for k in 0..FRAMES - 1 { assert_eq(xsk_send(x, k, 64), 0) }
+    assert_eq(xsk_send(x, 0, 64), -1)
+}
+
+test "completed returns each finished frame once, then -1" {
+    let x: Xsk
+    fake_xsk(x)
+    assert_eq(xsk_completed(x), -1)
+    put_word(x.cq_desc, 5 * 2048)
+    put_word(x.cq_desc + 8, 2 * 2048)
+    ring_set(x.cq_prod, 2)
+    assert_eq(xsk_completed(x), 5)
+    assert_eq(xsk_completed(x), 2)
+    assert_eq(xsk_completed(x), -1)
+    assert_eq(ring_get(x.cq_cons), 2)
+}
+
+test "give lends a frame to the fill ring, refusing outside the memory and on a full ring" {
+    let x: Xsk
+    fake_xsk(x)
+    assert_eq(xsk_give(x, -1), -22)
+    assert_eq(xsk_give(x, FRAMES), -22)
+    assert_eq(xsk_give(x, 3), 0)
+    assert_eq(word_at(x.fq_desc), 3 * 2048)
+    assert_eq(ring_get(x.fq_prod), 1)
+    for k in 1..FRAMES { assert_eq(xsk_give(x, k), 0) }
+    assert_eq(xsk_give(x, 0), -1)
+    ring_set(x.fq_cons, 1)
+    assert_eq(xsk_give(x, 0), 0)
+}
+
+test "recv hands out a received frame with its data address and length, then none" {
+    let x: Xsk
+    fake_xsk(x)
+    let got: XskPacket
+    assert_eq(xsk_recv(x, got), 0)
+    // The kernel wrote 60 bytes into frame 2 after 256 bytes of headroom.
+    put_word(x.rx_desc, 2 * 2048 + 256)
+    ring_set(x.rx_desc + 8, 60)
+    ring_set(x.rx_prod, 1)
+    assert_eq(xsk_recv(x, got), 1)
+    assert_eq(got.frame, 2)
+    assert_eq(got.data, x.umem + 2 * 2048 + 256)
+    assert_eq(got.len, 60)
+    assert_eq(ring_get(x.rx_cons), 1)
+    assert_eq(xsk_recv(x, got), 0)
+}
+
+test "kick reports a bad descriptor and treats a busy socket as success" {
+    let x: Xsk
+    fake_xsk(x)
+    assert_eq(xsk_kick(x), -9)
+    // A connected datagram socket takes the empty send; once its send buffer is full it answers
+    // EAGAIN, which for the kernel's transmit path means "already working on it". The buffer is
+    // set to the smallest the kernel allows, so it fills within a few sends.
+    let sv: i64[1]
+    unsafe { assert_eq(syscall(SYS_socketpair, 1, 2, 0, sv), 0) }
+    unsafe {
+        let a = *(sv as *i32)
+        let b = *((sv + 4) as *i32)
+    }
+    let one: i64[1]
+    one[0] = 1
+    unsafe { assert_eq(syscall(SYS_setsockopt, a, 1, 7, one, 4), 0) }    // SO_SNDBUF
+    x.fd = a
+    for k in 0..64 { assert_eq(xsk_kick(x), 0) }
+    unsafe {
+        syscall(SYS_close, a)
+        syscall(SYS_close, b)
+    }
+}
+
+test "the redirect program checks the headers and jumps to pass on any mismatch" {
+    let c: i64[21]
+    assert_eq(xsk_redirect_program(c, 7, 5353), 21)
+    // Every conditional jump lands on the shared `pass` at instruction 19.
+    assert_eq(insn_op(c[4]), 0x2d)
+    assert_eq(4 + 1 + insn_off(c[4]), 19)
+    assert_eq(6 + 1 + insn_off(c[6]), 19)
+    assert_eq(8 + 1 + insn_off(c[8]), 19)
+    assert_eq(10 + 1 + insn_off(c[10]), 19)
+    assert_eq(12 + 1 + insn_off(c[12]), 19)
+    // EtherType, header length and protocol as the wire has them.
+    assert_eq(insn_imm(c[6]), 0x0008)
+    assert_eq(insn_imm(c[8]), 0x45)
+    assert_eq(insn_imm(c[10]), 17)
+    // The port, read little-endian from the wire: 5353 = 0x14e9 reads as 0xe914.
+    assert_eq(insn_imm(c[12]), 0xe914)
+    assert_eq(insn_off(c[11]), 36)                                // the destination port
+    // The map is a 16-byte load of its descriptor: the second half is zero.
+    assert_eq(insn_op(c[14]), 0x18)
+    assert_eq(insn_imm(c[14]), 7)
+    assert_eq(c[15], 0)
+    assert_eq(insn_op(c[17]), 0x85)
+    assert_eq(insn_imm(c[17]), 51)                                // bpf_redirect_map
+    assert_eq(insn_imm(c[16]), 2)                                 // XDP_PASS when no socket
+    assert_eq(c[19], bpf_insn(0xb7, 0, 0, 0, 2))
+    assert_eq(c[18], 0x95)
+    assert_eq(c[20], 0x95)
+}
+
+test "the program reads port 1 and port 65535 as the wire carries them" {
+    let c: i64[21]
+    xsk_redirect_program(c, 3, 1)
+    assert_eq(insn_imm(c[12]), 0x0100)
+    xsk_redirect_program(c, 3, 65535)
+    assert_eq(insn_imm(c[12]), 0xffff)
+}
+
+test "redirect refuses a bad port or queue before it makes anything" {
+    let before = lowest_free_fd()
+    let x: Xsk
+    fake_xsk(x)
+    let r: XdpRedirect
+    assert_eq(xsk_redirect_udp(r, x, 1, 0, 0), -22)
+    assert_eq(xsk_redirect_udp(r, x, 1, 0, 65536), -22)
+    assert_eq(xsk_redirect_udp(r, x, 1, -1, 5353), -22)
+    assert_eq(xsk_redirect_udp(r, x, 1, 64, 5353), -22)
+    assert_eq(r.map, -1)
+    assert_eq(r.prog, -1)
+    assert_eq(r.link, -1)
+    assert_eq(lowest_free_fd(), before)
+}
+
+test "redirect of a socket that is not one fails with nothing left attached" {
+    // Without the capabilities the map cannot be made; with them the map refuses the socket.
+    let before = lowest_free_fd()
+    let x: Xsk
+    fake_xsk(x)
+    let r: XdpRedirect
+    let a = xsk_redirect_udp(r, x, 1, 0, 5353)
+    assert(a < 0)
+    assert_eq(r.mode, BPF_XDP_SKB_MODE)
+    assert_eq(r.map, -1)
+    assert_eq(r.prog, -1)
+    assert_eq(r.link, -1)
+    assert_eq(lowest_free_fd(), before)
+}
+
+test "the best redirect tries the driver's hook, and the generic one only for a copy socket" {
+    let before = lowest_free_fd()
+    let x: Xsk
+    fake_xsk(x)
+    let r: XdpRedirect
+    // Zero-copy needs the driver's hook: its failure is the answer.
+    x.zc = 1
+    assert(xsk_redirect_udp_best(r, x, 1, 0, 5353) < 0)
+    assert_eq(r.mode, BPF_XDP_DRV_MODE)
+    // A copy socket falls back to the generic hook.
+    x.zc = 0
+    assert(xsk_redirect_udp_best(r, x, 1, 0, 5353) < 0)
+    assert_eq(r.mode, BPF_XDP_SKB_MODE)
+    assert_eq(r.map, -1)
+    assert_eq(lowest_free_fd(), before)
+}
+
+test "redirect close closes what is open and forgets it" {
+    let r: XdpRedirect
+    unsafe {
+        let a = syscall(SYS_socket, 1, 2, 0)
+        let b = syscall(SYS_socket, 1, 2, 0)
+        let c = syscall(SYS_socket, 1, 2, 0)
+    }
+    r.map = a
+    r.prog = b
+    r.link = c
+    assert_eq(xsk_redirect_close(r), 0)
+    assert_eq(fd_state(a), -9)
+    assert_eq(fd_state(b), -9)
+    assert_eq(fd_state(c), -9)
+    assert_eq(r.map, -1)
+    assert_eq(r.prog, -1)
+    assert_eq(r.link, -1)
+    assert_eq(xsk_redirect_close(r), 0)
+}

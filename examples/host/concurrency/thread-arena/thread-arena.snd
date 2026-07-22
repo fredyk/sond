@@ -1,0 +1,48 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Two threads allocate concurrently, thousands of times each, and verify nobody
+// overwrote their memory. Each thread bumps its OWN arena (through the reserved
+// arena register), so there is no shared allocator pointer to race on. Prints
+// "0 0": zero corruptions across both threads. If the arenas were shared, the
+// threads would hand out overlapping addresses and clobber each other's writes.
+
+include "x86_64/linux/bytes.snd"
+include "x86_64/linux/channel.snd"
+
+// Takes 300 blocks of 128 KiB (too big for the stack, so each comes from this thread's arena), tags the
+// ends of each with a pattern unique to this thread and re-reads them; returns how many were overwritten
+fn count_corruptions(tag: i64) -> i64 {
+    let mut errors = 0
+    let mut i = 0
+    for i < 300 {
+        let a: i64[16384]
+        a[0] = tag * 100000000 + i
+        a[16383] = tag * 100000000 + i + 1
+        if a[0] != tag * 100000000 + i { errors = errors + 1 }
+        if a[16383] != tag * 100000000 + i + 1 { errors = errors + 1 }
+        i = i + 1
+    }
+    errors
+}
+
+// The spawned side: reports its count through the channel.
+fn hammer(tag: i64, c: i64) -> i64 {
+    let m: i64[1]
+    m[0] = count_corruptions(tag)
+    send(c, m)
+    0
+}
+
+fn main() -> i64 {
+    let c = chan_new(2, 1)
+    spawn hammer(1, c)
+    spawn hammer(2, c)
+    let m1: i64[1]
+    let m2: i64[1]
+    recv(c, m1)
+    recv(c, m2)
+    print_int(m1[0])
+    print_int(m2[0])
+    0
+}

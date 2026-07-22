@@ -1,0 +1,149 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Tests for lib/x86_64/linux/unix-socket.snd. The peer is a listening AF_UNIX socket in this
+// process, with its connecting half in one fork, so nothing here needs a network or a daemon.
+// The server side is raw syscalls on purpose: the file under test is the client.
+
+unsafe
+
+include "x86_64/linux/unix-socket.snd"
+include "x86_64/linux/bytes.snd"
+include "x86_64/linux/testing.snd"
+
+test "unix_sockaddr writes AF_UNIX and the NUL-terminated path" {
+    let sa: u8[110]
+    assert_eq(unix_sockaddr_len("/tmp/x.sock"), 2 + 11 + 1)
+    unix_sockaddr_fill(sa, "/tmp/x.sock")
+    assert_eq(sa[0], 1)
+    assert_eq(sa[1], 0)
+    assert_eq(sa[2], '/')
+    assert_eq(sa[13], 0)
+}
+
+test "unix_sockaddr refuses a path that does not fit in sun_path" {
+    let n = unix_sockaddr_len("/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    assert_eq(n, 0 - 36)
+}
+
+test "unix_connect to a path nobody listens on returns the errno as an invalid fd" {
+    let f = unix_connect("/tmp/sond-uds-no-such-socket.sock")
+    assert(!fd_is_valid(f))
+    assert_eq(int_from_fd(f), 0 - 2)
+}
+
+test "bytes sent through a unix socket reach the peer and its reply comes back" {
+    let path: string = "/tmp/sond-uds-test-echo.sock"
+    unsafe {
+        syscall(SYS_unlink, path.utf8)
+        let sa: u8[110]
+        let salen = unix_sockaddr_len(path)
+        unix_sockaddr_fill(sa, path)
+        let lsn = syscall(SYS_socket, 1, 1, 0)
+        assert(lsn >= 0)
+        assert(syscall(SYS_bind, lsn, sa, salen) >= 0)
+        assert(syscall(SYS_listen, lsn, 4) >= 0)
+
+        let ping: u8[4]
+        ping[0] = 'p'
+        ping[1] = 'i'
+        ping[2] = 'n'
+        ping[3] = 'g'
+        let pid = syscall(SYS_fork)
+    }
+    if pid == 0 {
+        let c = unix_connect(path)
+        unsafe {
+            if !fd_is_valid(c) { syscall(SYS_exit, 2) }
+            if unix_send_all(c, ping, 4) < 0 { syscall(SYS_exit, 3) }
+            let reply: u8[8]
+            let got = unix_recv(c, reply, 8)
+            unix_close(c)
+            if got != 4 { syscall(SYS_exit, 4) }
+            if reply[0] != 'p' { syscall(SYS_exit, 5) }
+            syscall(SYS_exit, 0)
+        }
+    }
+
+    unsafe {
+        let afd = syscall(SYS_accept, lsn, 0, 0)
+        assert(afd >= 0)
+        let got: u8[8]
+        assert_eq(syscall(SYS_read, afd, got, 8), 4)
+        assert_eq(got[0], 'p')
+        let pong: u8[4]
+        pong[0] = 'p'
+        pong[1] = 'o'
+        pong[2] = 'n'
+        pong[3] = 'g'
+        assert_eq(unix_send_all(fd_from_int(afd), pong, 4), 0)
+        let st: i64[1]
+        syscall(SYS_wait4, pid, st, 0, 0)
+        assert_eq(*(st as *u32) >>> 8, 0)
+        syscall(SYS_close, afd)
+        syscall(SYS_close, lsn)
+        syscall(SYS_unlink, path.utf8)
+    }
+}
+
+test "tcp_connect_ipv4 reaches a loopback listener on the port it was given" {
+    unsafe {
+        let lsn = syscall(SYS_socket, 2, 1, 0)
+        assert(lsn >= 0)
+        let sa: u8[16]
+        sa[0] = 2
+        assert(syscall(SYS_bind, lsn, sa, 16) >= 0)
+        assert(syscall(SYS_listen, lsn, 4) >= 0)
+        let bound: u8[16]
+        let blen: i64[1]
+        *(blen as *u32) = 16
+        assert(syscall(SYS_getsockname, lsn, bound, blen) >= 0)
+        let port = bound[2] * 256 + bound[3]
+
+        let pid = syscall(SYS_fork)
+    }
+    if pid == 0 {
+        let c = tcp_connect_ipv4(0x7f000001, port)
+        unsafe {
+            if !fd_is_valid(c) { syscall(SYS_exit, 2) }
+            unix_close(c)
+            syscall(SYS_exit, 0)
+        }
+    }
+    unsafe {
+        let afd = syscall(SYS_accept, lsn, 0, 0)
+        assert(afd >= 0)
+        let st: i64[1]
+        syscall(SYS_wait4, pid, st, 0, 0)
+        assert_eq(*(st as *u32) >>> 8, 0)
+        syscall(SYS_close, afd)
+        syscall(SYS_close, lsn)
+    }
+}
+
+test "unix_send_all and unix_recv on a descriptor that is not open return -errno" {
+    let buf: u8[4]
+    assert(unix_send_all(fd_from_int(0 - 1), buf, 4) < 0)
+    assert(unix_recv(fd_from_int(0 - 1), buf, 4) < 0)
+}
+
+test "unix_close leaves a descriptor that is not valid alone" {
+    unix_close(fd_from_int(0 - 1))
+    assert_eq(fd_is_valid(fd_from_int(0 - 1)), 0)
+}
+
+test "unix_connect_u8 takes the path as a u8[] slice and reports a missing socket as -ENOENT" {
+    let p: u8[32]
+    let s: string = "/tmp/sond-uds-no-such-u8.sock"
+    unsafe { for i in 0..28 { p[i] = *((s.utf8 + i) as *u8) } }
+    let f = unix_connect_u8(p, 28)
+    assert(!fd_is_valid(f))
+    assert_eq(int_from_fd(f), 0 - 2)
+}
+
+test "unix_connect_u8 refuses a path longer than sun_path with -ENAMETOOLONG" {
+    let p: u8[128]
+    for i in 0..120 { p[i] = 97 }
+    let f = unix_connect_u8(p, 120)
+    assert_eq(int_from_fd(f), 0 - 36)
+}

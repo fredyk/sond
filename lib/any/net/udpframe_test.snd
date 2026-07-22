@@ -1,0 +1,254 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Tests for lib/any/net/udpframe.snd. Frames are built and read back in memory: nothing here
+// needs a network, an interface or a privilege.
+//   sond test lib/any/net/udpframe_test.snd
+//
+// Addresses are the documentation ranges (192.0.2.0/24, 198.51.100.0/24) and locally
+// administered hardware addresses (02:...), so no fixture names a real machine.
+
+include "any/net/udpframe.snd"
+include "x86_64/linux/testing.snd"
+
+let SRC_MAC = 0x020000000001
+let DST_MAC = 0x02000000ab02
+let SRC_IP = 0xC0000201        // 192.0.2.1
+let DST_IP = 0xC6336401        // 198.51.100.1
+
+// Room for the largest UDP payload IPv4 carries, behind its headers. Over the 64 KiB a function
+// may hold in typed views, so it is a global.
+let mut BIG: u8[65600]
+
+fn sample_path() -> UdpPath {
+    UdpPath {
+        src_mac: SRC_MAC,
+        dst_mac: DST_MAC,
+        src_ip: SRC_IP,
+        dst_ip: DST_IP,
+        src_port: 40000,
+        dst_port: 5353,
+    }
+}
+
+// A 4-byte payload "ping" behind the headers, then the headers: 46 bytes in a 128-byte buffer.
+fn build_ping(f: u8[len], len: i64) -> i64 {
+    if len < 46 { return -1 }
+    f[42] = 'p'
+    f[43] = 'i'
+    f[44] = 'n'
+    f[45] = 'g'
+    udpframe_build(f, len, sample_path(), 4)
+}
+
+// Rewrites the IPv4 header checksum after a test has changed a header byte on purpose, so the
+// frame is refused for the change under test and not for its checksum.
+fn reseal(f: u8[len], len: i64) {
+    if len < 34 { return }
+    f[24] = 0
+    f[25] = 0
+    let ck = udpframe_fold(udpframe_ip_sum(f, len))
+    f[24] = (ck >>> 8) & 255
+    f[25] = ck & 255
+}
+
+test "build writes every header byte in wire order" {
+    let f: u8[128]
+    assert_eq(build_ping(f, 128), 46)
+    // Ethernet: destination, source, EtherType 0x0800.
+    assert_eq(f[0], 0x02)
+    assert_eq(f[1], 0x00)
+    assert_eq(f[4], 0xab)
+    assert_eq(f[5], 0x02)
+    assert_eq(f[6], 0x02)
+    assert_eq(f[11], 0x01)
+    assert_eq(f[12], 0x08)
+    assert_eq(f[13], 0x00)
+    // IPv4: version 4 and a 20-byte header, total length 32, don't fragment, TTL 64, UDP.
+    assert_eq(f[14], 0x45)
+    assert_eq(f[15], 0)
+    assert_eq(f[16], 0)
+    assert_eq(f[17], 32)
+    assert_eq(f[18], 0)
+    assert_eq(f[19], 0)
+    assert_eq(f[20], 0x40)
+    assert_eq(f[21], 0)
+    assert_eq(f[22], 64)
+    assert_eq(f[23], 17)
+    // The header checksum, computed independently for this exact header.
+    assert_eq(f[24], 0x4e)
+    assert_eq(f[25], 0x97)
+    assert_eq(f[26], 192)
+    assert_eq(f[27], 0)
+    assert_eq(f[28], 2)
+    assert_eq(f[29], 1)
+    assert_eq(f[30], 198)
+    assert_eq(f[31], 51)
+    assert_eq(f[32], 100)
+    assert_eq(f[33], 1)
+    // UDP: ports 40000 and 5353, length 12, checksum 0 (not computed).
+    assert_eq(f[34], 0x9c)
+    assert_eq(f[35], 0x40)
+    assert_eq(f[36], 0x14)
+    assert_eq(f[37], 0xe9)
+    assert_eq(f[38], 0)
+    assert_eq(f[39], 12)
+    assert_eq(f[40], 0)
+    assert_eq(f[41], 0)
+    // The payload is left where the caller put it.
+    assert_eq(f[42], 'p')
+    assert_eq(f[45], 'g')
+}
+
+test "a built frame parses back to the same path and payload length" {
+    let f: u8[128]
+    let n = build_ping(f, 128)
+    let got: UdpPath
+    assert_eq(udpframe_parse(f, n, got), 4)
+    assert_eq(got.src_mac, SRC_MAC)
+    assert_eq(got.dst_mac, DST_MAC)
+    assert_eq(got.src_ip, SRC_IP)
+    assert_eq(got.dst_ip, DST_IP)
+    assert_eq(got.src_port, 40000)
+    assert_eq(got.dst_port, 5353)
+}
+
+test "an empty payload and a frame padded to the Ethernet minimum both parse" {
+    let f: u8[128]
+    assert_eq(udpframe_build(f, 128, sample_path(), 0), 42)
+    let got: UdpPath
+    assert_eq(udpframe_parse(f, 42, got), 0)
+    // A short frame arrives padded to 60 bytes: the UDP length, not the frame length, counts.
+    assert_eq(udpframe_parse(f, 60, got), 0)
+    assert_eq(build_ping(f, 128), 46)
+    assert_eq(udpframe_parse(f, 60, got), 4)
+    assert_eq(got.dst_port, 5353)
+}
+
+test "high bits of addresses and ports survive the round trip" {
+    let f: u8[128]
+    let p = UdpPath {
+        src_mac: 0xfeffffffffff,
+        dst_mac: 0x0e0000000000,
+        src_ip: 0xCB0071FF,     // 203.0.113.255
+        dst_ip: 0xC0000280,     // 192.0.2.128
+        src_port: 65535,
+        dst_port: 1,
+    }
+    assert_eq(udpframe_build(f, 128, p, 8), 50)
+    let got: UdpPath
+    assert_eq(udpframe_parse(f, 50, got), 8)
+    assert_eq(got.src_mac, 0xfeffffffffff)
+    assert_eq(got.dst_mac, 0x0e0000000000)
+    assert_eq(got.src_ip, 0xCB0071FF)
+    assert_eq(got.dst_ip, 0xC0000280)
+    assert_eq(got.src_port, 65535)
+    assert_eq(got.dst_port, 1)
+}
+
+test "build refuses a buffer or a payload that does not fit" {
+    let f: u8[128]
+    assert_eq(udpframe_build(f, 41, sample_path(), 0), -1)   // no room for the headers
+    assert_eq(udpframe_build(f, 128, sample_path(), -1), -1)
+    assert_eq(udpframe_build(f, 128, sample_path(), 87), -1)  // 42 + 87 > 128
+    assert_eq(udpframe_build(f, 128, sample_path(), 86), 128) // exactly full
+    assert_eq(udpframe_build(BIG, 65600, sample_path(), 65507), 65549)
+    assert_eq(udpframe_build(BIG, 65600, sample_path(), 65508), -1) // past the IPv4 maximum
+}
+
+test "the checksum folds carries and a correct header folds to zero" {
+    assert_eq(udpframe_fold(0), 0xffff)
+    assert_eq(udpframe_fold(0xffff), 0)
+    assert_eq(udpframe_fold(0x2fffd), 0)        // two carries fold back into 16 bits
+    assert_eq(udpframe_fold(0x1234), 0xedcb)
+    let f: u8[128]
+    build_ping(f, 128)
+    assert_eq(udpframe_fold(udpframe_ip_sum(f, 128)), 0)
+    // Too short to hold an IPv4 header: no sum.
+    assert_eq(udpframe_ip_sum(f, 33), 0)
+}
+
+test "parse refuses a frame shorter than the headers" {
+    let f: u8[128]
+    build_ping(f, 128)
+    let got: UdpPath
+    assert_eq(udpframe_parse(f, 41, got), -1)
+    assert_eq(udpframe_parse(f, 0, got), -1)
+}
+
+test "parse refuses another EtherType" {
+    let f: u8[128]
+    build_ping(f, 128)
+    let got: UdpPath
+    f[12] = 0x86                    // 0x86DD, IPv6
+    f[13] = 0xdd
+    assert_eq(udpframe_parse(f, 46, got), -1)
+    f[12] = 0x08
+    f[13] = 0x06                    // ARP
+    assert_eq(udpframe_parse(f, 46, got), -1)
+}
+
+test "parse refuses IP options and protocols other than UDP" {
+    let f: u8[128]
+    let got: UdpPath
+    build_ping(f, 128)
+    f[14] = 0x46                    // a 24-byte header: options
+    reseal(f, 128)
+    assert_eq(udpframe_parse(f, 46, got), -1)
+    build_ping(f, 128)
+    f[23] = 6                       // TCP
+    reseal(f, 128)
+    assert_eq(udpframe_parse(f, 46, got), -1)
+}
+
+test "parse refuses a header whose checksum is wrong" {
+    let f: u8[128]
+    let got: UdpPath
+    build_ping(f, 128)
+    f[29] = 2                       // source address changed, checksum not updated
+    assert_eq(udpframe_parse(f, 46, got), -1)
+    build_ping(f, 128)
+    f[25] = f[25] ^ 1
+    assert_eq(udpframe_parse(f, 46, got), -1)
+}
+
+test "parse refuses fragments" {
+    let f: u8[128]
+    let got: UdpPath
+    build_ping(f, 128)
+    f[20] = 0x20                    // more fragments
+    reseal(f, 128)
+    assert_eq(udpframe_parse(f, 46, got), -1)
+    build_ping(f, 128)
+    f[21] = 1                       // a fragment offset
+    reseal(f, 128)
+    assert_eq(udpframe_parse(f, 46, got), -1)
+    build_ping(f, 128)
+    f[20] = 0x41                    // the high bits of the offset
+    reseal(f, 128)
+    assert_eq(udpframe_parse(f, 46, got), -1)
+    // Don't-fragment alone is a whole datagram.
+    build_ping(f, 128)
+    f[20] = 0
+    reseal(f, 128)
+    assert_eq(udpframe_parse(f, 46, got), 4)
+}
+
+test "parse refuses lengths that disagree with each other or with the frame" {
+    let f: u8[128]
+    let got: UdpPath
+    build_ping(f, 128)
+    f[17] = 33                      // IP total one byte longer than the frame holds
+    reseal(f, 128)
+    assert_eq(udpframe_parse(f, 46, got), -1)
+    build_ping(f, 128)
+    f[17] = 27                      // shorter than an IP and a UDP header
+    reseal(f, 128)
+    assert_eq(udpframe_parse(f, 46, got), -1)
+    build_ping(f, 128)
+    f[39] = 13                      // UDP length does not match the IP total
+    assert_eq(udpframe_parse(f, 46, got), -1)
+    build_ping(f, 128)
+    f[39] = 11
+    assert_eq(udpframe_parse(f, 46, got), -1)
+}

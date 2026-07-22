@@ -1,0 +1,38 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Repro (red): span helpers given heap slices or slice fields of a heap pointer, with the
+// length passed as .len, compare the wrong bytes. The same calls with stack arrays and literal
+// lengths are correct (span_test.snd).
+
+include "any/span.snd"
+include "x86_64/linux/heap.snd"
+include "x86_64/linux/testing.snd"
+
+struct Key { text: u8[] }
+
+fn heap_key(c: i64) -> u8[] {
+    let b = heap_alloc(1)
+    if b.len > 0 { b[0] = c }
+    b
+}
+
+test "span_eq on two heap slices passed with .len" {
+    let x = heap_key(97)
+    let y = heap_key(97)
+    assert_eq(span_eq(x, x.len, y, y.len), 1)
+}
+
+test "span_cmp on two heap slices passed with .len" {
+    let x = heap_key(98)
+    let y = heap_key(97)
+    assert_eq(span_cmp(x, x.len, y, y.len), 1)
+}
+
+test "span_eq on slice fields of two heap pointers" {
+    let k = heap_alloc(1) as *Key
+    k.text = heap_key(97)
+    let j = heap_alloc(1) as *Key
+    j.text = heap_key(97)
+    assert_eq(span_eq(k.text, k.text.len, j.text, j.text.len), 1)
+}

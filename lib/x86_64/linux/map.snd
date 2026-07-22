@@ -1,0 +1,481 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// A hash map from keys to i64 values, with iteration in insertion order.
+//
+// Keys are byte strings (`u8[]`) or integers; a text key and an integer key never match, even
+// when their bytes are equal. Text keys are hashed with SipHash-2-4 (lib/any/hash/siphash.snd)
+// under a 128-bit key drawn from the kernel's random source when the map is made, so an attacker
+// who does not know the key cannot choose keys that all land in one probe chain.
+//
+// Layout: the entries sit in insertion order in `ents`, five words each (kind, a, b, hash, val).
+// The table `slots` maps a hash to an entry by open addressing with linear probing: a slot word
+// is 0 when empty, else the entry index plus one. The table is kept at most half full, so the
+// expected probes per lookup stay near 1.5 however many keys there are. Growth doubles the table
+// and the entry array, and rebuilds the slot words from the stored hashes.
+//
+// Delete shifts the later entries down one place (keeping the insertion order) and rebuilds the
+// slot words; it costs O(n). The text of a deleted key stays in the text arena until the map is
+// dropped, since the arena has no free.
+
+include "x86_64/linux/heap.snd"
+include "x86_64/linux/syscall-nums.snd"
+include "x86_64/linux/os.snd"
+include "any/hash/siphash.snd"
+
+// The random 128-bit SipHash key of a map.
+struct MapSeed { k0: i64, k1: i64 }
+
+// A map. `table` has `slots` words (a power of two); `ents` holds the entries (`slots / 2` of them
+// fit); `text` holds the bytes of the text keys, `text_used` of them in use.
+struct Map { k0: i64, k1: i64, count: i64, probes: i64, slots: i64, table: u8[], ents: u8[], text: u8[], text_used: i64 }
+
+// Words per entry: kind, a, b, hash, val.
+fn ent_words() -> i64 { 5 }
+
+// Entry kinds.
+fn kind_text() -> i64 { 0 }
+fn kind_int() -> i64 { 1 }
+
+// Table size of an empty map.
+fn initial_slots() -> i64 { 16 }
+
+// Fills the 16 bytes of a seed with kernel randomness, retrying a call the kernel interrupted.
+// 1 when the seed is full, 0 when the kernel gives no randomness: a map with a guessable seed
+// would be open to collision flooding, so the caller does not make one.
+fn fill_seed(sd: *MapSeed) -> i64 {
+    let raw: u8[16]
+    let mut got = 0
+    for got >= 0 && got < 16 {
+        let mut r = 0 - 5
+        if got >= 0 && got < 16 { r = os_random(raw[got:16], 16 - got) }
+        if r > 0 {
+            got = got + r
+        } else {
+            if r != 0 - 4 { return 0 }        // -EINTR is the only retryable one
+        }
+    }
+    let mut k0 = 0
+    let mut k1 = 0
+    for i in 0..8 {
+        k0 = k0 | (raw[i] << (8 * i))
+        k1 = k1 | (raw[8 + i] << (8 * i))
+    }
+    sd.k0 = k0
+    sd.k1 = k1
+    1
+}
+
+// A new map with a fresh random seed.
+pub fn map_new() -> *Map {
+    let sd: *MapSeed = heap_alloc(16) as *MapSeed
+    if fill_seed(sd) == 0 {
+        os_exit(1)
+    }
+    let k0 = sd.k0
+    let k1 = sd.k1
+    map_new_seeded(k0, k1)
+}
+
+// A new map under the given seed. Public for tests, which need the same seed twice; a program
+// should call map_new.
+pub fn map_new_seeded(k0: i64, k1: i64) -> *Map {
+    let m: *Map = heap_alloc(104) as *Map
+    m.k0 = k0
+    m.k1 = k1
+    m.count = 0
+    m.probes = 0
+    m.slots = initial_slots()
+    let t: u8[] = heap_alloc(initial_slots() * 8)
+    m.table = t
+    let e: u8[] = heap_alloc(initial_slots() / 2 * ent_words() * 8)
+    m.ents = e
+    let x: u8[] = heap_alloc(64)
+    m.text = x
+    m.text_used = 0
+    m
+}
+
+// The first half of the seed.
+pub fn map_seed(m: Map) -> i64 {
+    m.k0
+}
+
+pub fn map_len(m: Map) -> i64 {
+    m.count
+}
+
+// The number of slots in the table: a power of two, at least twice map_len.
+pub fn map_capacity(m: Map) -> i64 {
+    m.slots
+}
+
+// The number of table slots examined by lookups and inserts so far. A diagnostic: a lookup that
+// costs one probe examines one slot.
+pub fn map_probes(m: Map) -> i64 {
+    m.probes
+}
+
+// The SipHash of a text key under the map's seed.
+pub fn map_hash(m: Map, key: u8[]) -> i64 {
+    let k0 = m.k0
+    let k1 = m.k1
+    siphash24(k0, k1, key)
+}
+
+// 1 if the text key `a` (of length `alen` at offset `aoff` in `text`) equals `key`.
+fn text_key_eq(text: u8[], aoff: i64, alen: i64, key: u8[]) -> i64 {
+    if alen != key.len {
+        return 0
+    }
+    let mut i = 0
+    for i < alen {
+        let p = aoff + i
+        if p < 0 || p >= text.len || i < 0 || i >= key.len {
+            return 0
+        }
+        if text[p] != key[i] {
+            return 0
+        }
+        i = i + 1
+    }
+    1
+}
+
+// The table slot where a lookup of the text key `key` (hash `h`) ends: the slot of the entry, or
+// the empty slot where it would go.
+fn locate_text(m: *Map, key: u8[], h: i64) -> i64 {
+    let t: u8[] = m.table
+    let e: u8[] = m.ents
+    let text: u8[] = m.text
+    let mask = m.slots - 1
+    let mut s = h & mask
+    let mut done = 0
+    let mut found = 0 - 1
+    for done == 0 {
+        m.probes = m.probes + 1
+        let idx = word_get(t, s)
+        if idx == 0 {
+            done = 1
+        } else {
+            let base = (idx - 1) * ent_words()
+            if word_get(e, base) == kind_text() && word_get(e, base + 3) == h {
+                let aoff = word_get(e, base + 1)
+                let alen = word_get(e, base + 2)
+                if text_key_eq(text, aoff, alen, key) == 1 {
+                    found = s
+                    done = 1
+                }
+            }
+            if done == 0 {
+                s = (s + 1) & mask
+            }
+        }
+    }
+    if found >= 0 { found } else { s }
+}
+
+// The same for the integer key `w` (hash `h`).
+fn locate_int(m: *Map, w: i64, h: i64) -> i64 {
+    let t: u8[] = m.table
+    let e: u8[] = m.ents
+    let mask = m.slots - 1
+    let mut s = h & mask
+    let mut done = 0
+    let mut found = 0 - 1
+    for done == 0 {
+        m.probes = m.probes + 1
+        let idx = word_get(t, s)
+        if idx == 0 {
+            done = 1
+        } else {
+            let base = (idx - 1) * ent_words()
+            if word_get(e, base) == kind_int() && word_get(e, base + 1) == w {
+                found = s
+                done = 1
+            }
+            if done == 0 {
+                s = (s + 1) & mask
+            }
+        }
+    }
+    if found >= 0 { found } else { s }
+}
+
+// The first empty slot on the probe chain of hash `h`. Used when the table is rebuilt: the
+// entries are distinct, so no key comparison is needed.
+
+// Doubles the table and the entry array, then rebuilds the slot words from the stored hashes.
+fn grow(m: *Map) {
+    let old_slots = m.slots
+    let new_slots = old_slots * 2
+    let oe: u8[] = m.ents
+    let ne: u8[] = heap_alloc(new_slots / 2 * ent_words() * 8)
+    let n = m.count
+    let mut i = 0
+    for i < n * ent_words() {
+        word_set(ne, i, word_get(oe, i))
+        i = i + 1
+    }
+    let nt: u8[] = heap_alloc(new_slots * 8)
+    m.ents = ne
+    m.table = nt
+    m.slots = new_slots
+    rebuild_slots(m)
+}
+
+// Zeroes the table and places every entry in it again by its stored hash.
+fn rebuild_slots(m: Map) {
+    let t: u8[] = m.table
+    let e: u8[] = m.ents
+    let mask = m.slots - 1
+    let mut s = 0
+    for s < m.slots {
+        word_set(t, s, 0)
+        s = s + 1
+    }
+    let mut i = 0
+    for i < m.count {
+        let h = word_get(e, i * ent_words() + 3)
+        let empty_slot = fn(t: u8[], mask: i64, h: i64) -> i64 {
+            let mut s = h & mask
+            for word_get(t, s) != 0 {
+                s = (s + 1) & mask
+            }
+            s
+        }
+        let slot = empty_slot(t, mask, h)
+        word_set(t, slot, i + 1)
+        i = i + 1
+    }
+}
+
+// Appends the text bytes of `key` to the text arena. Returns their offset.
+fn text_append(m: *Map, key: u8[]) -> i64 {
+    let off = m.text_used
+    let need = off + key.len
+    let cur: u8[] = m.text
+    if need > cur.len {
+        let bigger: u8[] = heap_alloc(need * 2 + 64)
+        let mut j = 0
+        for j < off {
+            if j < cur.len && j < bigger.len {
+                bigger[j] = cur[j]
+            }
+            j = j + 1
+        }
+        m.text = bigger
+    }
+    let dst: u8[] = m.text
+    let mut k = 0
+    for k < key.len {
+        let p = off + k
+        if p >= 0 && p < dst.len && k >= 0 && k < key.len {
+            dst[p] = key[k]
+        }
+        k = k + 1
+    }
+    m.text_used = need
+    off
+}
+
+// Appends an entry at the end of the entry array. The table must have room (count < slots / 2).
+fn push_entry(m: *Map, kind: i64, a: i64, b: i64, h: i64, val: i64) -> i64 {
+    let idx = m.count
+    let base = idx * ent_words()
+    let e: u8[] = m.ents
+    word_set(e, base, kind)
+    word_set(e, base + 1, a)
+    word_set(e, base + 2, b)
+    word_set(e, base + 3, h)
+    word_set(e, base + 4, val)
+    m.count = idx + 1
+    idx
+}
+
+// Whether the map has no room left for one more entry.
+fn full(m: Map) -> i64 {
+    if m.count >= m.slots / 2 { 1 } else { 0 }
+}
+
+// Sets a text key to `val`, adding it if absent.
+pub fn map_set(m: *Map, key: u8[], val: i64) {
+    let h = map_hash(m, key)
+    let s = locate_text(m, key, h)
+    let t: u8[] = m.table
+    let idx = word_get(t, s)
+    if idx != 0 {
+        let e: u8[] = m.ents
+        word_set(e, (idx - 1) * ent_words() + 4, val)
+    } else {
+        let mut slot = s
+        if full(m) == 1 {
+            grow(m)
+            slot = locate_text(m, key, h)
+        }
+        let off = text_append(m, key)
+        let at = push_entry(m, kind_text(), off, key.len, h, val)
+        let nt: u8[] = m.table
+        word_set(nt, slot, at + 1)
+    }
+}
+
+// Sets an integer key to `val`, adding it if absent.
+pub fn map_set_int(m: *Map, key: i64, val: i64) {
+    let h = siphash24_word(m.k0, m.k1, key)
+    let s = locate_int(m, key, h)
+    let t: u8[] = m.table
+    let idx = word_get(t, s)
+    if idx != 0 {
+        let e: u8[] = m.ents
+        word_set(e, (idx - 1) * ent_words() + 4, val)
+    } else {
+        let mut slot = s
+        if full(m) == 1 {
+            grow(m)
+            slot = locate_int(m, key, h)
+        }
+        let at = push_entry(m, kind_int(), key, 0, h, val)
+        let nt: u8[] = m.table
+        word_set(nt, slot, at + 1)
+    }
+}
+
+// The value of text key `key`, or `default` when it is absent.
+pub fn map_get(m: *Map, key: u8[], default: i64) -> i64 {
+    let s = locate_text(m, key, map_hash(m, key))
+    let t: u8[] = m.table
+    let idx = word_get(t, s)
+    if idx == 0 {
+        default
+    } else {
+        let e: u8[] = m.ents
+        word_get(e, (idx - 1) * ent_words() + 4)
+    }
+}
+
+// The value of integer key `key`, or `default` when it is absent.
+pub fn map_get_int(m: *Map, key: i64, default: i64) -> i64 {
+    let s = locate_int(m, key, siphash24_word(m.k0, m.k1, key))
+    let t: u8[] = m.table
+    let idx = word_get(t, s)
+    if idx == 0 {
+        default
+    } else {
+        let e: u8[] = m.ents
+        word_get(e, (idx - 1) * ent_words() + 4)
+    }
+}
+
+// 1 if the text key is in the map, else 0.
+pub fn map_has(m: *Map, key: u8[]) -> i64 {
+    let s = locate_text(m, key, map_hash(m, key))
+    let t: u8[] = m.table
+    if word_get(t, s) != 0 { 1 } else { 0 }
+}
+
+// 1 if the integer key is in the map, else 0.
+pub fn map_has_int(m: *Map, key: i64) -> i64 {
+    let s = locate_int(m, key, siphash24_word(m.k0, m.k1, key))
+    let t: u8[] = m.table
+    if word_get(t, s) != 0 { 1 } else { 0 }
+}
+
+// Removes entry number `idx` (0-based): the later entries move down one place, keeping their
+// order, and the slot words are rebuilt.
+fn remove_entry(m: *Map, idx: i64) {
+    let e: u8[] = m.ents
+    let last = m.count - 1
+    let mut i = idx
+    for i < last {
+        let mut w = 0
+        for w < ent_words() {
+            word_set(e, i * ent_words() + w, word_get(e, (i + 1) * ent_words() + w))
+            w = w + 1
+        }
+        i = i + 1
+    }
+    m.count = last
+    rebuild_slots(m)
+}
+
+// Removes the text key. 1 if it was there, 0 if it was not.
+pub fn map_delete(m: *Map, key: u8[]) -> i64 {
+    let s = locate_text(m, key, map_hash(m, key))
+    let t: u8[] = m.table
+    let idx = word_get(t, s)
+    if idx == 0 {
+        0
+    } else {
+        remove_entry(m, idx - 1)
+        1
+    }
+}
+
+// Removes the integer key. 1 if it was there, 0 if it was not.
+pub fn map_delete_int(m: *Map, key: i64) -> i64 {
+    let s = locate_int(m, key, siphash24_word(m.k0, m.k1, key))
+    let t: u8[] = m.table
+    let idx = word_get(t, s)
+    if idx == 0 {
+        0
+    } else {
+        remove_entry(m, idx - 1)
+        1
+    }
+}
+
+// Entry `i` (0-based, in insertion order) must exist: 0 <= i < map_len.
+fn entry_base(m: Map, i: i64) -> i64 {
+    i * ent_words()
+}
+
+// The text key of entry `i`, as a view of the text arena. An empty slice when `i` is out of range
+// or the entry is an integer key. The view is valid until the next mutation of the map.
+pub fn map_key_at(m: Map, i: i64) -> u8[] {
+    let mut out: u8[] = heap_alloc(0)
+    if i >= 0 && i < m.count {
+        let e: u8[] = m.ents
+        let base = entry_base(m, i)
+        if word_get(e, base) == kind_text() {
+            let off = word_get(e, base + 1)
+            let n = word_get(e, base + 2)
+            let text: u8[] = m.text
+            if off >= 0 && n >= 0 && off + n <= text.len {
+                out = text[off:off + n]
+            }
+        }
+    }
+    out
+}
+
+// The value of entry `i`, or 0 when `i` is out of range.
+pub fn map_val_at(m: Map, i: i64) -> i64 {
+    if i >= 0 && i < m.count {
+        let e: u8[] = m.ents
+        word_get(e, entry_base(m, i) + 4)
+    } else {
+        0
+    }
+}
+
+// 1 if entry `i` is an integer key, 0 if it is a text key or `i` is out of range.
+pub fn map_is_int_at(m: Map, i: i64) -> i64 {
+    if i >= 0 && i < m.count {
+        let e: u8[] = m.ents
+        if word_get(e, entry_base(m, i)) == kind_int() { 1 } else { 0 }
+    } else {
+        0
+    }
+}
+
+// The integer key of entry `i`, or 0 when `i` is out of range or a text key.
+pub fn map_ikey_at(m: Map, i: i64) -> i64 {
+    if i >= 0 && i < m.count {
+        let e: u8[] = m.ents
+        let base = entry_base(m, i)
+        if word_get(e, base) == kind_int() { word_get(e, base + 1) } else { 0 }
+    } else {
+        0
+    }
+}

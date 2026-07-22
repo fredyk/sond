@@ -1,0 +1,57 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// A map from text keys to byte buffers (`*Bytes`): the shape HTTP headers and query strings
+// take. `map.snd` stores `i64` values, so the buffers live in a `Vec<*Bytes>` and the map
+// stores the index of each one; no value is ever an address held in an integer. Entries keep
+// their insertion order, and setting a key again replaces its buffer in place.
+
+include "x86_64/linux/bytes.snd"
+include "x86_64/linux/map.snd"
+include "x86_64/linux/vec.snd"
+
+pub struct BytesMap { index: *Map, vals: *Vec<*Bytes> }
+
+pub fn bmap_new() -> *BytesMap {
+    let m: *BytesMap = heap_alloc(16) as *BytesMap
+    m.index = map_new()
+    m.vals = vec_new<*Bytes>()
+    m
+}
+
+pub fn bmap_len(m: BytesMap) -> i64 {
+    map_len(m.index)
+}
+
+// Sets `key` to `val`, adding the key if absent.
+pub fn bmap_set(m: BytesMap, key: u8[], val: *Bytes) {
+    let at = map_get(m.index, key, 0 - 1)
+    if at >= 0 {
+        vec_set(m.vals, at, val)
+    } else {
+        map_set(m.index, key, vec_len(m.vals))
+        vec_push(m.vals, val)
+    }
+}
+
+// 1 if `key` is present.
+pub fn bmap_has(m: BytesMap, key: u8[]) -> i64 {
+    map_has(m.index, key)
+}
+
+// The buffer of `key`, or `default` when it is absent.
+pub fn bmap_get(m: BytesMap, key: u8[], default: Bytes) -> *Bytes {
+    let at = map_get(m.index, key, 0 - 1)
+    if at >= 0 { vec_get(m.vals, at) } else { default }
+}
+
+// The key of entry `i` (insertion order); an empty slice when `i` is out of range.
+pub fn bmap_key_at(m: BytesMap, i: i64) -> u8[] {
+    map_key_at(m.index, i)
+}
+
+// The buffer of entry `i`, or `default` when `i` is out of range.
+pub fn bmap_val_at(m: BytesMap, i: i64, default: Bytes) -> *Bytes {
+    let at = map_val_at(m.index, i)
+    if i >= 0 && i < map_len(m.index) { vec_get(m.vals, at) } else { default }
+}

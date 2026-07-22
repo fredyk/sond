@@ -1,0 +1,23 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// lib/x86_64/linux/https-client-roots.snd: the trust store of https-client.snd, cached in a
+// global. The global starts as the null handle until the first request decodes the roots, and
+// a null handle is written with `ptr_from_int(0)`: the one raw form that file needed (RFC-0025).
+
+unsafe
+
+include "any/x509/roots.snd"
+
+// The built-in trust store, decoded ONCE per process. The arena has no free, so decoding the
+// roots on every call would hand a long-running server a few kilobytes of garbage per request.
+let mut hcli_roots: *DerList = ptr_from_int(0)
+let mut hcli_nroots = 0
+fn hcli_default_roots() -> *DerList {
+    if hcli_nroots == 0 {
+        let store = x509_list_new()
+        hcli_nroots = x509_load_default_roots(store)
+        hcli_roots = store
+    }
+    hcli_roots
+}

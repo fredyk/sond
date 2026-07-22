@@ -1,0 +1,69 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Tests for lib/x86_64/linux/os.snd: the typed wrappers over kernel calls.
+
+include "x86_64/linux/os.snd"
+include "x86_64/linux/io.snd"
+include "x86_64/linux/testing.snd"
+
+test "os_random fills the asked bytes and no more" {
+    let b: u8[64]
+    let r = os_random(b[0:32], 32)
+    assert_eq(r, 32)
+    let mut zero_tail = 1
+    for i in 32..64 {
+        if b[i] != 0 { zero_tail = 0 }
+    }
+    assert_eq(zero_tail, 1)
+    let mut nonzero = 0
+    for i in 0..32 {
+        if b[i] != 0 { nonzero = nonzero + 1 }
+    }
+    assert_eq(nonzero > 0, 1)
+}
+
+test "os_random refuses a count past the view" {
+    let b: u8[8]
+    assert_eq(os_random(b[0:8], 9) < 0, 1)
+}
+
+test "os_uname gives the kernel name Linux in its first field" {
+    let u: u8[390]
+    assert_eq(os_uname(u[0:390]), 0)
+    assert_eq(u[0], 76)
+    assert_eq(u[1], 105)
+    assert_eq(u[4], 120)
+}
+
+test "os_uname refuses a buffer shorter than the record" {
+    let u: u8[100]
+    assert_eq(os_uname(u[0:100]) < 0, 1)
+}
+
+test "os_monotonic_ms never goes back" {
+    let a = os_monotonic_ms()
+    let b = os_monotonic_ms()
+    assert_eq(a > 0, 1)
+    assert_eq(b >= a, 1)
+}
+
+test "os_read fills the view from a descriptor, and refuses a count past it" {
+    let f = open_file_str("/dev/zero", O_RDONLY, 0)
+    assert_eq(f >= 0, 1)
+    let b: u8[16]
+    b[3] = 9
+    assert_eq(os_read(f, b[0:8], 8), 8)
+    assert_eq(b[3], 0)
+    assert_eq(os_read(f, b[0:8], 9) < 0, 1)
+    close_fd(f)
+}
+
+test "os_write writes the view to a descriptor, and refuses a count past it" {
+    let f = open_file_str("/dev/null", O_WRONLY, 0)
+    assert_eq(f >= 0, 1)
+    let b: u8[4]
+    assert_eq(os_write(f, b[0:4], 4), 4)
+    assert_eq(os_write(f, b[0:4], 5) < 0, 1)
+    close_fd(f)
+}

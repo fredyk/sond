@@ -1,0 +1,374 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// lib/x86_64/linux/xdp.snd: AF_XDP sockets: Ethernet frames to and from one queue of a network
+// interface through memory shared with the kernel, skipping its network stack.
+//
+//   xsk_open(x, ifindex, queue, frames)  `frames` (a power of two) frames of XSK_FRAME bytes;
+//                                        0, or -errno with nothing left open
+//   xsk_frame(x, i)                      address of frame i
+//   xsk_send(x, i, len)                  puts frame i on the transmit ring: 0, -1 if it is full,
+//                                        -22 for a frame or length outside the memory
+//   xsk_kick(x)                          tells the kernel to send what is on the ring
+//   xsk_completed(x)                     index of a frame the kernel has finished sending (it is
+//                                        the program's again), -1 when there is none
+//   xsk_give(x, i)                       lends frame i to the kernel to receive into: 0, -1 if
+//                                        the ring is full, -22 for a frame outside the memory
+//   xsk_recv(x, got)                     1 with a received frame in `got` (it is the program's
+//                                        until given again), 0 when there is none
+//   xsk_close(x)                         closes the socket and unmaps everything
+//
+//   xsk_redirect_udp(r, x, ifindex, queue, port)
+//                                        sends the IPv4 UDP datagrams for `port` that arrive on
+//                                        that queue to the socket; everything else goes on to the
+//                                        network stack. 0, or -errno with nothing left attached
+//   xsk_redirect_close(r)                detaches it
+//
+// Copy mode, which every driver supports (loopback included). Needs CAP_NET_RAW, and CAP_BPF and
+// CAP_NET_ADMIN to redirect. One thread per socket: each ring has one producer and one consumer,
+// and x86-64 keeps their stores in order.
+
+unsafe
+
+include "syscall-nums.snd"
+include "bpf.snd"
+
+let XSK_FRAME = 2048
+
+let XSK_AF = 44
+let XSK_SOL = 283
+let XSK_OPT_OFFSETS = 1
+let XSK_OPT_RX_RING = 2
+let XSK_OPT_TX_RING = 3
+let XSK_OPT_UMEM_REG = 4
+let XSK_OPT_FILL_RING = 5
+let XSK_OPT_COMPLETION_RING = 6
+let XSK_PGOFF_RX = 0
+let XSK_PGOFF_TX = 0x80000000
+let XSK_PGOFF_FILL = 0x100000000
+let XSK_PGOFF_COMPLETION = 0x180000000
+let XSK_BIND_COPY = 2
+let XSK_BIND_ZEROCOPY = 4       // frames stay in the umem: the driver itself must serve the pool
+
+struct Xsk {
+    fd: i64,
+    umem: i64,
+    frames: i64,
+    tx_map: i64,
+    tx_len: i64,
+    tx_prod: i64,
+    tx_cons: i64,
+    tx_desc: i64,
+    cq_map: i64,
+    cq_len: i64,
+    cq_prod: i64,
+    cq_cons: i64,
+    cq_desc: i64,
+    rx_map: i64,
+    rx_len: i64,
+    rx_prod: i64,
+    rx_cons: i64,
+    rx_desc: i64,
+    fq_map: i64,
+    fq_len: i64,
+    fq_prod: i64,
+    fq_cons: i64,
+    fq_desc: i64,
+    zc: i64,                // 1 when the socket is bound zero-copy
+}
+
+struct XskPacket {
+    frame: i64,
+    data: i64,
+    len: i64,
+}
+
+struct XdpRedirect {
+    map: i64,
+    prog: i64,
+    link: i64,
+    mode: i64,              // BPF_XDP_DRV_MODE or BPF_XDP_SKB_MODE: the hook it ended up on
+}
+
+fn xsk_setopt(fd: i64, opt: i64, val: i64, len: i64) -> i64 { unsafe {
+    syscall(SYS_setsockopt, fd, XSK_SOL, opt, val, len)
+} }
+
+// Sets one ring's number of entries.
+fn xsk_ring_size(fd: i64, opt: i64, entries: i64) -> i64 {
+    let v: i64[1]
+    v[0] = entries
+    xsk_setopt(fd, opt, v, 4)
+}
+
+fn xsk_map(fd: i64, len: i64, pgoff: i64) -> i64 { unsafe {
+    // PROT_READ|PROT_WRITE, MAP_SHARED|MAP_POPULATE
+    syscall(SYS_mmap, 0, len, 3, 0x8001, fd, pgoff)
+} }
+
+// mmap returns -errno in the last page of the address space.
+fn xsk_failed(addr: i64) -> bool {
+    addr < 0 && addr > -4096
+}
+
+fn xsk_close(x: *Xsk) -> i64 { unsafe {
+    if x.tx_map != 0 { syscall(SYS_munmap, x.tx_map, x.tx_len) }
+    if x.cq_map != 0 { syscall(SYS_munmap, x.cq_map, x.cq_len) }
+    if x.rx_map != 0 { syscall(SYS_munmap, x.rx_map, x.rx_len) }
+    if x.fq_map != 0 { syscall(SYS_munmap, x.fq_map, x.fq_len) }
+    if x.fd >= 0 { syscall(SYS_close, x.fd) }
+    if x.umem != 0 { syscall(SYS_munmap, x.umem, x.frames * XSK_FRAME) }
+    x.tx_map = 0
+    x.cq_map = 0
+    x.rx_map = 0
+    x.fq_map = 0
+    x.umem = 0
+    x.fd = -1
+    0
+} }
+
+fn xsk_abort(x: *Xsk, err: i64) -> i64 {
+    xsk_close(x)
+    err
+}
+
+// Maps the four rings, once their sizes are set.
+fn xsk_map_rings(x: *Xsk) -> i64 {
+    // struct xdp_mmap_offsets: rx, tx, fill, completion, each {producer, consumer, desc, flags}.
+    let off: i64[16]
+    let optlen: i64[1]
+    optlen[0] = 128
+    let r : i64 = 0
+    unsafe { r = syscall(SYS_getsockopt, x.fd, XSK_SOL, XSK_OPT_OFFSETS, off, optlen) }
+    if r < 0 { return r }
+    let txl = off[6] + x.frames * 16
+    let tx = xsk_map(x.fd, txl, XSK_PGOFF_TX)
+    if xsk_failed(tx) { return tx }
+    x.tx_map = tx
+    x.tx_len = txl
+    x.tx_prod = tx + off[4]
+    x.tx_cons = tx + off[5]
+    x.tx_desc = tx + off[6]
+    let cql = off[14] + x.frames * 8
+    let cq = xsk_map(x.fd, cql, XSK_PGOFF_COMPLETION)
+    if xsk_failed(cq) { return cq }
+    x.cq_map = cq
+    x.cq_len = cql
+    x.cq_prod = cq + off[12]
+    x.cq_cons = cq + off[13]
+    x.cq_desc = cq + off[14]
+    let rxl = off[2] + x.frames * 16
+    let rx = xsk_map(x.fd, rxl, XSK_PGOFF_RX)
+    if xsk_failed(rx) { return rx }
+    x.rx_map = rx
+    x.rx_len = rxl
+    x.rx_prod = rx + off[0]
+    x.rx_cons = rx + off[1]
+    x.rx_desc = rx + off[2]
+    let fql = off[10] + x.frames * 8
+    let fq = xsk_map(x.fd, fql, XSK_PGOFF_FILL)
+    if xsk_failed(fq) { return fq }
+    x.fq_map = fq
+    x.fq_len = fql
+    x.fq_prod = fq + off[8]
+    x.fq_cons = fq + off[9]
+    x.fq_desc = fq + off[10]
+    0
+}
+
+// Binds with `flags` (XSK_BIND_COPY or XSK_BIND_ZEROCOPY): -errno (-95, not supported, when the
+// driver has no zero-copy) with nothing left open.
+fn xsk_open_flags(x: *Xsk, ifindex: i64, queue: i64, frames: i64, flags: i64) -> i64 {
+    x.zc = if flags == XSK_BIND_ZEROCOPY { 1 } else { 0 }
+    x.fd = -1
+    x.umem = 0
+    x.tx_map = 0
+    x.cq_map = 0
+    x.rx_map = 0
+    x.fq_map = 0
+    if frames < 1 || frames > 65536 || (frames & (frames - 1)) != 0 { return -22 }
+    x.frames = frames
+    let fd : i64 = 0
+    unsafe { fd = syscall(SYS_socket, XSK_AF, 3, 0) }
+    if fd < 0 { return fd }
+    x.fd = fd
+    // PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS|MAP_POPULATE
+    let mem : i64 = 0
+    unsafe { mem = syscall(SYS_mmap, 0, frames * XSK_FRAME, 3, 0x8022, -1, 0) }
+    if xsk_failed(mem) { return xsk_abort(x, mem) }
+    x.umem = mem
+    // struct xdp_umem_reg: addr, len, chunk_size (u32), headroom (u32).
+    let reg: i64[3]
+    reg[0] = mem
+    reg[1] = frames * XSK_FRAME
+    reg[2] = XSK_FRAME
+    // Each step runs only while every one before it succeeded; the first error closes everything.
+    let mut e = xsk_setopt(fd, XSK_OPT_UMEM_REG, reg, 24)
+    if e == 0 { e = xsk_ring_size(fd, XSK_OPT_FILL_RING, frames) }
+    if e == 0 { e = xsk_ring_size(fd, XSK_OPT_COMPLETION_RING, frames) }
+    if e == 0 { e = xsk_ring_size(fd, XSK_OPT_TX_RING, frames) }
+    if e == 0 { e = xsk_ring_size(fd, XSK_OPT_RX_RING, frames) }
+    if e == 0 { e = xsk_map_rings(x) }
+    if e == 0 {
+        // struct sockaddr_xdp: family (u16), flags (u16), ifindex, queue, shared umem fd (u32 each).
+        let sa: i64[2]
+        unsafe {
+            *(sa as *u32) = XSK_AF | (flags << 16)
+            *((sa + 4) as *u32) = ifindex
+            *((sa + 8) as *u32) = queue
+            *((sa + 12) as *u32) = 0
+            e = syscall(SYS_bind, fd, sa, 16)
+        }
+    }
+    if e < 0 { return xsk_abort(x, e) }
+    0
+}
+
+fn xsk_open(x: *Xsk, ifindex: i64, queue: i64, frames: i64) -> i64 {
+    xsk_open_flags(x, ifindex, queue, frames, XSK_BIND_COPY)
+}
+
+// The best bind the interface allows: zero-copy first, copy when the driver refuses it.
+fn xsk_open_best(x: *Xsk, ifindex: i64, queue: i64, frames: i64) -> i64 {
+    let r = xsk_open_flags(x, ifindex, queue, frames, XSK_BIND_ZEROCOPY)
+    if r == 0 { return 0 }
+    xsk_open_flags(x, ifindex, queue, frames, XSK_BIND_COPY)
+}
+
+fn xsk_frame(x: Xsk, i: i64) -> i64 {
+    x.umem + i * XSK_FRAME
+}
+
+fn xsk_send(x: Xsk, i: i64, len: i64) -> i64 { unsafe {
+    if i < 0 || i >= x.frames || len < 1 || len > XSK_FRAME { return -22 }
+    let prod = *((x.tx_prod) as *u32)
+    if ((prod - *((x.tx_cons) as *u32)) & 0xFFFFFFFF) >= x.frames { return -1 }
+    // struct xdp_desc: addr (u64, offset in the frame memory), len (u32), options (u32).
+    let d = x.tx_desc + (prod & (x.frames - 1)) * 16
+    *(d as *i64) = i * XSK_FRAME
+    *((d + 8) as *u32) = len
+    *((d + 12) as *u32) = 0
+    *((x.tx_prod) as *u32) = (prod + 1) & 0xFFFFFFFF
+    0
+} }
+
+fn xsk_kick(x: Xsk) -> i64 { unsafe {
+    // sendto(fd, NULL, 0, MSG_DONTWAIT, NULL, 0); EAGAIN and EBUSY mean "already working on it".
+    let r = syscall(SYS_sendto, x.fd, 0, 0, 0x40, 0, 0)
+    if r == -11 || r == -16 { return 0 }
+    r
+} }
+
+fn xsk_completed(x: Xsk) -> i64 { unsafe {
+    let cons = *((x.cq_cons) as *u32)
+    if cons == *((x.cq_prod) as *u32) { return -1 }
+    let addr = *((x.cq_desc + (cons & (x.frames - 1)) * 8) as *i64)
+    *((x.cq_cons) as *u32) = (cons + 1) & 0xFFFFFFFF
+    addr / XSK_FRAME
+} }
+
+fn xsk_give(x: Xsk, i: i64) -> i64 { unsafe {
+    if i < 0 || i >= x.frames { return -22 }
+    let prod = *((x.fq_prod) as *u32)
+    if ((prod - *((x.fq_cons) as *u32)) & 0xFFFFFFFF) >= x.frames { return -1 }
+    *((x.fq_desc + (prod & (x.frames - 1)) * 8) as *i64) = i * XSK_FRAME
+    *((x.fq_prod) as *u32) = (prod + 1) & 0xFFFFFFFF
+    0
+} }
+
+fn xsk_recv(x: Xsk, got: *XskPacket) -> i64 { unsafe {
+    let cons = *((x.rx_cons) as *u32)
+    if cons == *((x.rx_prod) as *u32) { return 0 }
+    let d = x.rx_desc + (cons & (x.frames - 1)) * 16
+    // The kernel writes the frame after some headroom, so the address is inside the frame.
+    let addr = *(d as *i64)
+    got.frame = addr / XSK_FRAME
+    got.data = x.umem + addr
+    got.len = *((d + 8) as *u32)
+    *((x.rx_cons) as *u32) = (cons + 1) & 0xFFFFFFFF
+    1
+} }
+
+fn xsk_redirect_close(r: *XdpRedirect) -> i64 { unsafe {
+    if r.link >= 0 { syscall(SYS_close, r.link) }
+    if r.prog >= 0 { syscall(SYS_close, r.prog) }
+    if r.map >= 0 { syscall(SYS_close, r.map) }
+    r.link = -1
+    r.prog = -1
+    r.map = -1
+    0
+} }
+
+fn xsk_redirect_abort(r: *XdpRedirect, err: i64) -> i64 {
+    xsk_redirect_close(r)
+    err
+}
+
+// The XDP program: an IPv4 (no options) UDP datagram for `port` goes to the socket the map holds
+// for its receive queue; anything else, or a queue without a socket, passes to the stack.
+fn xsk_redirect_program(c: i64, map: i64, port: i64) -> i64 {
+    // The port as a little-endian load reads it from the wire.
+    let wire = ((port & 0xFF) << 8) | (port >> 8)
+    unsafe {
+    *(c as *i64) = bpf_insn(0x61, 2, 1, 0, 0)             // r2 = data
+    *((c + 8) as *i64) = bpf_insn(0x61, 3, 1, 4, 0)         // r3 = data_end
+    *((c + 16) as *i64) = bpf_insn(0xbf, 4, 2, 0, 0)        // r4 = data
+    *((c + 24) as *i64) = bpf_insn(0x07, 4, 0, 0, 42)       // r4 += headers
+    *((c + 32) as *i64) = bpf_insn(0x2d, 4, 3, 14, 0)       // too short: pass
+    *((c + 40) as *i64) = bpf_insn(0x69, 4, 2, 12, 0)
+    *((c + 48) as *i64) = bpf_insn(0x55, 4, 0, 12, 0x0008)  // not IPv4: pass
+    *((c + 56) as *i64) = bpf_insn(0x71, 4, 2, 14, 0)
+    *((c + 64) as *i64) = bpf_insn(0x55, 4, 0, 10, 0x45)    // IP options: pass
+    *((c + 72) as *i64) = bpf_insn(0x71, 4, 2, 23, 0)
+    *((c + 80) as *i64) = bpf_insn(0x55, 4, 0, 8, 17)       // not UDP: pass
+    *((c + 88) as *i64) = bpf_insn(0x69, 4, 2, 36, 0)
+    *((c + 96) as *i64) = bpf_insn(0x55, 4, 0, 6, wire)     // another port: pass
+    *((c + 104) as *i64) = bpf_insn(0x61, 2, 1, 16, 0)      // r2 = rx_queue_index
+    *((c + 112) as *i64) = bpf_insn(0x18, 1, 1, 0, map)     // r1 = the map (two slots)
+    *((c + 120) as *i64) = 0
+    }
+    unsafe {
+    *((c + 128) as *i64) = bpf_insn(0xb7, 3, 0, 0, 2)       // r3 = XDP_PASS if the queue has none
+    *((c + 136) as *i64) = bpf_insn(0x85, 0, 0, 0, 51)      // bpf_redirect_map
+    *((c + 144) as *i64) = bpf_insn(0x95, 0, 0, 0, 0)
+    *((c + 152) as *i64) = bpf_insn(0xb7, 0, 0, 0, 2)       // pass:
+    *((c + 160) as *i64) = bpf_insn(0x95, 0, 0, 0, 0)
+    }
+    21
+}
+
+// Attaches the redirect program on the hook `mode` names (BPF_XDP_DRV_MODE or BPF_XDP_SKB_MODE).
+fn xsk_redirect_udp_mode(r: *XdpRedirect, x: Xsk, ifindex: i64, queue: i64, port: i64, mode: i64) -> i64 {
+    r.mode = mode
+    r.link = -1
+    r.prog = -1
+    r.map = -1
+    if port < 1 || port > 65535 || queue < 0 || queue >= 64 { return -22 }
+    let map = bpf_map_create(BPF_MAP_TYPE_XSKMAP, 4, 4, 64)
+    if map < 0 { return map }
+    r.map = map
+    let s = bpf_map_set(map, queue, x.fd)
+    if s < 0 { return xsk_redirect_abort(r, s) }
+    let code: i64[21]
+    let count = xsk_redirect_program(code, map, port)
+    let prog = bpf_load_xdp(code, count)
+    if prog < 0 { return xsk_redirect_abort(r, prog) }
+    r.prog = prog
+    let link = bpf_attach_xdp(prog, ifindex, mode)
+    if link < 0 { return xsk_redirect_abort(r, link) }
+    r.link = link
+    0
+}
+
+fn xsk_redirect_udp(r: *XdpRedirect, x: Xsk, ifindex: i64, queue: i64, port: i64) -> i64 {
+    xsk_redirect_udp_mode(r, x, ifindex, queue, port, BPF_XDP_SKB_MODE)
+}
+
+// The driver's own hook when the interface has one (a socket bound zero-copy needs it), the generic
+// hook otherwise. The hook it ended up on is in r.mode.
+fn xsk_redirect_udp_best(r: *XdpRedirect, x: Xsk, ifindex: i64, queue: i64, port: i64) -> i64 {
+    let a = xsk_redirect_udp_mode(r, x, ifindex, queue, port, BPF_XDP_DRV_MODE)
+    if a == 0 { return 0 }
+    if x.zc == 1 { return a }
+    xsk_redirect_udp_mode(r, x, ifindex, queue, port, BPF_XDP_SKB_MODE)
+}

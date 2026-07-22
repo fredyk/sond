@@ -1,0 +1,105 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Typed wrappers over the process and file syscalls the servers and their tests need, so the
+// code that uses them stays outside `unsafe` files: a pipe is an `i32[2]` view, a wait status
+// is a one-word view, and a file's kind or size is an answer, not a raw `stat` buffer.
+
+unsafe
+
+include "x86_64/linux/syscall-nums.snd"
+
+// Makes a pipe: `fds[0]` is the read end and `fds[1]` the write end. Returns 0 or -errno.
+pub fn sys_pipe(fds: i32[2]) -> i64 {
+    unsafe { syscall(SYS_pipe, fds) }
+}
+
+// Forks. Returns the child's pid in the parent and 0 in the child, or -errno.
+pub fn sys_fork() -> i64 {
+    unsafe { syscall(SYS_fork) }
+}
+
+// Waits for `pid`; the wait status lands in `st[0]`. Returns the pid, or -errno.
+pub fn sys_wait4(pid: i64, st: i64[1], options: i64) -> i64 {
+    unsafe { syscall(SYS_wait4, pid, st, options, 0) }
+}
+
+// The real user id of this process.
+pub fn sys_getuid() -> i64 {
+    unsafe { syscall(SYS_getuid) }
+}
+
+// The exit code a wait status reports (the second byte of the status word).
+pub fn sys_exit_code(status: i64) -> i64 {
+    (status >> 8) & 255
+}
+
+// Shuts down the write half (`how` 1), the read half (0) or both (2) of a socket.
+pub fn sys_shutdown(fd: i64, how: i64) -> i64 {
+    unsafe { syscall(SYS_shutdown, fd, how) }
+}
+
+// 1 if `fd` is a regular file (not a directory, device or socket), else 0.
+pub fn sys_is_regular(fd: i64) -> i64 {
+    let st: i64[18]                                 // struct stat is 144 bytes on x86-64
+    unsafe {
+        if syscall(SYS_fstat, fd, st) < 0 {
+            return 0
+        }
+    }
+    let mode = st[3] & 0xFFFFFFFF                   // st_mode sits at byte offset 24
+    if (mode & 0xF000) == 0x8000 { 1 } else { 0 }
+}
+
+// The size of the open file `fd` in bytes, leaving its offset at the start; -errno on failure.
+pub fn sys_file_size(fd: i64) -> i64 {
+    unsafe {
+        let sz = syscall(SYS_lseek, fd, 0, 2)
+        syscall(SYS_lseek, fd, 0, 0)
+    }
+    sz
+}
+
+// Sleeps for `ms` milliseconds (a negative or zero value returns at once).
+pub fn sys_sleep_ms(ms: i64) {
+    if ms <= 0 {
+        return
+    }
+    let ts: i64[2]
+    ts[0] = ms / 1000
+    ts[1] = (ms % 1000) * 1000000
+    unsafe { syscall(SYS_nanosleep, ts, 0) }
+}
+
+pub fn sys_getpid() -> i64 {
+    unsafe { syscall(SYS_getpid) }
+}
+
+pub fn sys_kill(pid: i64, sig: i64) -> i64 {
+    unsafe { syscall(SYS_kill, pid, sig) }
+}
+
+// Blocks SIGTERM for this process: it stays pending instead of killing it, so a server can poll
+// for it between connections (`sys_sigterm_pending`).
+pub fn sys_block_sigterm() {
+    let set: i64[1]
+    set[0] = 1 << 14 // sigset_t bit `signo - 1` for SIGTERM (15)
+    unsafe { syscall(SYS_rt_sigprocmask, 0, set, 0, 8) }
+}
+
+// 1 when a blocked SIGTERM is pending (and consumes it), 0 otherwise. Never waits.
+pub fn sys_sigterm_pending() -> i64 {
+    let set: i64[1]
+    set[0] = 1 << 14
+    let ts: i64[2]
+    ts[0] = 0
+    ts[1] = 0
+    let si: i64[16]
+    unsafe { if syscall(128, set, si, ts, 8) == 15 { 1 } else { 0 } } // rt_sigtimedwait on x86-64
+}
+
+// Asks the kernel to SIGKILL this process when its parent dies, so a forked helper cannot
+// outlive the process that started it. Returns 0 or -errno.
+pub fn sys_die_with_parent() -> i64 {
+    unsafe { syscall(157, 1, 9, 0, 0, 0) } // prctl(PR_SET_PDEATHSIG, SIGKILL) on x86-64
+}

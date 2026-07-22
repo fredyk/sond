@@ -1,0 +1,21 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// lib/x86_64/linux/fd.snd: the standard descriptors, by name.
+//
+// API: fd_stdin() / fd_stdout() / fd_stderr() -> fd.
+//
+// A global must be a constant and an `fd` has no literal, so these are functions. Each one is the
+// bridge applied to the fixed number the kernel gives the process at start.
+
+fn fd_stdin() -> fd {
+    fd_from_int(0)
+}
+
+fn fd_stdout() -> fd {
+    fd_from_int(1)
+}
+
+fn fd_stderr() -> fd {
+    fd_from_int(2)
+}

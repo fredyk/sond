@@ -1,0 +1,23 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Repro (red): a top-level immutable constant equal to a fixed view's length, used as the end of a
+// sub-slice of that view, is refused: "the upper end of a sub-slice of a fixed view is not proven
+// to lie within it", reported "at line 0". The same range with the literal 64 compiles. Since
+// slice ranges started requiring a proven variable end, const_of in compiler/src/desugar.rs folds
+// literals and + / - only, never a global `let`. lib/x86_64/linux/cgroup.snd's
+// cg_filebuf[0:CG_FILE_BYTES] stops compiling on this compiler for this reason, and with it every
+// file that includes cgroup.snd.
+include "x86_64/linux/testing.snd"
+
+let RB_N = 64
+let mut rb_buf: u8[64]
+
+
+test "a global constant equal to a global view's length is a valid sub-slice end" {
+    let rb_view = fn() -> u8[] {
+        rb_buf[0:RB_N]
+    }
+    let v: u8[] = rb_view()
+    assert_eq(v.len, 64)
+}

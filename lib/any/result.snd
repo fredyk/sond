@@ -1,0 +1,23 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// RFC-0001 §4.17: `Result<T, E>`, a value or the error that kept it from being made. `e?` in a
+// function that returns a `Result` takes the `Ok` value, or returns the `Err` to the caller.
+
+pub enum Result<T, E> { Ok(T), Err(E) }
+
+// The value, or `fallback` when there is an error.
+pub fn result_or<T, E>(r: Result<T, E>, fallback: T) -> T {
+    match r {
+        Ok(v) => v,
+        Err(e) => fallback,
+    }
+}
+
+// 1 when there is a value, else 0.
+pub fn result_is_ok<T, E>(r: Result<T, E>) -> i64 {
+    match r {
+        Ok(v) => 1,
+        Err(e) => 0,
+    }
+}

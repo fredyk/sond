@@ -1,0 +1,230 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Tests for lib/x86_64/linux/netinfo.snd.
+//   sond test lib/x86_64/linux/netinfo_test.snd
+//
+// The parsers (arp_find, route_lookup and the number readers under them) are checked over text
+// fixtures written in the format of /proc/net/arp and /proc/net/route, with addresses from the
+// documentation ranges (192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24) and locally administered
+// hardware addresses. The interface queries run against the loopback interface `lo`, which every
+// network namespace has, so nothing here depends on the machine's own network or on a privilege.
+
+unsafe
+
+include "x86_64/linux/netinfo.snd"
+include "x86_64/linux/testing.snd"
+
+let LO: string = "lo"
+let ABSENT_IF: string = "nosuchif0"
+let EMPTY: string = ""
+let LONG_IF: string = "sixteen-chars-if"   // one byte more than an interface name holds
+let MAX_IF: string = "fifteen-chars-i"     // exactly as long as a name may be
+
+let ARP_PATH: string = "__netinfo_test_arp.txt"
+let ROUTE_PATH: string = "__netinfo_test_route.txt"
+let ABSENT_PATH: string = "__netinfo_test_absent_7d1e.txt"
+
+let ARP: string = "IP address       HW type     Flags       HW address            Mask     Device\n192.0.2.1        0x1         0x2         02:00:00:00:00:01     *        eth0\n192.0.2.7        0x1         0x0         00:00:00:00:00:00     *        eth0\n198.51.100.9     0x1         0x6         02:AB:cd:EF:00:09     *        eth1\n192.0.2.10       0x1         0x2         02:00:00:00:00:0      *        eth0\n192.0.2.11       0x1         0xz         02:00:00:00:00:0b     *        eth0\n"
+
+// A default route through 192.0.2.1, a connected 198.51.100.0/24, the upper half of it through
+// 203.0.113.1, and a route to 203.0.113.0/24 that is not up.
+let ROUTE: string = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\neth0\t00000000\t010200C0\t0003\t0\t0\t100\t00000000\t0\t0\t0\neth1\t006433C6\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\neth2\t806433C6\t017100CB\t0003\t0\t0\t0\t80FFFFFF\t0\t0\t0\neth3\t007100CB\t00000000\t0000\t0\t0\t0\t00FFFFFF\t0\t0\t0\n"
+
+// The same routes, the longer prefix first and no default.
+let ROUTE_REV: string = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\neth2\t806433C6\t017100CB\t0003\t0\t0\t0\t80FFFFFF\t0\t0\t0\neth1\t006433C6\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n"
+
+let ROUTE_LONG: string = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\na-very-long-interface-name\t006433C6\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n"
+
+let ETH0: string = "eth0"
+let ETH1: string = "eth1"
+let ETH2: string = "eth2"
+let TRUNCATED: string = "a-very-long-int"
+
+// The parsers over a whole fixture: its bytes and their count, both read from `s.utf8`.
+fn arp(ip: i64) -> i64 { arp_find(ARP.utf8, strlen(ARP.utf8), ip) }
+fn route(s: string, ip: i64, dev: i64) -> i64 { route_lookup(s.utf8, strlen(s.utf8), ip, dev) }
+
+// Number readers over a whole string.
+fn dotted(s: string) -> i64 { ni_dotted(s.utf8, 0, strlen(s.utf8)) }
+fn hexnum(s: string) -> i64 { ni_hexnum(s.utf8, 0, strlen(s.utf8)) }
+fn macnum(s: string) -> i64 { ni_macnum(s.utf8, 0, strlen(s.utf8)) }
+
+// Writes `n` bytes of `src` to `path`, replacing it. The byte count of the write, or -errno.
+fn write_fixture(path: u8[], src: u8[], n: i64) -> i64 {
+    let fd = open_file(path, O_WRONLY | O_CREAT | O_TRUNC, 420)
+    if fd < 0 { return fd }
+    let f: File = fd
+    let w = write_buf(f, src, n)
+    close_fd(f)
+    w
+}
+
+test "dotted quads read as host-order numbers, and anything else is refused" {
+    assert_eq(dotted("192.0.2.1"), 0xC0000201)
+    assert_eq(dotted("0.0.0.0"), 0)
+    assert_eq(dotted("255.255.255.255"), 0xFFFFFFFF)
+    assert_eq(dotted("198.51.100.200"), 0xC63364C8)
+    assert_eq(dotted("256.0.0.1"), -1)          // a part past 255
+    assert_eq(dotted("1.2.3"), -1)              // three parts
+    assert_eq(dotted("1.2.3.4.5"), -1)          // five parts
+    assert_eq(dotted("1..2.3"), -1)             // an empty part
+    assert_eq(dotted(".1.2.3"), -1)
+    assert_eq(dotted("1.2.3."), -1)
+    assert_eq(dotted("0001.2.3.4"), -1)         // four digits
+    assert_eq(dotted("1.2.3.x"), -1)
+    assert_eq(dotted(""), -1)
+    assert_eq(dotted("IP"), -1)
+}
+
+test "hexadecimal fields read with or without 0x, up to eight digits" {
+    assert_eq(hexnum("0x2"), 2)
+    assert_eq(hexnum("0x1F"), 31)
+    assert_eq(hexnum("ff"), 255)
+    assert_eq(hexnum("0"), 0)
+    assert_eq(hexnum("FFFFFFFF"), 0xFFFFFFFF)
+    assert_eq(hexnum("010200C0"), 0x010200C0)
+    assert_eq(hexnum("123456789"), -1)          // nine digits
+    assert_eq(hexnum("0x"), -1)                 // no digits after the prefix
+    assert_eq(hexnum(""), -1)
+    assert_eq(hexnum("0xg1"), -1)
+    assert_eq(hexnum("Flags"), -1)
+}
+
+test "hardware addresses read as 48-bit numbers in wire order" {
+    assert_eq(macnum("02:00:00:00:00:01"), 0x020000000001)
+    assert_eq(macnum("02:AB:cd:EF:00:09"), 0x02abcdef0009)
+    assert_eq(macnum("fe:ff:ff:ff:ff:ff"), 0xfeffffffffff)
+    assert_eq(macnum("02:00:00:00:00:0"), -1)   // one digit short
+    assert_eq(macnum("02:00:00:00:00:001"), -1)
+    assert_eq(macnum("02-00-00-00-00-01"), -1)  // another separator
+    assert_eq(macnum("02:00:00:00:0g:01"), -1)
+    assert_eq(macnum(""), -1)
+}
+
+test "the small helpers: hex digits, spaces, byte order and prefix length" {
+    assert_eq(ni_hex('0'), 0)
+    assert_eq(ni_hex('9'), 9)
+    assert_eq(ni_hex('a'), 10)
+    assert_eq(ni_hex('F'), 15)
+    assert_eq(ni_hex('g'), -1)
+    assert_eq(ni_hex(':'), -1)
+    assert(ni_space(' '))
+    assert(ni_space(9))
+    assert(!ni_space('x'))
+    assert(!ni_space(10))                       // a newline ends a line, it does not separate
+    assert_eq(ni_swap32(0x010200C0), 0xC0000201)
+    assert_eq(ni_swap32(0xC0000201), 0x010200C0)
+    assert_eq(ni_prefix_bits(0), 0)
+    assert_eq(ni_prefix_bits(0xFFFFFF00), 24)
+    assert_eq(ni_prefix_bits(0xFFFFFFFF), 32)
+}
+
+test "arp_find returns the address of a complete entry and 0 otherwise" {
+    assert_eq(arp(0xC0000201), 0x020000000001)
+    assert_eq(arp(0xC6336409), 0x02abcdef0009)              // flags 0x6: complete and permanent
+    assert_eq(arp(0xC0000207), 0)                           // flags 0x0: not resolved yet
+    assert_eq(arp(0xC000020A), 0)                           // a malformed hardware address
+    assert_eq(arp(0xC000020B), 0)                           // malformed flags
+    assert_eq(arp(0xC0000263), 0)                           // not in the table
+    assert_eq(arp_find(ARP.utf8, 0, 0xC0000201), 0)         // empty text
+}
+
+test "route_lookup prefers the longest prefix, whatever the order of the lines" {
+    let dev: i64[2]
+    // 198.51.100.200 is in the /24 and in the /25: the /25 wins, through its gateway.
+    assert_eq(route(ROUTE, 0xC63364C8, dev), 0xCB007101)
+    assert_eq(streq(dev, ETH2.utf8), 1)
+    assert_eq(route(ROUTE_REV, 0xC63364C8, dev), 0xCB007101)
+    assert_eq(streq(dev, ETH2.utf8), 1)
+    assert_eq(route(ROUTE_REV, 0xC6336405, dev), 0xC6336405)
+    assert_eq(streq(dev, ETH1.utf8), 1)
+}
+
+test "a connected route sends to the address itself, a gateway route to the gateway" {
+    let dev: i64[2]
+    assert_eq(route(ROUTE, 0xC6336405, dev), 0xC6336405)         // 198.51.100.5, connected
+    assert_eq(streq(dev, ETH1.utf8), 1)
+    assert_eq(route(ROUTE, 0xCB007105, dev), 0xC0000201)         // the /24 is down: default
+    assert_eq(streq(dev, ETH0.utf8), 1)
+    assert_eq(route(ROUTE, 0xC0000263, dev), 0xC0000201)         // only the default matches
+}
+
+test "route_lookup returns 0 with no matching route and leaves dev alone when it is 0" {
+    let dev: i64[2]
+    assert_eq(route(ROUTE_REV, 0xCB007105, dev), 0)              // no default in this table
+    assert_eq(route_lookup(ROUTE_REV.utf8, 0, 0xC6336405, dev), 0)
+    assert_eq(route(ROUTE, 0xC6336405, 0), 0xC6336405)
+}
+
+test "an interface name longer than fifteen bytes is cut to fit dev" {
+    let dev: i64[2]
+    dev[0] = -1
+    dev[1] = -1
+    assert_eq(route(ROUTE_LONG, 0xC6336405, dev), 0xC6336405)
+    assert_eq(streq(dev, TRUNCATED.utf8), 1)
+    unsafe { assert_eq(*((dev + 15) as *u8), 0) }
+}
+
+test "the file readers parse the text of a file, and a missing file is no route" {
+    assert_eq(write_fixture(text_view(ROUTE_PATH), text_view(ROUTE), strlen(ROUTE.utf8)), strlen(ROUTE.utf8))
+    assert_eq(write_fixture(text_view(ARP_PATH), text_view(ARP), strlen(ARP.utf8)), strlen(ARP.utf8))
+    let dev: i64[2]
+    assert_eq(route_next_hop_in(text_view(ROUTE_PATH), 0xC63364C8, dev), 0xCB007101)
+    assert_eq(streq(dev, ETH2.utf8), 1)
+    assert_eq(neigh_mac_in(text_view(ARP_PATH), 0xC0000201), 0x020000000001)
+    assert_eq(neigh_mac_in(text_view(ARP_PATH), 0xC0000207), 0)
+    assert_eq(route_next_hop_in(text_view(ABSENT_PATH), 0xC63364C8, dev), 0)
+    assert_eq(neigh_mac_in(text_view(ABSENT_PATH), 0xC0000201), 0)
+    remove_file(text_view(ROUTE_PATH))
+    remove_file(text_view(ARP_PATH))
+}
+
+test "reading the tables again and again does not grow the heap" {
+    assert_eq(write_fixture(text_view(ARP_PATH), text_view(ARP), strlen(ARP.utf8)), strlen(ARP.utf8))
+    let dev: i64[2]
+    neigh_mac_in(text_view(ARP_PATH), 0xC0000201)
+    route_next_hop(0xC0000201, dev)
+    let before = heap_used()
+    for k in 0..20 {
+        assert_eq(neigh_mac_in(text_view(ARP_PATH), 0xC0000201), 0x020000000001)
+        route_next_hop(0xC0000201, dev)
+        neigh_mac(0xC0000263)
+    }
+    assert_eq(heap_used(), before)
+    remove_file(text_view(ARP_PATH))
+}
+
+test "the kernel's own tables: no neighbour for a documentation address" {
+    assert_eq(neigh_mac(0xC0000263), 0)
+    let dev: i64[2]
+    let hop = route_next_hop(0xC0000263, dev)
+    // With a route there is an interface for it; without one, nothing.
+    if hop != 0 {
+        unsafe { assert(*(dev as *u8) != 0) }
+    }
+    assert(hop >= 0)
+}
+
+test "the loopback interface: an index, no hardware address, 127.0.0.1" {
+    assert(if_index(LO.utf8) > 0)
+    assert_eq(if_mac(LO.utf8), 0)
+    assert_eq(if_ipv4(LO.utf8), 0x7F000001)
+}
+
+test "interface queries report a missing interface and refuse a bad name" {
+    assert_eq(if_index(ABSENT_IF.utf8), -19)      // -ENODEV
+    assert_eq(if_mac(ABSENT_IF.utf8), -19)
+    assert_eq(if_ipv4(ABSENT_IF.utf8), -19)
+    assert_eq(if_index(MAX_IF.utf8), -19)         // a name of the longest length is asked
+    assert_eq(if_index(LONG_IF.utf8), -22)        // -EINVAL before any system call
+    assert_eq(if_index(EMPTY.utf8), -22)
+    assert_eq(if_mac(EMPTY.utf8), -22)
+    assert_eq(if_ipv4(EMPTY.utf8), -22)
+}
+
+test "neigh_resolve gives up after its tries when nobody answers" {
+    // Loopback has no neighbour table entries: the empty datagram goes nowhere outside this
+    // machine, and the answer after the waits is still none.
+    assert_eq(neigh_resolve(0x7F000001, 2), 0)
+}

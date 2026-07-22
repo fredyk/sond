@@ -1,0 +1,94 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// A recursive-descent arithmetic evaluator over the byte buffer, a miniature language
+// processor written in Sond (recursion + a shared cursor + operator precedence), a step
+// toward a self-hosted front end. Grammar (standard precedence, left-associative):
+//   expr   = term  (('+' | '-') term)*
+//   term   = factor (('*' | '/') factor)*
+//   factor = number | '(' expr ')'
+// The cursor is a 1-word cell `pos` passed as a one-word view, shared across the recursive calls.
+
+include "x86_64/linux/bytes.snd"
+
+fn calc_skip_spaces(s: Bytes, pos: i64[1]) {
+    for pos[0] < bytes_len(s) {
+        if bytes_get(s, pos[0]) == 32 {
+            pos[0] = pos[0] + 1
+        } else {
+            return
+        }
+    }
+}
+
+fn calc_factor(s: *Bytes, pos: i64[1]) -> i64 {
+    calc_skip_spaces(s, pos)
+    if bytes_get(s, pos[0]) == 40 {          // '('
+        pos[0] = pos[0] + 1              // consume '('
+        let v = calc_expr(s, pos)
+        calc_skip_spaces(s, pos)
+        pos[0] = pos[0] + 1              // consume ')'
+        v
+    } else {
+        let calc_number = fn(s: *Bytes, pos: i64[1]) -> i64 {
+            let mut acc = 0
+            for pos[0] < bytes_len(s) {
+                let c = bytes_get(s, pos[0])
+                if c < 48 { return acc }
+                if c > 57 { return acc }
+                acc = acc * 10 + (c - 48)
+                pos[0] = pos[0] + 1
+            }
+            acc
+        }
+        calc_number(s, pos)
+    }
+}
+
+fn calc_term(s: *Bytes, pos: i64[1]) -> i64 {
+    let mut acc = calc_factor(s, pos)
+    for pos[0] < bytes_len(s) {
+        calc_skip_spaces(s, pos)
+        let c = bytes_get(s, pos[0])
+        if c == 42 {                              // '*'
+            pos[0] = pos[0] + 1
+            acc = acc * calc_factor(s, pos)
+        } else {
+            if c == 47 {                          // '/'
+                pos[0] = pos[0] + 1
+                let d = calc_factor(s, pos)
+                if d == 0 { acc = 0 } else { acc = acc / d }
+            } else {
+                return acc
+            }
+        }
+    }
+    acc
+}
+
+fn calc_expr(s: *Bytes, pos: i64[1]) -> i64 {
+    let mut acc = calc_term(s, pos)
+    for pos[0] < bytes_len(s) {
+        calc_skip_spaces(s, pos)
+        let c = bytes_get(s, pos[0])
+        if c == 43 {                              // '+'
+            pos[0] = pos[0] + 1
+            acc = acc + calc_term(s, pos)
+        } else {
+            if c == 45 {                          // '-'
+                pos[0] = pos[0] + 1
+                acc = acc - calc_term(s, pos)
+            } else {
+                return acc
+            }
+        }
+    }
+    acc
+}
+
+// Evaluate an arithmetic expression held in the byte buffer `s`.
+pub fn calc_eval(s: *Bytes) -> i64 {
+    let posmem: i64[1]
+    posmem[0] = 0
+    calc_expr(s, posmem)
+}

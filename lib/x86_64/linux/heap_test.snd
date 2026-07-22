@@ -1,0 +1,293 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Tests for the hosted arena allocator (lib/x86_64/linux/heap.snd). Run with:
+//   sond test lib/x86_64/linux/heap_test.snd
+
+unsafe
+
+include "x86_64/linux/heap.snd"
+include "x86_64/linux/testing.snd"
+
+// Byte access with the bound checked at run time: these buffers come back with a length only
+// known at run time, so the test reads and writes through a guard.
+fn set8(s: u8[], i: i64, v: i64) {
+    if i >= 0 && i < s.len { s[i] = v }
+}
+
+fn get8(s: u8[], i: i64) -> i64 {
+    let mut r = 0
+    if i >= 0 && i < s.len { r = s[i] }
+    r
+}
+
+test "distinct allocations do not overlap" {
+    let a = heap_alloc(16)
+    let b = heap_alloc(16)
+    set8(a, 0, 111)
+    set8(b, 0, 222)
+    set8(a, 15, 7)
+    assert_eq(get8(a, 0), 111)
+    assert_eq(get8(b, 0), 222)
+    assert_eq(get8(a, 15), 7)
+}
+
+test "an allocation has exactly the length asked for" {
+    let a = heap_alloc(13)
+    assert_eq(a.len, 13)
+}
+
+test "small allocations take the 16-byte size class and are packed" {
+    let a = heap_alloc(1)
+    let b = heap_alloc(1)
+    assert_eq(a.len, 1)
+    assert_eq(b.len, 1)
+    assert_eq(heap_used(), 32)
+}
+
+test "a large allocation is fully writable" {
+    let big = heap_alloc(2000000)
+    set8(big, 0, 42)
+    set8(big, 1999999, 99)
+    assert_eq(get8(big, 0), 42)
+    assert_eq(get8(big, 1999999), 99)
+}
+
+test "heap_used tracks the bytes the arena advanced, each request rounded up to its size class" {
+    assert_eq(heap_used(), 0)
+    let a = heap_alloc(24)
+    assert_eq(heap_used(), 32)
+    let b = heap_alloc(8)
+    assert_eq(heap_used(), 48)
+    let c = heap_alloc(3)
+    assert_eq(heap_used(), 64)
+}
+
+test "an allocation larger than a block grows the arena" {
+    let huge = heap_alloc(20000000)
+    assert_eq(huge.len, 20000000)
+    set8(huge, 0, 7)
+    set8(huge, 19999999, 9)
+    assert_eq(get8(huge, 0), 7)
+    assert_eq(get8(huge, 19999999), 9)
+}
+
+test "the first block is 4 MiB" {
+    let a = heap_alloc(8)
+    let b: *ArenaBlock = arena_block()
+    assert_eq(b.end - b.next, 4194304 - 16)
+}
+
+test "blocks after the first are 16 MiB" {
+    let first = heap_alloc(4194304)
+    let b: *ArenaBlock = arena_block()
+    assert_eq(b.end - b.next, 0)
+    let next = heap_alloc(8)
+    assert_eq(b.end - b.next, 16777216 - 16)
+}
+
+// Word access over a byte buffer: 8-byte little-endian, zero outside the buffer.
+
+test "word_set then word_get round-trips a 64-bit value" {
+    let s = heap_alloc(16)
+    word_set(s, 1, 81985529216486895)
+    assert_eq(word_get(s, 1), 81985529216486895)
+    assert_eq(word_get(s, 0), 0)
+}
+
+test "word_set stores negative words as their two's complement bytes" {
+    let s = heap_alloc(8)
+    word_set(s, 0, 0 - 2)
+    assert_eq(word_get(s, 0), 0 - 2)
+    assert_eq(get8(s, 0), 254)
+    assert_eq(get8(s, 7), 255)
+}
+
+test "word_get and word_set outside the buffer read zero and write nothing" {
+    let s = heap_alloc(8)
+    word_set(s, 1, 99)
+    assert_eq(word_get(s, 1), 0)
+    assert_eq(word_get(s, 0 - 1), 0)
+}
+
+// RFC-0013 step 2: named arenas. `alloc(r, n)` carves from the arena `r`; the arena's blocks go
+// at its closing brace. The thread arena behind `heap_alloc` is not the arena's, so it survives.
+
+test "an arena allocation is writable inside its block" {
+    arena r {
+        let p = alloc(r, 16)
+        unsafe {
+            *(p as *i64) = 5
+            assert_eq(*(p as *i64), 5)
+        }
+    }
+}
+
+test "a released arena leaves heap_alloc memory alone" {
+    let g = heap_alloc(8)
+    set8(g, 0, 77)
+    arena r {
+        let p = alloc(r, 4096)
+        unsafe { *(p as *i64) = 1 }
+    }
+    assert_eq(get8(g, 0), 77)
+}
+
+test "an inner arena is released before the outer one" {
+    arena outer {
+        let o = alloc(outer, 8)
+        unsafe { *(o as *i64) = 1 }
+        unsafe {
+            arena inner {
+                let i = alloc(inner, 4194304)
+                unsafe {
+                    *(i as *i64) = 2
+                    *(o as *i64) = *(o as *i64) + *(i as *i64)
+                }
+            }
+        }
+        unsafe { assert_eq(*(o as *i64), 3) }
+    }
+}
+
+test "an arena request past the first 4 MiB block is writable" {
+    arena r {
+        let a = alloc(r, 4194304)
+        let b = alloc(r, 8)
+        unsafe {
+            *(a as *i64) = 4
+            *(b as *i64) = 6
+            assert_eq(*(a as *i64) + *(b as *i64), 10)
+        }
+    }
+}
+
+// A large allocation followed by a small one: the small one must be writable where it lies.
+test "a small allocation after a large one is writable" {
+    let big = heap_alloc(524288)
+    let small: u8[] = heap_alloc(64)
+    word_set(small, 3, 9)
+    assert_eq(word_get(small, 3), 9)
+    assert_eq(heap_used(), 524352)
+}
+
+test "heap_alloc_ret_addr returns the buffer and the address it lives at" {
+    let p, at = heap_alloc_ret_addr(16)
+    assert_eq(p.len, 16)
+    assert(at.addr != 0)
+    set8(p, 3, 77)
+    unsafe { let again: u8[] = ptr_from_int(at.addr, 16) }
+    assert_eq(get8(again, 3), 77)
+}
+
+test "releasing to a mark hands the same addresses out again, zeroed" {
+    let m = heap_mark()
+    let a, at1 = heap_alloc_ret_addr(64)
+    set8(a, 0, 7)
+    set8(a, 63, 9)
+    heap_release(m)
+    let b, at2 = heap_alloc_ret_addr(64)
+    assert_eq(at2.addr, at1.addr)
+    assert_eq(get8(b, 0), 0)
+    assert_eq(get8(b, 63), 0)
+}
+test "releasing to a mark gives back the bytes counted by heap_used" {
+    let m = heap_mark()
+    let before = heap_used()
+    let a = heap_alloc(1000)
+    set8(a, 5, 1)
+    heap_release(m)
+    assert_eq(heap_used(), before)
+}
+test "memory taken before the mark survives the release" {
+    let keep = heap_alloc(16)
+    set8(keep, 3, 42)
+    let m = heap_mark()
+    let tmp = heap_alloc(16)
+    set8(tmp, 3, 1)
+    heap_release(m)
+    assert_eq(get8(keep, 3), 42)
+}
+test "a release after the arena grew past the mark leaves the new block as it is" {
+    let m = heap_mark()
+    let big = heap_alloc(20000000)
+    set8(big, 0, 5)
+    heap_release(m)
+    let after = heap_alloc(16)
+    set8(after, 0, 1)
+    assert_eq(get8(after, 0), 1)
+}
+
+// RFC-0026: free lists by size class. Up to 256 bytes a request rounds up to
+// a multiple of 16, past it to a power of two, up to 2 MiB; a block given back with `heap_free` waits
+// in its class's list and `heap_alloc` takes it, zeroed, before it advances the bump pointer.
+
+test "the size classes are multiples of 16 up to 256, then powers of two up to 2 MiB" {
+    assert_eq(heap_class(1), 0)
+    assert_eq(heap_class(16), 0)
+    assert_eq(heap_class(17), 1)
+    assert_eq(heap_class(256), 15)
+    assert_eq(heap_class(257), 16)
+    assert_eq(heap_class(512), 16)
+    assert_eq(heap_class(513), 17)
+    assert_eq(heap_class(2097152), 28)
+    assert_eq(heap_class(2097153), 0 - 1)
+    assert_eq(heap_class(0), 0 - 1)
+    assert_eq(heap_class_bytes(0), 16)
+    assert_eq(heap_class_bytes(15), 256)
+    assert_eq(heap_class_bytes(16), 512)
+    assert_eq(heap_class_bytes(28), 2097152)
+}
+
+test "a freed block is handed out again for a request of its class, zeroed" {
+    let a, at1 = heap_alloc_ret_addr(24)
+    set8(a, 0, 7)
+    set8(a, 19, 9)
+    unsafe { heap_free(ptr_from_int(at1.addr), 24) }
+    let used = heap_used()
+    let b, at2 = heap_alloc_ret_addr(20)
+    assert_eq(at2.addr, at1.addr)
+    assert_eq(b.len, 20)
+    assert_eq(get8(b, 0), 0)
+    assert_eq(get8(b, 19), 0)
+    assert_eq(heap_used(), used)
+}
+
+test "a freed block does not serve another size class" {
+    let a, at1 = heap_alloc_ret_addr(16)
+    unsafe { heap_free(ptr_from_int(at1.addr), 16) }
+    let c, at2 = heap_alloc_ret_addr(48)
+    assert(at2.addr != at1.addr)
+    let d, at3 = heap_alloc_ret_addr(16)
+    assert_eq(at3.addr, at1.addr)
+}
+
+test "the last block freed in a class is the first handed out" {
+    let a, at1 = heap_alloc_ret_addr(100)
+    let b, at2 = heap_alloc_ret_addr(100)
+    unsafe {
+        heap_free(ptr_from_int(at1.addr), 100)
+        heap_free(ptr_from_int(at2.addr), 100)
+    }
+    let c, at3 = heap_alloc_ret_addr(100)
+    let d, at4 = heap_alloc_ret_addr(100)
+    assert_eq(at3.addr, at2.addr)
+    assert_eq(at4.addr, at1.addr)
+}
+
+test "a block past the last size class is not kept" {
+    let a, at1 = heap_alloc_ret_addr(3000000)
+    unsafe { heap_free(ptr_from_int(at1.addr), 3000000) }
+    let b, at2 = heap_alloc_ret_addr(3000000)
+    assert(at2.addr != at1.addr)
+}
+
+test "a release empties the free lists, so no block past the mark is handed out" {
+    let m = heap_mark()
+    let a, at1 = heap_alloc_ret_addr(16)
+    let b, at2 = heap_alloc_ret_addr(16)
+    unsafe { heap_free(ptr_from_int(at2.addr), 16) }
+    heap_release(m)
+    let c, at3 = heap_alloc_ret_addr(16)
+    assert_eq(at3.addr, at1.addr)
+}

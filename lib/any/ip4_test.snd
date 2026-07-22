@@ -1,0 +1,27 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Tests for lib/any/ip4.snd.
+
+include "x86_64/linux/testing.snd"
+include "any/ip4.snd"
+
+test "ip4_parse: full four-octet address" {
+    assert_eq(ip4_parse("127.0.0.1"), 2130706433)
+}
+
+test "ip4_parse: single octet, no dots at all" {
+    assert_eq(ip4_parse("10"), 10 * 16777216)
+}
+
+test "ip4_parse: two octets, one dot" {
+    assert_eq(ip4_parse("10.20"), 10 * 16777216 + 20 * 65536)
+}
+
+test "ip4_parse: three octets, two dots" {
+    assert_eq(ip4_parse("10.20.30"), 10 * 16777216 + 20 * 65536 + 30 * 256)
+}
+
+test "ip4_parse: letters are skipped and a fifth octet is ignored" {
+    assert_eq(ip4_parse("1a.2.3.4.5"), 1 * 16777216 + 2 * 65536 + 3 * 256 + 4)
+}

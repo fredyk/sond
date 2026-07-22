@@ -1,0 +1,253 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// lib/x86_64/linux/xdpudp.snd: a UDP endpoint over AF_XDP: datagrams to and from one port of one
+// interface without going through the kernel's network stack (xdp.snd), with the Ethernet and IP
+// work done here (udpframe.snd) and the neighbour lookups from netinfo.snd.
+//
+//   xu_open(u, ifname, port)       0, or -errno with nothing left open; -22 for a port outside
+//                                  1..65535
+//   xu_peer(u, p, ip, port)        fills `p` with where to send: the hardware address comes from
+//                                  the route and the neighbour table (it asks the network if it
+//                                  must). 0, -101 no route on this interface, -113 no answer
+//   xu_send(u, buf, len, to)       len, -11 when every frame is still being sent, -90 for more
+//                                  than XU_MAX_PAYLOAD bytes, -22 for none
+//   xu_send_parts(u, p1, n1, p2, n2, to)
+//                                  the same for one datagram made of two buffers, copied straight
+//                                  into the frame; either may be empty
+//   xu_flush(u)                    hands the frames sent so far to the kernel (0, or -errno).
+//                                  A send only queues the frame and asks the kernel once per
+//                                  XU_KICK_EVERY frames, when it has no free frame left, and when
+//                                  xu_recv finds nothing; a sender that sends and then does
+//                                  something else calls this itself
+//   xu_recv(u, buf, cap, from)     the payload length, with the sender in `from`; -11 when there
+//                                  is nothing, -90 (datagram dropped) when it does not fit `cap`
+//   xu_close(u)
+//
+// `from` can go straight to xu_send as `to`: answering a datagram needs no lookup at all.
+// Needs what xdp.snd needs. One thread per endpoint.
+
+unsafe
+
+include "xdp.snd"
+include "netinfo.snd"
+include "heap.snd"
+include "../../any/net/udpframe.snd"
+
+let XU_FRAMES = 128
+let XU_RX_FRAMES = 64
+let XU_MAX_PAYLOAD = 1472
+let XU_KICK_EVERY = 16
+
+struct XuPeer {
+    mac: i64,
+    ip: i64,
+    port: i64,
+}
+
+struct XdpUdp {
+    xsk: i64,
+    redir: i64,
+    ifindex: i64,
+    mac: i64,
+    ip: i64,
+    port: i64,
+    free: i64,
+    nfree: i64,
+    pend: i64,
+}
+
+fn xu_open(u: *XdpUdp, ifname: i64, port: i64) -> i64 {
+    u.xsk = 0
+    u.redir = 0
+    if port < 1 || port > 65535 { return -22 }
+    let ifindex = if_index(ifname)
+    if ifindex < 0 { return ifindex }
+    let mac = if_mac(ifname)
+    if mac < 0 { return mac }
+    let ip = if_ipv4(ifname)
+    if ip < 0 { return ip }
+    let _xs, xa = heap_alloc_ret_addr(256)
+    let x = xu_xsk_at(xa.addr)
+    let r = xsk_open_best(x, ifindex, 0, XU_FRAMES)
+    if r != 0 { return r }
+    xu_setup(u, x)
+    let _rs, ra = heap_alloc_ret_addr(32)
+    let rd = xu_redir_at(ra.addr)
+    let a = xsk_redirect_udp_best(rd, x, ifindex, 0, port)
+    if a < 0 {
+        xsk_close(x)
+        return a
+    }
+    u.xsk = xa.addr
+    u.redir = ra.addr
+    u.ifindex = ifindex
+    u.mac = mac
+    u.ip = ip
+    u.port = port
+    0
+}
+
+// Shares out the frames of a socket just opened: the first XU_RX_FRAMES are lent to the kernel to
+// receive into, the rest wait in the free list to be sent from.
+fn xu_setup(u: *XdpUdp, x: Xsk) {
+    for k in 0..XU_RX_FRAMES { xsk_give(x, k) }
+    let _fs, fa = heap_alloc_ret_addr((XU_FRAMES - XU_RX_FRAMES) * 8)
+    u.free = fa.addr
+    unsafe {
+        for k in 0..XU_FRAMES - XU_RX_FRAMES { *((u.free + k * 8) as *i64) = XU_RX_FRAMES + k }
+    }
+    u.nfree = XU_FRAMES - XU_RX_FRAMES
+    u.pend = 0
+}
+
+// The socket and the redirect live at addresses held as numbers in XdpUdp.
+fn xu_xsk_at(a: i64) -> *Xsk { unsafe {
+    let x: *Xsk = ptr_from_int(a)
+    x
+} }
+
+fn xu_redir_at(a: i64) -> *XdpRedirect { unsafe {
+    let r: *XdpRedirect = ptr_from_int(a)
+    r
+} }
+
+fn xu_zc(x: Xsk) -> i64 { x.zc }
+fn xu_hook(r: XdpRedirect) -> i64 { r.mode }
+
+// How the socket ended up: 2 zero-copy on the driver's hook, 1 copy on the driver's hook (native),
+// 0 copy on the generic hook.
+fn xu_native(u: XdpUdp) -> i64 {
+    if u.xsk == 0 { return 0 }
+    if xu_zc(xu_xsk_at(u.xsk)) == 1 { return 2 }
+    if xu_hook(xu_redir_at(u.redir)) == BPF_XDP_DRV_MODE { return 1 }
+    0
+}
+
+fn xu_close(u: *XdpUdp) -> i64 {
+    if u.redir != 0 {
+        xsk_redirect_close(xu_redir_at(u.redir))
+    }
+    if u.xsk != 0 {
+        xsk_close(xu_xsk_at(u.xsk))
+    }
+    u.xsk = 0
+    u.redir = 0
+    0
+}
+
+fn xu_peer(u: XdpUdp, p: *XuPeer, ip: i64, port: i64) -> i64 {
+    p.ip = ip
+    p.port = port
+    p.mac = 0
+    // Loopback addresses are in the kernel's local table, not in /proc/net/route, and need no
+    // hardware address.
+    if u.mac == 0 && (ip >> 24) == 127 { return 0 }
+    let dev: i64[2]
+    let hop = route_next_hop(ip, dev)
+    if hop == 0 { return -101 }
+    if if_index(dev) != u.ifindex { return -101 }
+    // A loopback frame needs no hardware address.
+    if u.mac == 0 { return 0 }
+    let mac = neigh_resolve(hop, 500)
+    if mac == 0 { return -113 }
+    p.mac = mac
+    0
+}
+
+// Takes back the frames the kernel has finished sending.
+fn xu_reclaim(u: *XdpUdp) { unsafe {
+    let x = xu_xsk_at(u.xsk)
+    let mut c = xsk_completed(x)
+    for c >= 0 {
+        *((u.free + u.nfree * 8) as *i64) = c
+        u.nfree = u.nfree + 1
+        c = xsk_completed(x)
+    }
+} }
+
+fn xu_flush(u: *XdpUdp) -> i64 {
+    if u.pend == 0 { return 0 }
+    u.pend = 0
+    xsk_kick(xu_xsk_at(u.xsk))
+}
+
+fn xu_send_parts(u: *XdpUdp, p1: i64, n1: i64, p2: i64, n2: i64, to: XuPeer) -> i64 {
+    if n1 < 0 || n2 < 0 || n1 + n2 < 1 { return -22 }
+    if n1 > XU_MAX_PAYLOAD || n2 > XU_MAX_PAYLOAD || n1 + n2 > XU_MAX_PAYLOAD { return -90 }
+    xu_reclaim(u)
+    if u.nfree == 0 {
+        // every frame is queued or in flight: let the kernel send, then take back what it finished
+        let f = xu_flush(u)
+        if f < 0 { return f }
+        xu_reclaim(u)
+        if u.nfree == 0 { return -11 }
+    }
+    let x = xu_xsk_at(u.xsk)
+    u.nfree = u.nfree - 1
+    let t : i64 = 0
+    unsafe { t = *((u.free + u.nfree * 8) as *i64) }
+    let fr = xsk_frame(x, t)
+    memcpy(fr + 42, p1, n1)
+    memcpy(fr + 42 + n1, p2, n2)
+    let p: UdpPath
+    p.src_mac = u.mac
+    p.dst_mac = to.mac
+    p.src_ip = u.ip
+    p.dst_ip = to.ip
+    p.src_port = u.port
+    p.dst_port = to.port
+    let m : i64 = 0
+    unsafe {
+        let g: u8[2048] = ptr_from_int(fr)
+        m = udpframe_build(g, XSK_FRAME, p, n1 + n2)
+    }
+    let s = xsk_send(x, t, m)
+    if s < 0 {
+        unsafe { *((u.free + u.nfree * 8) as *i64) = t }
+        u.nfree = u.nfree + 1
+        return -11
+    }
+    u.pend = u.pend + 1
+    if u.pend >= XU_KICK_EVERY {
+        let k = xu_flush(u)
+        if k < 0 { return k }
+    }
+    n1 + n2
+}
+
+fn xu_send(u: *XdpUdp, buf: i64, len: i64, to: XuPeer) -> i64 {
+    xu_send_parts(u, buf, len, 0, 0, to)
+}
+
+fn xu_recv(u: *XdpUdp, buf: i64, cap: i64, from: *XuPeer) -> i64 {
+    let x = xu_xsk_at(u.xsk)
+    let pkt: XskPacket
+    let p: UdpPath
+    for 1 == 1 {
+        if xsk_recv(x, pkt) == 0 {
+            xu_flush(u)
+            return -11
+        }
+        let n : i64 = 0
+        unsafe {
+            let f: u8[2048] = ptr_from_int(pkt.data)
+            n = udpframe_parse(f, pkt.len, p)
+        }
+        let frame = pkt.frame
+        if n < 0 {
+            xsk_give(x, frame)
+        } else if n > cap || n > XU_MAX_PAYLOAD {
+            xsk_give(x, frame)
+            return -90
+        } else {
+            memcpy(buf, pkt.data + 42, n)
+            xsk_give(x, frame)
+            from.mac = p.src_mac
+            from.ip = p.src_ip
+            from.port = p.src_port
+            return n
+        }
+    }
+    -11
+}

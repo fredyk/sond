@@ -1,0 +1,324 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Mock testing helpers for Sond, controllable, deterministic doubles that replace real
+// wall-clock, randomness, partial-IO reads, HTTP network calls, and raw x86 I/O ports with
+// predictable values suitable for unit testing.
+//
+// Every mock is a typed handle (`*MockClock`, `*MockRng`, ...) to an arena-allocated struct
+// that the library's public functions read and write; users never touch its fields.
+
+include "x86_64/linux/heap.snd"
+include "x86_64/linux/bytes.snd"
+include "x86_64/linux/vec.snd"
+include "x86_64/linux/http.snd"
+
+// ============================================================================
+// mock_clock: a hand-steppable clock
+// ============================================================================
+
+struct MockClock { now: i64 }
+
+// Create a mock clock starting at t0. Returns the handle.
+pub fn mock_clock_new(t0: i64) -> *MockClock {
+    let h: *MockClock = heap_alloc(8) as *MockClock
+    h.now = t0
+    h
+}
+
+// Return the current time of this mock clock.
+pub fn mock_clock_now(c: MockClock) -> i64 {
+    c.now
+}
+
+// Advance this mock clock by delta.
+pub fn mock_clock_advance(c: *MockClock, delta: i64) {
+    c.now = c.now + delta
+}
+
+// ============================================================================
+// mock_rng / mock_rng_from_bytes: deterministic pseudo-random streams
+// ============================================================================
+
+struct MockRng { state_a: i64, state_b: i64 }
+
+// Create an RNG seeded from a value. Returns a new RNG handle.
+pub fn mock_rng_new(seed: i64) -> *MockRng {
+    let h: *MockRng = heap_alloc(16) as *MockRng
+    h.state_a = seed
+    h.state_b = 0xdeadbeef + seed
+    h
+}
+
+// Return the next value from the RNG, advancing internal state.
+pub fn mock_rng_next(r: *MockRng) -> i64 {
+    let mut sa = r.state_a
+    let mut sb = r.state_b
+
+    sa = sa ^ (sa >>> 16)
+    sa = sa * 0x7fdf74a9
+    sa = sa ^ (sa >>> 13)
+    r.state_a = sa
+
+    sb = sb ^ (sb >>> 13)
+    sb = sb * 0x5894afa5
+    sb = sb ^ (sb >>> 16)
+    r.state_b = sb
+
+    sa + sb
+}
+
+struct MockRngBytes { buf: u8[], offset: i64, cnt: i64 }
+
+// Create a from-bytes handle seeded from the given bytes: the first `cnt` of them are served
+// as a deterministic stream (fewer when the slice is shorter).
+pub fn mock_rng_from_bytes(buf: u8[], cnt: i64) -> *MockRngBytes {
+    let h: *MockRngBytes = heap_alloc(32) as *MockRngBytes
+    h.buf = buf
+    h.offset = 0
+    let mut n = cnt
+    if n > buf.len {
+        n = buf.len
+    }
+    h.cnt = n
+    h
+}
+
+// Consume and return the next byte (0..255) from the pre-loaded stream, or 0 once the
+// stream is exhausted.
+pub fn mock_rng_from_bytes_next(r: *MockRngBytes) -> i64 {
+    let offset = r.offset
+    if offset >= 0 && offset < r.cnt && offset < r.buf.len {
+        r.offset = offset + 1
+        r.buf[offset]
+    } else {
+        0
+    }
+}
+
+// ============================================================================
+// mock_reader: a buffer reader with an advancing cursor
+// ============================================================================
+
+struct MockReader { data: *Bytes, cursor: i64, limit: i64 }
+
+// Create a reader on the given buffer. Returns a new handle.
+pub fn mock_reader_create(buf: *Bytes) -> *MockReader {
+    let h: *MockReader = heap_alloc(24) as *MockReader
+    h.data = buf
+    h.cursor = 0
+    h.limit = bytes_len(buf)
+    h
+}
+
+// Read the next n bytes from the reader and return a new buffer.
+pub fn mock_reader_read(rd: *MockReader, n: i64) -> *Bytes {
+    let mut cursor = rd.cursor
+    let data_len = rd.limit - cursor
+    let to_read = if n < data_len { n } else { data_len }
+
+    let out = bytes_new()
+    let mut i = 0
+    for i < to_read {
+        bytes_push(out, bytes_get(rd.data, cursor))
+        cursor = cursor + 1
+        i = i + 1
+    }
+
+    rd.cursor = cursor
+    out
+}
+
+// Return the current cursor position.
+pub fn mock_reader_cursor(rd: MockReader) -> i64 {
+    rd.cursor
+}
+
+// Return the number of remaining unread bytes.
+pub fn mock_reader_remaining(rd: MockReader) -> i64 {
+    if rd.limit > rd.cursor {
+        rd.limit - rd.cursor
+    } else {
+        0
+    }
+}
+
+// ============================================================================
+// mock_http: fake HTTP server on a route table
+// ============================================================================
+
+struct MockHttp { methods: *Vec<*Bytes>, paths: *Vec<*Bytes>, statuses: *Vec<*Bytes>, bodies: *Vec<*Bytes> }
+
+// Create a new mock HTTP server. Returns handle, ready for routes.
+pub fn mock_http_new() -> *MockHttp {
+    let h: *MockHttp = heap_alloc(32) as *MockHttp
+    h.methods = vec_new<*Bytes>()
+    h.paths = vec_new<*Bytes>()
+    h.statuses = vec_new<*Bytes>()
+    h.bodies = vec_new<*Bytes>()
+    h
+}
+
+// Register a route: method + path -> status line + body.
+pub fn mock_http_route(h: MockHttp, method: *Bytes, path: *Bytes, status: string, body: *Bytes) {
+    vec_push<*Bytes>(h.methods, method)
+    vec_push<*Bytes>(h.paths, path)
+    vec_push<*Bytes>(h.statuses, bytes_from_str(status))
+    vec_push<*Bytes>(h.bodies, body)
+}
+
+// Handle an incoming HTTP request; returns a complete HTTP response buffer.
+pub fn mock_http_handle(h: MockHttp, request_bytes: Bytes) -> *Bytes {
+    let req_method = http_method(request_bytes)
+    let req_path = http_path(request_bytes)
+
+    let mock_http__find_route = fn(methods: *Vec<*Bytes>, paths: *Vec<*Bytes>, request_method: *Bytes, request_path: *Bytes) -> i64 {
+        let n = vec_len<*Bytes>(methods)
+        let mut i = 0
+        for i < n {
+            if bytes_eq(vec_get<*Bytes>(methods, i), request_method) == 1 &&
+               bytes_eq(vec_get<*Bytes>(paths, i), request_path) == 1 {
+                return i
+            }
+            i = i + 1
+        }
+        0 - 1
+    }
+    let idx = mock_http__find_route(h.methods, h.paths, req_method, req_path)
+
+    if idx == 0 - 1 {
+        // 404 Not Found
+        let body = bytes_new()
+        bytes_append_int(body, 404)
+        http_response("404 Not Found", body)
+    } else {
+        http_response_from(vec_get<*Bytes>(h.statuses, idx), vec_get<*Bytes>(h.bodies, idx))
+    }
+}
+
+// ============================================================================
+// mock_port: a double for x86 I/O ports (inb/outb/inw/outw/inl/outl), so a driver
+// that would otherwise need real hardware can be exercised in a hosted test.
+//
+// Storage is two independent logs over parallel Vecs, addressed by port number:
+//   - the "in" table (`in_ports`/`in_values`) holds the value primed with
+//     mock_port_set_in for each port; mock_port_in looks it up by linear scan and
+//     returns it, or 0 if that port was never primed (matches real hardware: an
+//     unconnected/unprogrammed bus line reads back all-zero bits).
+//   - the "out" log (`out_ports`/`out_values`) APPENDS every write in order, with no
+//     dedup and no overwrite, because a test needs to see every byte a driver wrote
+//     (e.g. a UART driver writing a whole string one byte at a time to its data
+//     port), not just the last one.
+//
+// The seam: a driver function takes the mock handle as a plain parameter instead of
+// calling inb/outb directly, so a test can hand it a mock_port instead of the real
+// port space. Example, a toy one-byte serial write and its test:
+//
+//   fn serial_putc_mock(p: *MockPort, c: i64) {
+//       // real code would `outb(0x3F8, c)`; the seam passes the double instead
+//       mock_port_out(p, 0x3F8, c)
+//   }
+//
+//   test "driver writes exactly the bytes we expect, in order" {
+//       let p = mock_port_new()
+//       serial_putc_mock(p, 'H')
+//       serial_putc_mock(p, 'i')
+//       assert_eq(mock_port_writes(p, 0x3F8), 2)
+//       assert_eq(mock_port_write_at(p, 0x3F8, 0), 'H')
+//       assert_eq(mock_port_write_at(p, 0x3F8, 1), 'i')
+//   }
+//
+// A driver that also READS a port (e.g. polling a UART line-status register before
+// sending) is primed the same way: `mock_port_set_in(p, 0x3FD, 0x20)` makes the next
+// read of 0x3FD return 0x20, however many times the driver reads it, until the test
+// reprograms it with another mock_port_set_in call (mirrors a status register that
+// keeps reporting the same state until the emulated device's state changes).
+// ============================================================================
+
+struct MockPort { in_ports: *Vec<i64>, in_values: *Vec<i64>, out_ports: *Vec<i64>, out_values: *Vec<i64> }
+
+// Create a new mock port space, with no ports primed and no writes recorded.
+pub fn mock_port_new() -> *MockPort {
+    let h: *MockPort = heap_alloc(32) as *MockPort
+    h.in_ports = vec_new<i64>()
+    h.in_values = vec_new<i64>()
+    h.out_ports = vec_new<i64>()
+    h.out_values = vec_new<i64>()
+    h
+}
+
+// Index of `port` in a Vec of port numbers, or -1 if absent.
+fn mock_port__index(ports: Vec<i64>, port: i64) -> i64 {
+    let n = vec_len<i64>(ports)
+    let mut i = 0
+    for i < n {
+        if vec_get<i64>(ports, i) == port {
+            return i
+        }
+        i = i + 1
+    }
+    0 - 1
+}
+
+// Prime what reading `port` returns from now on. Calling this again for the same
+// port replaces the previously primed value (last write wins), so a test can move a
+// fake device through states between reads.
+pub fn mock_port_set_in(p: MockPort, port: i64, value: i64) {
+    let idx = mock_port__index(p.in_ports, port)
+    if idx == 0 - 1 {
+        vec_push<i64>(p.in_ports, port)
+        vec_push<i64>(p.in_values, value)
+    } else {
+        vec_set<i64>(p.in_values, idx, value)
+    }
+}
+
+// Read `port`: the value last given to mock_port_set_in for this port, or 0 if this
+// port was never primed.
+pub fn mock_port_in(p: MockPort, port: i64) -> i64 {
+    let idx = mock_port__index(p.in_ports, port)
+    if idx == 0 - 1 {
+        0
+    } else {
+        vec_get<i64>(p.in_values, idx)
+    }
+}
+
+// Record a write of `value` to `port`, appended to that port's write log (does not
+// overwrite earlier writes to the same port).
+pub fn mock_port_out(p: MockPort, port: i64, value: i64) {
+    vec_push<i64>(p.out_ports, port)
+    vec_push<i64>(p.out_values, value)
+}
+
+// How many times `port` has been written to (mock_port_out calls with that port).
+pub fn mock_port_writes(p: MockPort, port: i64) -> i64 {
+    let n = vec_len<i64>(p.out_ports)
+    let mut count = 0
+    let mut i = 0
+    for i < n {
+        if vec_get<i64>(p.out_ports, i) == port {
+            count = count + 1
+        }
+        i = i + 1
+    }
+    count
+}
+
+// The value of the i-th write to `port` (0-based), in the order the writes happened.
+// Caller ensures `i < mock_port_writes(p, port)`.
+pub fn mock_port_write_at(p: MockPort, port: i64, i: i64) -> i64 {
+    let n = vec_len<i64>(p.out_ports)
+    let mut seen = 0
+    let mut j = 0
+    for j < n {
+        if vec_get<i64>(p.out_ports, j) == port {
+            if seen == i {
+                return vec_get<i64>(p.out_values, j)
+            }
+            seen = seen + 1
+        }
+        j = j + 1
+    }
+    0 - 1
+}

@@ -1,0 +1,316 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// lib/x86_64/linux/netinfo.snd: what the kernel knows about the network, for programs that build
+// their own Ethernet frames (xdp.snd) and so must put in them what the network stack puts.
+//
+//   if_index(name)  -> interface number, or -errno
+//   if_mac(name)    -> its hardware address as a 48-bit number (0 for loopback), or -errno
+//   if_ipv4(name)   -> its first IPv4 address, host order, or -errno
+//   neigh_mac(ip)   -> the hardware address the kernel has learned for `ip`, 0 if it has none
+//   neigh_resolve(ip, tries) -> the same, but asks the network for it first and waits
+//   route_next_hop(ip, dev)  -> the address a frame for `ip` is sent to (the gateway, or `ip`
+//                               itself when it is on a connected network) and the interface in
+//                               `dev` (16 bytes), 0 when there is no route
+//   neigh_mac_in(path, ip), route_next_hop_in(path, ip, dev)
+//                            -> the same over a file in the format of /proc/net/arp or
+//                               /proc/net/route; a file that cannot be read has no entries
+//
+// arp_find and route_lookup are the pure parts, over the text of /proc/net/arp and
+// /proc/net/route. Addresses are host-order numbers, 192.0.2.1 = 0xC0000201.
+
+unsafe
+
+include "syscall-nums.snd"
+include "net.snd"
+include "io.snd"
+include "heap.snd"
+include "../../any/strings.snd"
+
+let NI_SIOCGIFADDR = 0x8915
+let NI_SIOCGIFHWADDR = 0x8927
+let NI_SIOCGIFINDEX = 0x8933
+
+fn ni_space(c: i64) -> bool {
+    c == 32 || c == 9
+}
+
+fn ni_hex(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    if c >= 65 && c <= 70 { return c - 55 }
+    -1
+}
+
+fn ni_swap32(v: i64) -> i64 {
+    ((v & 0xFF) << 24) | ((v & 0xFF00) << 8) | ((v >> 8) & 0xFF00) | ((v >> 24) & 0xFF)
+}
+
+// The index just past the end of the line that starts at i.
+fn ni_line_end(t: i64, len: i64, i: i64) -> i64 { unsafe {
+    let mut j = i
+    for j < len && *((t + j) as *u8) != 10 { j = j + 1 }
+    j
+} }
+
+fn ni_skip_space(t: i64, end: i64, i: i64) -> i64 { unsafe {
+    let mut j = i
+    for j < end && ni_space(*((t + j) as *u8)) { j = j + 1 }
+    j
+} }
+
+// The index just past the token that starts at i (it ends at a space or the end of the line).
+fn ni_token_end(t: i64, end: i64, i: i64) -> i64 { unsafe {
+    let mut j = i
+    for j < end && !ni_space(*((t + j) as *u8)) { j = j + 1 }
+    j
+} }
+
+// "a.b.c.d" in t[i, j) as a host-order number, -1 if it is not one.
+fn ni_dotted(t: i64, i: i64, j: i64) -> i64 {
+    let mut v = 0
+    let mut part = 0
+    let mut digits = 0
+    let mut parts = 0
+    let mut k = i
+    for k < j {
+        let c : i64 = 0
+        unsafe { c = *((t + k) as *u8) }
+        if c >= 48 && c <= 57 {
+            part = part * 10 + (c - 48)
+            digits = digits + 1
+            if part > 255 || digits > 3 { return -1 }
+        } else if c == 46 && digits > 0 {
+            v = (v << 8) | part
+            part = 0
+            digits = 0
+            parts = parts + 1
+        } else {
+            return -1
+        }
+        k = k + 1
+    }
+    if digits == 0 || parts != 3 { return -1 }
+    (v << 8) | part
+}
+
+// Hexadecimal digits in t[i, j), with an optional 0x in front; -1 if there are none or any other
+// character.
+fn ni_hexnum(t: i64, i: i64, j: i64) -> i64 { unsafe {
+    let mut k = i
+    if j - i > 2 && *((t + i) as *u8) == 48 && *((t + i + 1) as *u8) == 120 { k = i + 2 }
+    if k >= j || j - k > 8 { return -1 }
+    let mut v = 0
+    for k < j {
+        let d = ni_hex(*((t + k) as *u8))
+        if d < 0 { return -1 }
+        v = (v << 4) | d
+        k = k + 1
+    }
+    v
+} }
+
+// "aa:bb:cc:dd:ee:ff" in t[i, j) as a 48-bit number, -1 if it is not one.
+fn ni_macnum(t: i64, i: i64, j: i64) -> i64 { unsafe {
+    if j - i != 17 { return -1 }
+    let mut v = 0
+    for k in 0..6 {
+        let hi = ni_hex(*((t + i + k * 3) as *u8))
+        let lo = ni_hex(*((t + i + k * 3 + 1) as *u8))
+        if hi < 0 || lo < 0 { return -1 }
+        if k < 5 && *((t + i + k * 3 + 2) as *u8) != 58 { return -1 }
+        v = (v << 8) | (hi << 4) | lo
+    }
+    v
+} }
+
+// The hardware address in the text of /proc/net/arp for `ip`, 0 if the entry is missing or not
+// complete (flag 0x2).
+fn arp_find(t: i64, len: i64, ip: i64) -> i64 {
+    let mut i = 0
+    for i < len {
+        let end = ni_line_end(t, len, i)
+        let a = ni_skip_space(t, end, i)
+        let ae = ni_token_end(t, end, a)
+        if ni_dotted(t, a, ae) == ip {
+            let b = ni_skip_space(t, end, ae)
+            let be = ni_token_end(t, end, b)
+            let c = ni_skip_space(t, end, be)
+            let ce = ni_token_end(t, end, c)
+            let d = ni_skip_space(t, end, ce)
+            let de = ni_token_end(t, end, d)
+            let flags = ni_hexnum(t, c, ce)
+            let mac = ni_macnum(t, d, de)
+            if flags >= 0 && (flags & 2) != 0 && mac > 0 { return mac }
+        }
+        i = end + 1
+    }
+    0
+}
+
+fn ni_prefix_bits(mask: i64) -> i64 {
+    let mut n = 0
+    let mut m = mask
+    for m != 0 {
+        n = n + (m & 1)
+        m = m >> 1
+    }
+    n
+}
+
+// The next hop for `ip` in the text of /proc/net/route, and the interface name into `dev` (16
+// bytes) when `dev` is not 0; 0 if no route matches. The longest prefix wins.
+fn route_lookup(t: i64, len: i64, ip: i64, dev: i64) -> i64 {
+    let mut best = -1
+    let mut hop = 0
+    let mut i = 0
+    for i < len {
+        let end = ni_line_end(t, len, i)
+        let a = ni_skip_space(t, end, i)
+        let ae = ni_token_end(t, end, a)
+        let b = ni_skip_space(t, end, ae)
+        let be = ni_token_end(t, end, b)
+        let c = ni_skip_space(t, end, be)
+        let ce = ni_token_end(t, end, c)
+        let d = ni_skip_space(t, end, ce)
+        let de = ni_token_end(t, end, d)
+        // refcount, then use and metric, then the mask
+        let mut e = ni_skip_space(t, end, de)
+        let mut ee = ni_token_end(t, end, e)
+        for skip in 0..2 {
+            e = ni_skip_space(t, end, ee)
+            ee = ni_token_end(t, end, e)
+        }
+        let m = ni_skip_space(t, end, ee)
+        let me = ni_token_end(t, end, m)
+        let dest = ni_hexnum(t, b, be)
+        let gw = ni_hexnum(t, c, ce)
+        let flags = ni_hexnum(t, d, de)
+        let mask = ni_hexnum(t, m, me)
+        if dest >= 0 && gw >= 0 && flags >= 0 && mask >= 0 && (flags & 1) != 0 {
+            let mk = ni_swap32(mask)
+            let bits = ni_prefix_bits(mk)
+            if (ip & mk) == ni_swap32(dest) && bits > best {
+                best = bits
+                hop = ip
+                if (flags & 2) != 0 { hop = ni_swap32(gw) }
+                if dev != 0 {
+                    let mut n = ae - a
+                    if n > 15 { n = 15 }
+                    unsafe {
+                    for k in 0..n { *((dev + k) as *u8) = *((t + a + k) as *u8) }
+                    *((dev + n) as *u8) = 0
+                    }
+                }
+            }
+        }
+        i = end + 1
+    }
+    if best < 0 { return 0 }
+    hop
+}
+
+// An ifreq for `name`: 40 bytes, the name first.
+fn ni_ifreq(req: i64, name: i64) -> i64 { unsafe {
+    let n = strlen(name)
+    if n < 1 || n > 15 { return -22 }
+    for k in 0..5 { *((req + k * 8) as *i64) = 0 }
+    for k in 0..n { *((req + k) as *u8) = *((name + k) as *u8) }
+    0
+} }
+
+fn ni_ioctl(name: i64, cmd: i64, req: i64) -> i64 { unsafe {
+    let e = ni_ifreq(req, name)
+    if e < 0 { return e }
+    let fd = sock(AF_INET, SOCK_DGRAM, 0)
+    if fd < 0 { return fd }
+    let r = syscall(SYS_ioctl, fd, cmd, req)
+    syscall(SYS_close, fd)
+    r
+} }
+
+fn if_index(name: i64) -> i64 { unsafe {
+    let req: i64[5]
+    let r = ni_ioctl(name, NI_SIOCGIFINDEX, req)
+    if r < 0 { return r }
+    *((req + 16) as *u32)
+} }
+
+fn if_mac(name: i64) -> i64 { unsafe {
+    let req: i64[5]
+    let r = ni_ioctl(name, NI_SIOCGIFHWADDR, req)
+    if r < 0 { return r }
+    let mut v = 0
+    for k in 0..6 { v = (v << 8) | *((req + 18 + k) as *u8) }
+    v
+} }
+
+fn if_ipv4(name: i64) -> i64 { unsafe {
+    let req: i64[5]
+    let r = ni_ioctl(name, NI_SIOCGIFADDR, req)
+    if r < 0 { return r }
+    ni_swap32(*((req + 20) as *u32))
+} }
+
+// The kernel's tables are read whole into one heap block of this size.
+let NI_TABLE_CAP = 65536
+
+// The text of the file at `path` in a fresh heap block of NI_TABLE_CAP bytes: the block's address
+// and the byte count, or -errno when the file could not be read (or does not fit). The caller
+// gives the block back with ni_table_free, so a program that reads the tables again and again
+// (neigh_resolve does, every 2 ms) does not grow its heap.
+fn ni_table(path: u8[]) -> (i64, i64) {
+    let buf, at = heap_alloc_ret_addr(NI_TABLE_CAP)
+    let n = read_file(path, buf, NI_TABLE_CAP)
+    return at.addr, n
+}
+
+fn ni_table_free(a: i64) {
+    unsafe { let b: *FreeBlock = ptr_from_int(a) }
+    heap_free(b, NI_TABLE_CAP)
+}
+
+fn neigh_mac_in(path: u8[], ip: i64) -> i64 {
+    let t, n = ni_table(path)
+    let mac = if n > 0 { arp_find(t, n, ip) } else { 0 }
+    ni_table_free(t)
+    mac
+}
+
+fn route_next_hop_in(path: u8[], ip: i64, dev: i64) -> i64 {
+    let t, n = ni_table(path)
+    let hop = if n > 0 { route_lookup(t, n, ip, dev) } else { 0 }
+    ni_table_free(t)
+    hop
+}
+
+fn neigh_mac(ip: i64) -> i64 {
+    neigh_mac_in(text_view("/proc/net/arp"), ip)
+}
+
+fn route_next_hop(ip: i64, dev: i64) -> i64 {
+    route_next_hop_in(text_view("/proc/net/route"), ip, dev)
+}
+
+// Sends the network an empty datagram for `ip`, which makes the kernel ask who has it, and waits
+// up to `tries` times 2 ms for the answer to reach the neighbour table.
+fn neigh_resolve(ip: i64, tries: i64) -> i64 {
+    let mut mac = neigh_mac(ip)
+    if mac != 0 { return mac }
+    let fd = sock(AF_INET, SOCK_DGRAM, 0)
+    if fd < 0 { return 0 }
+    let sa: i64[2]
+    sockaddr_in_build(sa, ip, 9)
+    sendto_sock(fd, 0, 0, 0, sa, 16)
+    let ts: i64[2]
+    ts[0] = 0
+    ts[1] = 2000000
+    let mut k = 0
+    for k < tries && mac == 0 {
+        unsafe { syscall(SYS_nanosleep, ts, 0) }
+        mac = neigh_mac(ip)
+        k = k + 1
+    }
+    unsafe { syscall(SYS_close, fd) }
+    mac
+}

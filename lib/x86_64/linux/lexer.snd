@@ -1,0 +1,104 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// A tokenizer over the byte buffer, the front of a self-hosted Sond compiler. It turns
+// source bytes into a token stream (`*Toks`: two words per token, kind then value, and the
+// text of the identifiers). For an integer the value is the number; for an identifier it is
+// the index of its text (read it with `tok_text`); for punctuation it is 0. Whitespace is skipped. A small but real lexer: numbers, C-style
+// identifiers, and the arithmetic/grouping punctuation.
+
+include "x86_64/linux/vec.snd"
+include "x86_64/linux/bytes.snd"
+
+// The token stream: `words` holds kind and value per token, `texts` the identifier texts.
+struct Toks { words: *Vec<i64>, texts: *Vec<*Bytes> }
+
+let TK_INT = 1
+let TK_IDENT = 2
+let TK_PLUS = 3
+let TK_MINUS = 4
+let TK_STAR = 5
+let TK_SLASH = 6
+let TK_LPAREN = 7
+let TK_RPAREN = 8
+
+fn lx_is_digit(c: i64) -> i64 {
+    if c < 48 { 0 } else { if c > 57 { 0 } else { 1 } }
+}
+
+fn lx_is_alpha(c: i64) -> i64 {
+    if c == 95 {
+        1
+    } else {
+        if c >= 65 {
+            if c <= 90 { 1 } else { if c >= 97 { if c <= 122 { 1 } else { 0 } } else { 0 } }
+        } else {
+            0
+        }
+    }
+}
+
+
+// Tokenize `s` into a token Vec (two words per token: kind, value).
+pub fn lex(s: Bytes) -> *Toks {
+    let toks: *Toks = heap_alloc(16) as *Toks
+    toks.words = vec_new<i64>()
+    toks.texts = vec_new<*Bytes>()
+    let n = bytes_len(s)
+    let mut i = 0
+    for i < n {
+        let c = bytes_get(s, i)
+        if c == 32 {
+            i = i + 1
+        } else {
+            if lx_is_digit(c) == 1 {
+                let mut acc = 0
+                for i < n {
+                    let d = bytes_get(s, i)
+                    if lx_is_digit(d) == 0 { break }
+                    acc = acc * 10 + (d - 48)
+                    i = i + 1
+                }
+                vec_push(toks.words, TK_INT)
+                vec_push(toks.words, acc)
+            } else {
+                if lx_is_alpha(c) == 1 {
+                    let start = i
+                    for i < n {
+                        let d = bytes_get(s, i)
+                        if lx_is_alpha(d) == 0 {
+                            if lx_is_digit(d) == 0 { break }
+                        }
+                        i = i + 1
+                    }
+                    vec_push(toks.words, TK_IDENT)
+                    vec_push(toks.words, vec_len(toks.texts))
+                    vec_push(toks.texts, bytes_slice(s, start, i))
+                } else {
+                    let lx_punct = fn(c: i64) -> i64 {
+                        if c == 43 { TK_PLUS } else {
+                            if c == 45 { TK_MINUS } else {
+                                if c == 42 { TK_STAR } else {
+                                    if c == 47 { TK_SLASH } else {
+                                        if c == 40 { TK_LPAREN } else { TK_RPAREN }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    vec_push(toks.words, lx_punct(c))
+                    vec_push(toks.words, 0)
+                    i = i + 1
+                }
+            }
+        }
+    }
+    toks
+}
+
+pub fn tok_count(toks: Toks) -> i64 { vec_len(toks.words) / 2 }
+pub fn tok_kind(toks: Toks, i: i64) -> i64 { vec_get(toks.words, i * 2) }
+pub fn tok_val(toks: Toks, i: i64) -> i64 { vec_get(toks.words, i * 2 + 1) }
+
+// The text of identifier token `i`.
+pub fn tok_text(toks: Toks, i: i64) -> *Bytes { vec_get(toks.texts, tok_val(toks, i)) }

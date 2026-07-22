@@ -1,0 +1,224 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// lib/x86_64/linux/net.snd: Linux socket wrappers over syscall.
+//
+// API:
+//   sock(domain, type, proto) -> fd|-errno
+//   Sock: the linear kind a checked socket fd is bound into
+//   bind_sock(fd, addr, addrlen) -> 0|-errno
+//   connect_sock(fd, addr, addrlen) -> 0|-errno
+//   sendto_sock(fd, buf, len, flags, addr, addrlen) -> nbytes|-errno
+//   recvfrom_sock(fd, buf, len, flags, addr, alenptr) -> nbytes|-errno
+//   setsockopt_sock(fd, level, opt, val, len) -> 0|-errno
+//   listen_loopback(port, backlog, port_out) -> fd|-errno   (port 0: kernel-chosen)
+//   accept_within(fd, ms) -> fd|-ETIMEDOUT|-errno
+//   unused_loopback_port() -> port|-errno
+// close_fd is available via io.snd and consumes BOTH kinds.
+//
+// Linearity (RFC-0013 step 1): a failed socket(2) or accept(2) has NO socket to close, so the
+// raw result stays fd|-errno and the error is a plain i64: an error must never wear the
+// kind. Ownership begins at the typed binding `let s: Sock = fd`: from there, exactly one
+// close_fd(s) on every path, enforced by the use-count check. The socket operations borrow
+// the descriptor by value (it is a word); a listening socket keeps being accepted from after
+// the first accept_sock, which is why accept_sock borrows too and hands out a NEW owned
+// descriptor for the connection.
+//
+// Note: The caller must build sockaddr structs (with poke8) and provide
+// their addresses. All params are i64; syscall ABI is x86-64.
+
+unsafe
+
+include "syscall-nums.snd"
+include "poll.snd"
+
+// A socket descriptor OWNED by the binding that names it. The representation is the plain
+// descriptor number; what the kind adds is the obligation `check_linear_uses` enforces.
+linear type Sock
+
+// Domain constants
+let AF_INET = 2
+let AF_NETLINK = 16
+
+// Type constants
+let SOCK_DGRAM = 2
+let SOCK_RAW = 3
+
+// Netlink constants
+let NETLINK_ROUTE = 0
+
+fn sock(domain: i64, type: i64, proto: i64) -> i64 {
+    unsafe { syscall(SYS_socket, domain, type, proto) }
+}
+
+fn bind_sock(fd: i64, addr: i64, addrlen: i64) -> i64 {
+    unsafe { syscall(SYS_bind, fd, addr, addrlen) }
+}
+
+fn connect_sock(fd: i64, addr: i64, addrlen: i64) -> i64 {
+    unsafe { syscall(SYS_connect, fd, addr, addrlen) }
+}
+
+fn sendto_sock(fd: i64, buf: i64, len: i64, flags: i64, addr: i64, addrlen: i64) -> i64 {
+    unsafe { syscall(SYS_sendto, fd, buf, len, flags, addr, addrlen) }
+}
+
+fn recvfrom_sock(fd: i64, buf: i64, len: i64, flags: i64, addr: i64, alenptr: i64) -> i64 {
+    unsafe { syscall(SYS_recvfrom, fd, buf, len, flags, addr, alenptr) }
+}
+
+fn setsockopt_sock(fd: i64, level: i64, optname: i64, val: i64, optlen: i64) -> i64 {
+    unsafe { syscall(SYS_setsockopt, fd, level, optname, val, optlen) }
+}
+
+// ── TCP hosted (STREAM) ──────────────────────────────────────────────
+// TCP server/client + REDIRECT.
+
+let SOCK_STREAM = 1
+let SOL_SOCKET = 1
+let SO_REUSEADDR = 2
+let SOL_IP = 0
+let SO_ORIGINAL_DST = 80
+let O_NONBLOCK = 2048
+let F_SETFL = 4
+
+fn listen_sock(fd: i64, backlog: i64) -> i64 {
+    unsafe { syscall(SYS_listen, fd, backlog) }
+}
+
+// accept: addr/alenptr can be 0 if the peer's address is not needed.
+fn accept_sock(fd: i64, addr: i64, alenptr: i64) -> i64 {
+    unsafe { syscall(SYS_accept, fd, addr, alenptr) }
+}
+
+fn set_reuseaddr(fd: i64) -> i64 {
+    let one: i64[1]
+    unsafe { *(one as *u32) = 1 }
+    setsockopt_sock(fd, SOL_SOCKET, SO_REUSEADDR, one, 4)
+}
+
+fn set_nonblock(fd: i64) -> i64 {
+    unsafe { syscall(SYS_fcntl, fd, F_SETFL, O_NONBLOCK) }
+}
+
+let SO_RCVTIMEO = 20
+
+// Bound how long a blocking recv on this socket waits (whole seconds), so a kept-alive
+// connection whose peer goes idle is torn down instead of pinning its handler forever.
+fn set_rcvtimeo(fd: i64, secs: i64) -> i64 {
+    let tv: i64[2]                       // struct timeval { i64 tv_sec; i64 tv_usec } on x86-64
+    tv[0] = secs
+    tv[1] = 0
+    setsockopt_sock(fd, SOL_SOCKET, SO_RCVTIMEO, tv, 16)
+}
+
+let SO_MARK = 36
+
+// Stamps this socket's packets with `mark`, the number the routing layer matches on to pick a
+// table (`ip rule ... fwmark`) and nftables matches with `meta mark`. Returns 0, or -errno
+// (-EPERM without CAP_NET_ADMIN), which is the usual answer and worth checking: a socket that
+// believes it is marked but is not takes the DEFAULT route, so the traffic leaves by the very
+// interface the mark existed to avoid, and nothing about the send looks wrong.
+//
+// The mark is what separates two connections that are identical on the wire: same name, same
+// destination. Marking lets policy routing tell this process's own connections apart from
+// traffic it relays.
+//
+// `mark` is a u32; the kernel reads four bytes.
+fn set_mark(fd: i64, mark: i64) -> i64 {
+    let v: i64[1]
+    unsafe { *(v as *u32) = mark }
+    setsockopt_sock(fd, SOL_SOCKET, SO_MARK, v, 4)
+}
+
+// Recovers the original destination of a redirected connection (nftables REDIRECT):
+// writes a sockaddr_in (16B) to `sa`. Returns 0 on success, <0 -errno.
+fn get_original_dst(fd: i64, sa: i64) -> i64 {
+    let len: i64[1]
+    unsafe {
+        *(len as *u32) = 16
+        syscall(SYS_getsockopt, fd, SOL_IP, SO_ORIGINAL_DST, sa, len)
+    }
+}
+
+// Builds a sockaddr_in (16B) at `sa`: family AF_INET, port (host order) and
+// IPv4 (u32 host order). The port and IP are serialized big-endian (network).
+fn sockaddr_in_build(sa: i64, ip_u32: i64, port: i64) {
+    unsafe {
+        *((sa + 0) as *u8) = 2                      // AF_INET (u16 little-endian)
+        *((sa + 1) as *u8) = 0
+        *((sa + 2) as *u8) = (port >>> 8) & 0xff    // port in big-endian
+        *((sa + 3) as *u8) = port & 0xff
+        *((sa + 4) as *u8) = (ip_u32 >>> 24) & 0xff // IPv4 big-endian
+        *((sa + 5) as *u8) = (ip_u32 >>> 16) & 0xff
+        *((sa + 6) as *u8) = (ip_u32 >>> 8) & 0xff
+        *((sa + 7) as *u8) = ip_u32 & 0xff
+    }
+    let mut i = 8
+    for i < 16 {
+        unsafe { *((sa + i) as *u8) = 0 }
+        i = i + 1
+    }
+}
+
+// Listens on 127.0.0.1:`port` (0 lets the kernel choose a free port) and writes the port it
+// actually got, in host order, to the word at `port_out`. Returns the listening fd, or -errno
+// from socket, bind, listen or getsockname, with the socket closed and nothing written. A port
+// that is already taken is an error (-EADDRINUSE): never a silent fallback to another port.
+fn listen_loopback(port: i64, backlog: i64, port_out: i64[1]) -> i64 {
+    let fd = sock(AF_INET, SOCK_STREAM, 0)
+    if fd < 0 { return fd }
+    set_reuseaddr(fd)
+    let a: i64[2]
+    sockaddr_in_build(a, 0x7f000001, port)
+    let mut r = bind_sock(fd, a, 16)
+    if r >= 0 { r = listen_sock(fd, backlog) }
+    if r >= 0 {
+        let alen: i64[1]
+        unsafe {
+            *(alen as *u32) = 16
+            r = syscall(SYS_getsockname, fd, a, alen)
+        }
+    }
+    if r < 0 {
+        unsafe { syscall(SYS_close, fd) }
+        return r
+    }
+    port_out[0] = sockaddr_in_port(a)
+    fd
+}
+
+// Accepts one connection on the listening `fd`, waiting at most `ms` milliseconds for it.
+// Returns the connected fd, -ETIMEDOUT (-110) when nothing arrived in time, or -errno.
+fn accept_within(fd: i64, ms: i64) -> i64 {
+    let pfd: i64[1]
+    unsafe {
+        *(pfd as *u32) = fd
+        *((pfd + 4) as *u16) = 1                    // POLLIN
+        *((pfd + 6) as *u16) = 0
+    }
+    let n = poll_fds(pfd, 1, ms)                  // ppoll on aarch64, which has no poll(2)
+    if n < 0 { return n }
+    if n == 0 { return 0 - 110 }
+    accept_sock(fd, 0, 0)
+}
+
+// A loopback port that nothing listens on: the kernel picks a free one, it is released, and
+// its number is returned (or -errno). For exercising a refused connection without guessing a
+// fixed number that some other process may own. Another process could still take it
+// afterwards, so the window between this call and the connect should be short.
+fn unused_loopback_port() -> i64 {
+    let p: i64[1]
+    let fd = listen_loopback(0, 1, p)
+    if fd < 0 { return fd }
+    unsafe { syscall(SYS_close, fd) }
+    p[0]
+}
+
+fn sockaddr_in_ip(sa: i64) -> i64 {
+    unsafe { (*((sa + 4) as *u8) << 24) | (*((sa + 5) as *u8) << 16) | (*((sa + 6) as *u8) << 8) | *((sa + 7) as *u8) }
+}
+
+fn sockaddr_in_port(sa: i64) -> i64 {
+    unsafe { (*((sa + 2) as *u8) << 8) | *((sa + 3) as *u8) }
+}

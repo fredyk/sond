@@ -1,0 +1,118 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Tests for udp.snd: the cmsg walker and struct builders are checked as pure functions over
+// hand-crafted buffers (no privilege needed), and the recvmsg/sendmsg wrappers over a real
+// loopback datagram round-trip.
+//   sond test lib/x86_64/linux/udp_test.snd
+
+unsafe
+
+include "x86_64/linux/udp.snd"
+include "x86_64/linux/testing.snd"
+
+test "cmsg_find matches, skips a non-match, and rejects a malformed header" {
+    // Two control messages back to back: #1 (type IP_PKTINFO) is skipped, #2 (IP_ORIGDSTADDR)
+    // is the match. cmsg #1 len=24 (16 header + 8 data), cmsg #2 at offset 24, len=32.
+    let ctl: i64[7]                       // 56 bytes
+    ctl[0] = 24              // cmsg#1 cmsg_len
+    unsafe {
+        *((ctl + 8) as *u32) = 0               // cmsg_level = SOL_IP
+        *((ctl + 12) as *u32) = IP_PKTINFO     // cmsg_type (not wanted)
+        ctl[3] = 32             // cmsg#2 cmsg_len
+        *((ctl + 32) as *u32) = 0              // SOL_IP
+        *((ctl + 36) as *u32) = IP_ORIGDSTADDR // wanted
+    }
+    unsafe {
+        assert_eq(udp_origdst(ctl, 56), ctl + 40)         // data of cmsg#2
+        assert_eq(cmsg_find(ctl, 56, 0, IP_PKTINFO), ctl + 16) // data of cmsg#1
+    }
+    assert_eq(cmsg_find(ctl, 56, 99, IP_ORIGDSTADDR), 0)   // wrong level: absent
+    assert_eq(cmsg_find(ctl, 10, 0, IP_ORIGDSTADDR), 0)    // controllen too short for a header
+
+    ctl[0] = 8               // corrupt cmsg#1 length (< 16) -> malformed, stop
+    assert_eq(cmsg_find(ctl, 56, 0, IP_ORIGDSTADDR), 0)
+}
+
+test "msghdr_build and iovec_build lay out the structs; controllen reads back" {
+    let iov: i64[2]
+    iovec_build(iov, 0x1000, 42)
+    assert_eq(iov[0], 0x1000)
+    assert_eq(iov[1], 42)
+
+    let mh: i64[7]
+    msghdr_build(mh, 0xAA, 16, iov, 1, 0xBB, 64)
+    assert_eq(mh[0], 0xAA)   // msg_name
+    unsafe { assert_eq(*((mh + 8) as *u32), 16) } // msg_namelen
+    assert_eq(mh[2], iov)   // msg_iov
+    assert_eq(mh[3], 1)     // msg_iovlen
+    assert_eq(mh[4], 0xBB)  // msg_control
+    assert_eq(msghdr_controllen(mh), 64)
+}
+
+test "ip options are applied to a udp socket" {
+    let fd = udp_socket()
+    assert_eq(fd >= 0, 1)
+    assert_eq(ip_set_recvorigdstaddr(fd), 0)  // unprivileged: succeeds
+    // IP_TRANSPARENT needs CAP_NET_ADMIN and IP_FREEBIND may be restricted; just exercise them
+    // (each returns 0 or a negative errno, never positive).
+    assert_eq(ip_set_transparent(fd) <= 0, 1)
+    assert_eq(ip_set_freebind(fd) <= 0, 1)
+}
+
+test "udp sendmsg/recvmsg round-trip over loopback" {
+    // Port 0, read back with getsockname: a fixed port another process owns would make the
+    // bind fail and the datagram go to that process. The receive deadline keeps a datagram
+    // that never arrives from hanging the test.
+    let ip = 0x7f000001
+    let rfd = udp_socket()
+    assert(rfd >= 0)
+    set_reuseaddr(rfd)
+    let ra: i64[2]
+    sockaddr_in_build(ra, ip, 0)
+    assert_eq(bind_sock(rfd, ra, 16), 0)
+    let alen: i64[1]
+    unsafe {
+        *(alen as *u32) = 16
+        assert(syscall(SYS_getsockname, rfd, ra, alen) >= 0)
+        let port = sockaddr_in_port(ra)
+        assert_eq(set_rcvtimeo(rfd, 5), 0)
+
+        let pid = syscall(SYS_fork)
+    }
+    if pid == 0 {
+        let __f0_67: string = "SOND"
+        // CHILD: send one 4-byte datagram (__f0_67.utf8) via sendmsg.
+        let sfd = udp_socket()
+        let da: i64[2]
+        sockaddr_in_build(da, ip, port)
+        let payload: i64[1]
+        unsafe {
+            *((payload + 0) as *u8) = 83   // 'S'
+            *((payload + 1) as *u8) = 79   // 'O'
+            *((payload + 2) as *u8) = 78   // 'N'
+            *((payload + 3) as *u8) = 68   // 'D'
+            let iov: i64[2]
+            iovec_build(iov, payload, 4)
+            let mh: i64[7]
+            msghdr_build(mh, da, 16, iov, 1, 0, 0)
+            sendmsg_sock(sfd, mh, 0)
+            syscall(SYS_exit, 0)
+        }
+    }
+    // PARENT: receive it via recvmsg, with a control buffer wired up.
+    let rbuf: i64[2]
+    let iov: i64[2]
+    iovec_build(iov, rbuf, 16)
+    let ctl: i64[8]
+    let mh: i64[7]
+    msghdr_build(mh, 0, 0, iov, 1, ctl, 64)
+    let n = recvmsg_sock(rfd, mh, 0)
+    let st: i64[1]
+    unsafe {
+        syscall(SYS_wait4, pid, st, 0, 0)
+        assert_eq(n, 4)
+        assert_eq(*((rbuf + 0) as *u8), 83)   // 'S'
+        assert_eq(*((rbuf + 3) as *u8), 68)   // 'D'
+    }
+}

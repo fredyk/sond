@@ -1,0 +1,468 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Tests for lib/x86_64/linux/cgroup.snd.
+//
+// Every fixture lives under a per-run directory in /tmp and is injected through the `root`
+// prefix argument, so no test ever reads the machine's real cgroup. The fixtures are built at
+// run time (a test that depends on the current working directory, or on files another test
+// left behind, passes for the wrong reason) and the whole tree is removed at the end of each
+// test.
+//
+// The live-cgroup path is the one that runs on a typical host, so the fallbacks are asserted
+// with invariants (`>= 1`, `> 0`, equality between two calls) and never with the running
+// machine's CPU or RAM figures: a sandbox such as tools/sandbox.sh rewrites them.
+
+unsafe
+
+include "x86_64/linux/cgroup.snd"
+include "any/strings.snd"
+include "x86_64/linux/io.snd"
+include "x86_64/linux/heap.snd"
+include "x86_64/linux/testing.snd"
+
+// open(2): fail if the path is not a directory (used to tell files from dirs on removal).
+let O_DIRECTORY = 65536
+let T_TMP_PREFIX: string = "/tmp/sond-cgroup-test-"
+let T_DASH: string = "-"
+let T_DOT: string = "."
+let T_DOTDOT: string = ".."
+
+// ── Fixture helpers ─────────────────────────────────────────────────────────────────────────
+
+// Copies the string `src` into `dst` from offset `n`; returns the new length. Bytes that do not
+// fit are dropped.
+fn t_append(dst: u8[], n: i64, src: string) -> i64 {
+    let mut m = n
+    let mut i = 0
+    unsafe {
+        while *((src.utf8 + i) as *u8) != 0 {
+            if m >= 0 && m < dst.len {
+                unsafe { dst[m] = *((src.utf8 + i) as *u8) }
+            }
+            m = m + 1
+            i = i + 1
+        }
+    }
+    m
+}
+
+fn t_append_int(dst: u8[], n: i64, val: i64) -> i64 {
+    let tmp: u8[32]
+    let l = itoa(val, tmp)
+    let mut m = n
+    let mut i = 0
+    while i < l && i < 32 {
+        if m >= 0 && m < dst.len {
+            dst[m] = tmp[i]
+        }
+        m = m + 1
+        i = i + 1
+    }
+    m
+}
+
+// A fresh, unique fixture root: /tmp/sond-cgroup-test-<pid>-<tag>. Heap-allocated so it outlives
+// the temporary buffers of the helper calls that build the paths below it. The slice is the path;
+// the byte after it is the terminating NUL (the arena hands out zeroed memory).
+fn t_root(tag: string) -> u8[] {
+    unsafe { let pid = syscall(SYS_getpid) }
+    let buf: u8[] = heap_alloc(256)
+    let mut n = 0
+    n = t_append(buf, n, T_TMP_PREFIX)
+    n = t_append_int(buf, n, pid)
+    n = t_append(buf, n, T_DASH)
+    n = t_append(buf, n, tag)
+    let out: u8[] = buf[0:n]
+    out
+}
+
+// A new NUL-terminated heap path holding `a` followed by the string `b`.
+fn t_join(a: u8[], b: string) -> u8[] {
+    let lb = strlen(b.utf8)
+    let buf: u8[] = heap_alloc(a.len + lb + 1)
+    let mut n = 0
+    while n < a.len {
+        if n < buf.len {
+            buf[n] = a[n]
+        }
+        n = n + 1
+    }
+    n = t_append(buf, n, b)
+    let out: u8[] = buf[0:n]
+    out
+}
+
+// A new NUL-terminated heap path holding `a` followed by the bytes `b`.
+fn t_join_bytes(a: u8[], b: u8[]) -> u8[] {
+    let total = a.len + b.len
+    let buf: u8[] = heap_alloc(total + 1)
+    let mut i = 0
+    while i < a.len {
+        if i < buf.len {
+            buf[i] = a[i]
+        }
+        i = i + 1
+    }
+    let mut j = 0
+    while j < b.len {
+        let at = a.len + j
+        if at >= 0 && at < buf.len {
+            buf[at] = b[j]
+        }
+        j = j + 1
+    }
+    let out: u8[] = buf[0:total]
+    out
+}
+
+// mkdir every component of `path` that is followed by a '/'. EEXIST is fine.
+fn t_mkdirs(path: u8[]) {
+    let mut i = 0
+    while i < path.len {
+        if path[i] == 47 && i > 0 {
+            path[i] = 0
+            unsafe { syscall(SYS_mkdir, path.ptr, 493) }
+            path[i] = 47
+        }
+        i = i + 1
+    }
+}
+
+fn t_mkdir(path: u8[]) {
+    t_mkdirs(path)
+    unsafe { syscall(SYS_mkdir, path.ptr, 493) }
+}
+
+// Writes the string `content` to `<root><rel>`, creating the parent dirs first.
+fn t_put_str(root: u8[], rel: string, content: string) {
+    let p: u8[] = t_join(root, rel)
+    t_mkdirs(p)
+    let fd = open_file(p, O_WRONLY | O_CREAT | O_TRUNC, 420)
+    if fd >= 0 {
+        let n = strlen(content.utf8)
+        if n > 0 {
+            write_buf(fd, text_view(content), n)
+        }
+        close_fd(fd)
+    }
+}
+
+
+// Removes a file or a whole directory tree.
+fn t_rmtree(path: u8[]) {
+    let fd = open_file(path, O_RDONLY | O_DIRECTORY, 0)
+    if fd >= 0 {
+        let buf: u8[] = heap_alloc(8192)
+        for {
+            unsafe { let r = syscall(SYS_getdents64, fd, buf.ptr, 8192) }
+            if r <= 0 {
+                break
+            }
+            let mut off = 0
+            while off < r {
+                // struct linux_dirent64: d_reclen at byte 16, d_type at 18, d_name from 19.
+                let mut reclen = 0
+                let mut dt = 0
+                if off >= 0 && off + 18 < buf.len {
+                    reclen = buf[off + 16] + buf[off + 17] * 256
+                    dt = buf[off + 18]
+                }
+                if reclen <= 0 {
+                    break
+                }
+                let entry: u8[] = buf[off + 19:off + reclen]
+                let nlen = slice_cstr_len(entry)
+                let name: u8[] = entry[0:nlen]
+                let t_isdot = fn(name: u8[]) -> i64 {
+                    if slice_eq_str(name, T_DOT) == 1 {
+                        return 1
+                    }
+                    if slice_eq_str(name, T_DOTDOT) == 1 {
+                        return 1
+                    }
+                    0
+                }
+                if t_isdot(name) == 0 {
+                    let child: u8[] = t_join_bytes(path, name)
+                    if dt == 4 {
+                        t_rmtree(child)
+                    } else {
+                        unsafe { syscall(SYS_unlink, child.ptr) }
+                    }
+                }
+                off = off + reclen
+            }
+        }
+        close_fd(fd)
+        unsafe { syscall(SYS_rmdir, path.ptr) }
+        return
+    }
+    unsafe { syscall(SYS_unlink, path.ptr) }
+}
+
+let T_V2_MOUNTINFO: string = "1 0 0:1 / /sys/fs/cgroup rw shared:9 - cgroup2 cgroup2 rw\n"
+
+// ── Tests ──────────────────────────────────────────────────────────────────────────────────
+
+test "v2 cpu.max quota gives ceil(quota/period) cpus" {
+    let root: u8[] = t_root("v2q")
+    t_put_str(root, "/proc/self/cgroup", "0::/demo\n")
+    t_put_str(root, "/proc/self/mountinfo", T_V2_MOUNTINFO)
+    t_put_str(root, "/sys/fs/cgroup/demo/cpu.max", "150000 100000\n")
+    assert_eq(cg_cpu_limit(root), 2)
+    assert_eq(cg_effective_cpus(root), 2)
+    t_rmtree(root)
+}
+
+test "v2 cpu.max 'max' is no limit and the host affinity is used" {
+    let root: u8[] = t_root("v2m")
+    t_put_str(root, "/proc/self/cgroup", "0::/demo\n")
+    t_put_str(root, "/proc/self/mountinfo", T_V2_MOUNTINFO)
+    t_put_str(root, "/sys/fs/cgroup/demo/cpu.max", "max 100000\n")
+    assert_eq(cg_cpu_limit(root), -1)
+    assert(cg_effective_cpus(root) >= 1)
+    assert_eq(cg_effective_cpus(root), cg_host_cpus())
+    t_rmtree(root)
+}
+
+test "v2 cpu.max rounds the quota up: 150000->2, 250000->3, 50000->1" {
+    let root: u8[] = t_root("v2r")
+    t_put_str(root, "/proc/self/cgroup", "0::/r\n")
+    t_put_str(root, "/proc/self/mountinfo", T_V2_MOUNTINFO)
+    t_put_str(root, "/sys/fs/cgroup/r/cpu.max", "150000 100000\n")
+    assert_eq(cg_cpu_limit(root), 2)
+    t_put_str(root, "/sys/fs/cgroup/r/cpu.max", "250000 100000\n")
+    assert_eq(cg_cpu_limit(root), 3)
+    t_put_str(root, "/sys/fs/cgroup/r/cpu.max", "50000 100000\n")
+    assert_eq(cg_cpu_limit(root), 1)
+    t_rmtree(root)
+}
+
+test "v1 cpu.cfs_quota_us -1 is no limit, a finite quota is applied" {
+    let root: u8[] = t_root("v1c")
+    t_put_str(root, "/proc/self/cgroup", "4:cpu,cpuacct:/demo\n")
+    t_put_str(root, "/proc/self/mountinfo",
+        "1 0 0:1 / /sys/fs/cgroup/cpu rw shared:11 - cgroup cgroup rw,cpu,cpuacct\n")
+    t_put_str(root, "/sys/fs/cgroup/cpu/demo/cpu.cfs_quota_us", "-1\n")
+    t_put_str(root, "/sys/fs/cgroup/cpu/demo/cpu.cfs_period_us", "100000\n")
+    assert_eq(cg_cpu_limit(root), -1)
+    t_put_str(root, "/sys/fs/cgroup/cpu/demo/cpu.cfs_quota_us", "250000\n")
+    assert_eq(cg_cpu_limit(root), 3)
+    t_rmtree(root)
+}
+
+test "hybrid: cpu resolved over v1 while memory comes from v2" {
+    let root: u8[] = t_root("hyb")
+    t_put_str(root, "/proc/self/cgroup", "0::/memgrp\n5:cpu,cpuacct:/cpugrp\n")
+    t_put_str(root, "/proc/self/mountinfo",
+        "1 0 0:2 / /sys/fs/cgroup rw shared:9 - cgroup2 cgroup2 rw\n2 1 0:3 / /sys/fs/cgroup/cpu rw shared:11 - cgroup cgroup rw,cpu,cpuacct\n")
+    t_put_str(root, "/sys/fs/cgroup/cpu/cpugrp/cpu.cfs_quota_us", "200000\n")
+    t_put_str(root, "/sys/fs/cgroup/cpu/cpugrp/cpu.cfs_period_us", "100000\n")
+    t_put_str(root, "/sys/fs/cgroup/memgrp/memory.max", "268435456\n")
+    assert_eq(cg_cpu_limit(root), 2)
+    assert_eq(cg_mem_limit(root), 268435456)
+    assert_eq(cg_effective_mem_bytes(root), 268435456)
+    t_rmtree(root)
+}
+
+test "ancestor walk keeps the tightest cpu limit from above" {
+    let root: u8[] = t_root("anc")
+    t_put_str(root, "/proc/self/cgroup", "0::/a/b\n")
+    t_put_str(root, "/proc/self/mountinfo", T_V2_MOUNTINFO)
+    t_put_str(root, "/sys/fs/cgroup/a/b/cpu.max", "400000 100000\n")
+    t_put_str(root, "/sys/fs/cgroup/a/cpu.max", "200000 100000\n")
+    assert_eq(cg_cpu_limit(root), 2)
+    t_rmtree(root)
+}
+
+test "a tighter limit in the process dir beats a looser ancestor" {
+    let root: u8[] = t_root("anc2")
+    t_put_str(root, "/proc/self/cgroup", "0::/a/b\n")
+    t_put_str(root, "/proc/self/mountinfo", T_V2_MOUNTINFO)
+    t_put_str(root, "/sys/fs/cgroup/a/b/cpu.max", "100000 100000\n")
+    t_put_str(root, "/sys/fs/cgroup/a/cpu.max", "400000 100000\n")
+    assert_eq(cg_cpu_limit(root), 1)
+    t_rmtree(root)
+}
+
+test "container at / reads the mount root and never climbs above it" {
+    let root: u8[] = t_root("cont")
+    t_put_str(root, "/proc/self/cgroup", "0::/\n")
+    t_put_str(root, "/proc/self/mountinfo", T_V2_MOUNTINFO)
+    t_put_str(root, "/sys/fs/cgroup/cpu.max", "150000 100000\n")
+    t_put_str(root, "/sys/fs/cgroup/memory.max", "268435456\n")
+    // A decoy one level ABOVE the mount point. A walker that escapes the mount would find it
+    // and report 1 CPU instead of 2.
+    t_put_str(root, "/sys/fs/cpu.max", "50000 100000\n")
+    assert_eq(cg_cpu_limit(root), 2)
+    assert_eq(cg_mem_limit(root), 268435456)
+    t_rmtree(root)
+}
+
+test "no cgroup files falls back to host affinity and host memory" {
+    let root: u8[] = t_root("none")
+    t_mkdir(root)
+    assert_eq(cg_cpu_limit(root), -1)
+    assert_eq(cg_mem_limit(root), -1)
+    assert(cg_effective_cpus(root) >= 1)
+    assert_eq(cg_effective_cpus(root), cg_host_cpus())
+    assert(cg_effective_mem_bytes(root) > 0)
+    assert_eq(cg_effective_mem_bytes(root), cg_host_mem(root))
+    t_rmtree(root)
+}
+
+test "garbage in a value file falls back instead of inventing a number" {
+    let root: u8[] = t_root("junk")
+    t_put_str(root, "/proc/self/cgroup", "0::/j\n")
+    t_put_str(root, "/proc/self/mountinfo", T_V2_MOUNTINFO)
+    t_put_str(root, "/sys/fs/cgroup/j/cpu.max", "abc\n")
+    t_put_str(root, "/sys/fs/cgroup/j/memory.max", "12 34\n")
+    assert_eq(cg_cpu_limit(root), -1)
+    assert_eq(cg_mem_limit(root), -1)
+    assert(cg_effective_cpus(root) >= 1)
+    t_rmtree(root)
+}
+
+test "v1 memory.limit_in_bytes: a giant value is unlimited, a finite one is bytes" {
+    let root: u8[] = t_root("v1m")
+    t_put_str(root, "/proc/self/cgroup", "6:memory:/mg\n")
+    t_put_str(root, "/proc/self/mountinfo",
+        "1 0 0:1 / /sys/fs/cgroup/mem rw shared:12 - cgroup cgroup rw,memory\n")
+    t_put_str(root, "/sys/fs/cgroup/mem/mg/memory.limit_in_bytes", "1152921504606846976\n")
+    assert_eq(cg_mem_limit(root), -1)
+    t_put_str(root, "/sys/fs/cgroup/mem/mg/memory.limit_in_bytes", "536870912\n")
+    assert_eq(cg_mem_limit(root), 536870912)
+    t_rmtree(root)
+}
+
+test "memory.max=0 is a real zero limit, not 'no limit'" {
+    let root: u8[] = t_root("mzero")
+    t_put_str(root, "/proc/self/cgroup", "0::/z\n")
+    t_put_str(root, "/proc/self/mountinfo", T_V2_MOUNTINFO)
+    t_put_str(root, "/sys/fs/cgroup/z/memory.max", "0\n")
+    assert_eq(cg_mem_limit(root), 0)
+    assert_eq(cg_effective_mem_bytes(root), 0)
+    t_rmtree(root)
+}
+
+test "memory.max=max means no memory limit" {
+    let root: u8[] = t_root("mmax")
+    t_put_str(root, "/proc/self/cgroup", "0::/mx\n")
+    t_put_str(root, "/proc/self/mountinfo", T_V2_MOUNTINFO)
+    t_put_str(root, "/sys/fs/cgroup/mx/memory.max", "max\n")
+    assert_eq(cg_mem_limit(root), -1)
+    t_rmtree(root)
+}
+
+test "host memory reads MemTotal in kB under root and returns bytes" {
+    let root: u8[] = t_root("meminfo")
+    t_put_str(root, "/proc/meminfo",
+        "SwapTotal:       0 kB\nMemTotal:       2048000 kB\nMemFree:         1000 kB\n")
+    assert_eq(cg_host_mem(root), 2097152000)
+    t_rmtree(root)
+}
+
+// ── Unreadable and malformed inputs ────────────────────────────────────────────────────────
+// The fallback is not a laboratory case: where the cgroup has no cpu.max, every call walks the
+// "no limit here" path. These tests pin the other half of it: files that exist but
+// cannot be parsed must not turn into invented numbers.
+
+test "a cgroup path that cannot be read falls back to the host" {
+    let root: u8[] = t_root("unread")
+    // A directory where the file should be: open() succeeds, read() returns EISDIR.
+    let dir: u8[] = t_join(root, "/proc/self/cgroup")
+    t_mkdir(dir)
+    assert_eq(cg_cpu_limit(root), -1)
+    assert_eq(cg_mem_limit(root), -1)
+    assert(cg_effective_cpus(root) >= 1)
+    t_rmtree(root)
+}
+
+test "a valid cgroup with no mountinfo falls back to the host" {
+    let root: u8[] = t_root("nomount")
+    t_put_str(root, "/proc/self/cgroup", "0::/demo\n")
+    // The limit file exists, but without mountinfo it is unreachable.
+    t_put_str(root, "/sys/fs/cgroup/demo/cpu.max", "150000 100000\n")
+    assert_eq(cg_cpu_limit(root), -1)
+    assert(cg_effective_cpus(root) >= 1)
+    t_rmtree(root)
+}
+
+test "mountinfo without a matching cgroup mount falls back to the host" {
+    let root: u8[] = t_root("badmount")
+    t_put_str(root, "/proc/self/cgroup", "0::/demo\n")
+    t_put_str(root, "/proc/self/mountinfo",
+        "20 1 8:1 / / rw - ext4 /dev/sda1 rw\nmalformed line without a dash\n30 1 0:2 - \n1 0 0:1 / /sys/fs/cgroup rw shared:9 - cgroup2 cgroup2 rw\n")
+    t_put_str(root, "/sys/fs/cgroup/demo/cpu.max", "150000 100000\n")
+    assert_eq(cg_cpu_limit(root), 2)
+    t_rmtree(root)
+}
+
+test "a cgroup file with garbage lines still finds the real one" {
+    let root: u8[] = t_root("badcg")
+    t_put_str(root, "/proc/self/cgroup", "no-colon-here\n12::/skip\n0::/real\n")
+    t_put_str(root, "/proc/self/mountinfo", T_V2_MOUNTINFO)
+    t_put_str(root, "/sys/fs/cgroup/real/cpu.max", "150000 100000\n")
+    assert_eq(cg_cpu_limit(root), 2)
+    t_rmtree(root)
+}
+
+test "malformed v2 value files never invent a number" {
+    let root: u8[] = t_root("badval")
+    t_put_str(root, "/proc/self/cgroup", "0::/bad\n")
+    t_put_str(root, "/proc/self/mountinfo", T_V2_MOUNTINFO)
+    // No trailing newline: the last line still parses.
+    t_put_str(root, "/sys/fs/cgroup/bad/cpu.max", "150000 100000")
+    assert_eq(cg_cpu_limit(root), 2)
+    // A tab and a CR are separators too.
+    t_put_str(root, "/sys/fs/cgroup/bad/cpu.max", "150000\t100000\r\n")
+    assert_eq(cg_cpu_limit(root), 2)
+    // Same length as "max" but not "max": garbage, not a number.
+    t_put_str(root, "/sys/fs/cgroup/bad/cpu.max", "mix 100000\n")
+    assert_eq(cg_cpu_limit(root), -1)
+    // Three fields where two are expected.
+    t_put_str(root, "/sys/fs/cgroup/bad/cpu.max", "1 2 3\n")
+    assert_eq(cg_cpu_limit(root), -1)
+    // A zero quota still means at least one CPU.
+    t_put_str(root, "/sys/fs/cgroup/bad/cpu.max", "0 100000\n")
+    assert_eq(cg_cpu_limit(root), 1)
+    // A zero period uses the kernel default of 100000.
+    t_put_str(root, "/sys/fs/cgroup/bad/cpu.max", "150000 0\n")
+    assert_eq(cg_cpu_limit(root), 2)
+    // memory.max: two fields where one is expected.
+    t_put_str(root, "/sys/fs/cgroup/bad/memory.max", "12 34\n")
+    assert_eq(cg_mem_limit(root), -1)
+    // memory.max: not a number.
+    t_put_str(root, "/sys/fs/cgroup/bad/memory.max", "lots\n")
+    assert_eq(cg_mem_limit(root), -1)
+    t_rmtree(root)
+}
+
+test "v1 cpu period that cannot be read defaults to 100000" {
+    let root: u8[] = t_root("v1p")
+    t_put_str(root, "/proc/self/cgroup", "4:cpu,cpuacct:/demo\n")
+    // A cgroup mount for the other controller comes first: it must be skipped.
+    t_put_str(root, "/proc/self/mountinfo",
+        "1 0 0:1 / /sys/fs/cgroup/mem rw - cgroup cgroup rw,memory\n2 1 0:2 / /sys/fs/cgroup/cpu rw - cgroup cgroup rw,cpu,cpuacct\n")
+    t_put_str(root, "/sys/fs/cgroup/cpu/demo/cpu.cfs_quota_us", "250000\n")
+    // No period file at all: 100000 is assumed, so 250000/100000 rounds up to 3.
+    assert_eq(cg_cpu_limit(root), 3)
+    // Garbage period: same default, still 3.
+    t_put_str(root, "/sys/fs/cgroup/cpu/demo/cpu.cfs_period_us", "abc\n")
+    assert_eq(cg_cpu_limit(root), 3)
+    // A garbage quota is "no limit", never "zero CPUs".
+    t_put_str(root, "/sys/fs/cgroup/cpu/demo/cpu.cfs_quota_us", "abc\n")
+    assert_eq(cg_cpu_limit(root), -1)
+    // Two fields where one is expected is garbage.
+    t_put_str(root, "/sys/fs/cgroup/cpu/demo/cpu.cfs_quota_us", "1 2\n")
+    assert_eq(cg_cpu_limit(root), -1)
+    t_rmtree(root)
+}
+
+test "meminfo without a MemTotal line falls back to sysinfo" {
+    let root: u8[] = t_root("nomemtotal")
+    t_put_str(root, "/proc/meminfo", "MemFree:         1000 kB\n")
+    assert(cg_host_mem(root) > 0)
+    t_rmtree(root)
+}

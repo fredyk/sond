@@ -1,0 +1,283 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// lib/any/strings.snd: string/byte manipulation helpers for C2/C3 layers.
+// All functions work on byte buffers addressed by i64 pointers.
+// No allocator in hosted mode: buffers are passed by address.
+
+// strlen(p) -> n
+//   Returns the number of bytes before the null terminator at address `p`.
+
+unsafe
+
+fn strlen(p: i64) -> i64 {
+    let mut n = 0
+    unsafe {
+        for *((p + n) as *u8) != 0 {
+            n = n + 1
+        }
+    }
+    n
+}
+
+// memcpy(dst, src, n)
+//   Copies `n` bytes from src to dst.
+fn memcpy(dst: i64, src: i64, n: i64) {
+    let mut i = 0
+    for i < n {
+        unsafe { *((dst + i) as *u8) = *((src + i) as *u8) }
+        i = i + 1
+    }
+}
+
+// memcmp(a, b, n) -> 0|!=0
+//   Compares n bytes at a and b. Returns 0 if equal, nonzero if different.
+fn memcmp(a: i64, b: i64, n: i64) -> i64 {
+    let mut i = 0
+    for i < n {
+        unsafe {
+            if *((a + i) as *u8) != *((b + i) as *u8) {
+                return 1
+            }
+        }
+        i = i + 1
+    }
+    0
+}
+
+// streq(a, b) -> 0|1
+//   Compares two null-terminated strings. Returns 1 if equal, 0 otherwise.
+fn streq(a: i64, b: i64) -> i64 {
+    let mut i = 0
+    for {
+        unsafe {
+            let ca = *((a + i) as *u8)
+            let cb = *((b + i) as *u8)
+        }
+        if ca == 0 && cb == 0 {
+            return 1
+        }
+        if ca != cb {
+            return 0
+        }
+        i = i + 1
+    }
+    0
+}
+
+// starts_with(p, prefix) -> 0|1
+//   Checks if the null-terminated string at p starts with the given prefix
+//   bytes (prefix must NOT contain a null terminator).
+fn starts_with(p: i64, prefix: i64) -> i64 {
+    let mut i = 0
+    for {
+        unsafe {
+            let cp = *((p + i) as *u8)
+            let cpr = *((prefix + i) as *u8)
+        }
+        if cpr == 0 {
+            return 1
+        }
+        if cp == 0 || cp != cpr {
+            return 0
+        }
+        i = i + 1
+    }
+    0
+}
+
+// itoa(n, buf) -> len
+//   Converts signed integer n to decimal ASCII string at buf, null-terminates.
+//   Returns the number of digit characters written (not counting the null).
+fn itoa(n: i64, out: u8[]) -> i64 {
+    let buf = out.ptr
+    let mut val = n
+    let mut len = 0
+    let mut tmp = 0
+    let mut tmp_len = 0
+
+    if val < 0 {
+        unsafe { *((buf + 0) as *u8) = 45 }
+        len = 1
+    }
+
+    if val == 0 {
+        unsafe {
+            *((buf + len) as *u8) = 48
+            *((buf + len + 1) as *u8) = 0
+        }
+        return 1
+    }
+
+    // Build digits in reverse order into a temp buffer. The digits are taken from the value AS IT
+    // STANDS, sign included: negating it first is what loses the most negative i64, whose absolute
+    // value does not fit in an i64 at all: `val = -val` left it negative, the loop never ran,
+    // and out came a lone "-" that reads like a number. A remainder of a negative number is
+    // negative here, so each digit is flipped as it comes.
+    //
+    // The `tmp_len < 20` guard makes the buffer bound explicit and machine-checked; it never fires
+    // in practice (an i64 has at most 19 decimal digits plus the sign), so the output is unchanged.
+    let mut digits: i64[20]
+    while val != 0 && tmp_len < 20 invariant { tmp_len <= 20 } {
+        let mut d = val % 10
+        if d < 0 {
+            d = 0 - d
+        }
+        digits[tmp_len] = d + 48
+        tmp_len = tmp_len + 1
+        val = val / 10
+    }
+
+    // Copy in reverse (digits were built backwards).
+    let mut j = 0
+    for j < tmp_len {
+        let src_idx = tmp_len - 1 - j
+        unsafe { *((buf + len + j) as *u8) = digits[src_idx] }
+        j = j + 1
+    }
+    len = len + tmp_len
+
+    unsafe { *((buf + len) as *u8) = 0 }
+    len
+}
+
+// atoi(p) -> n
+//   Parses a null-terminated decimal string at p into a signed integer.
+//   Handles leading '-' for negative numbers.
+fn atoi(p: i64) -> i64 {
+    let mut result = 0
+    let mut neg = 0
+    let mut i = 0
+
+    unsafe { let first = *((p + 0) as *u8) }
+    if first == 45 {
+        neg = 1
+        i = 1
+    }
+
+    // Stop at the first byte that is not a digit, terminator included. Skipping it and carrying
+    // on, which is what this did, reads "12a3" as 123 and "1 2" as 12: numbers that are not
+    // in the input, handed back with nothing to tell the caller they were made up.
+    for {
+        unsafe { let c = *((p + i) as *u8) }
+        if c < 48 {
+            break
+        }
+        if c > 57 {
+            break
+        }
+        result = result * 10 + (c - 48)
+        i = i + 1
+    }
+
+    if neg == 1 {
+        -result
+    } else {
+        result
+    }
+}
+
+// find_byte(p, n, c) -> idx|-1
+//   Searches for byte value c in the range [p, p+n). Returns the index of
+//   the first match, or -1 if not found.
+fn find_byte(p: i64, n: i64, c: i64) -> i64 {
+    let mut i = 0
+    for i < n {
+        unsafe {
+            if *((p + i) as *u8) == c {
+                return i
+            }
+        }
+        i = i + 1
+    }
+    -1
+}
+
+// ── Slice forms ─────────────────────────────────────────────────────────────────────────────
+// The same helpers over a `u8[]`, whose length the compiler checks every index against. None of
+// them reads past the end of the slice.
+
+// slice_cstr_len(s) -> n
+//   Bytes before the first NUL of `s`, or all of `s` when it holds none.
+fn slice_cstr_len(s: u8[]) -> i64 {
+    let mut n = 0
+    for n < s.len {
+        if s[n] == 0 {
+            break
+        }
+        n = n + 1
+    }
+    n
+}
+
+// slice_find_byte(s, c) -> idx|-1
+//   Index of the first byte equal to `c` in `s`, or -1.
+fn slice_find_byte(s: u8[], c: i64) -> i64 {
+    let mut i = 0
+    for i < s.len {
+        if s[i] == c {
+            return i
+        }
+        i = i + 1
+    }
+    -1
+}
+
+// slice_starts_with_str(s, prefix) -> 0|1
+//   1 if `s` begins with the bytes of `prefix`.
+fn slice_starts_with_str(s: u8[], prefix: string) -> i64 {
+    let mut i = 0
+    for {
+        unsafe { let c = *((prefix.utf8 + i) as *u8) }
+        if c == 0 {
+            break
+        }
+        if i >= s.len {
+            return 0
+        }
+        if s[i] != c {
+            return 0
+        }
+        i = i + 1
+    }
+    1
+}
+
+// slice_eq_str(s, text) -> 0|1
+//   1 if `s` holds exactly the bytes of `text`.
+fn slice_eq_str(s: u8[], text: string) -> i64 {
+    if strlen(text.utf8) != s.len {
+        return 0
+    }
+    slice_starts_with_str(s, text)
+}
+
+// slice_atoi(s) -> n
+//   `atoi` over a slice: an optional '-', then digits up to the first other byte or the end.
+fn slice_atoi(s: u8[]) -> i64 {
+    let mut result = 0
+    let mut neg = 0
+    let mut i = 0
+    if s.len > 0 {
+        if s[0] == 45 {
+            neg = 1
+            i = 1
+        }
+    }
+    for i >= 0 && i < s.len {
+        let c = s[i]
+        if c < 48 {
+            break
+        }
+        if c > 57 {
+            break
+        }
+        result = result * 10 + (c - 48)
+        i = i + 1
+    }
+    if neg == 1 {
+        -result
+    } else {
+        result
+    }
+}

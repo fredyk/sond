@@ -1,0 +1,34 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Tests for lib/any/text.snd: the bytes of a text, read through a checked view.
+
+include "any/text.snd"
+include "x86_64/linux/testing.snd"
+
+test "text_len counts the bytes before the terminator" {
+    assert_eq(text_len("hold"), 4)
+    assert_eq(text_len(""), 0)
+}
+
+test "text_view gives the bytes of a text, and its length is the text's" {
+    let v: u8[] = text_view("hold")
+    assert_eq(v.len, 4)
+    if v.len == 4 {
+        assert_eq(v[0], 104)
+        assert_eq(v[3], 100)
+    }
+}
+
+test "text_view of the empty text is empty" {
+    let v: u8[] = text_view("")
+    assert_eq(v.len, 0)
+}
+
+test "text_byte reads inside the text and gives 0 outside it" {
+    assert_eq(text_byte("ab", 0), 97)
+    assert_eq(text_byte("ab", 1), 98)
+    assert_eq(text_byte("ab", 2), 0)
+    assert_eq(text_byte("ab", 9), 0)
+    assert_eq(text_byte("ab", 0 - 1), 0)
+}

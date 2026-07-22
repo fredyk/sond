@@ -1,0 +1,47 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+//   sond test lib/x86_64/linux/bytesmap_test.snd
+include "x86_64/linux/bytesmap.snd"
+include "x86_64/linux/testing.snd"
+
+test "a new map is empty and answers the default" {
+    let m = bmap_new()
+    let d = bytes_from_str("none")
+    assert_eq(bmap_len(m), 0)
+    assert_eq(bmap_has(m, text_view("a")), 0)
+    assert_eq(bytes_eq(bmap_get(m, text_view("a"), d), d), 1)
+}
+
+test "set then get keeps each key's buffer" {
+    let m = bmap_new()
+    let d = bytes_new()
+    bmap_set(m, text_view("Host"), bytes_from_str("example.com"))
+    bmap_set(m, text_view("Accept"), bytes_from_str("*/*"))
+    assert_eq(bmap_len(m), 2)
+    assert_eq(bmap_has(m, text_view("Host")), 1)
+    assert_eq(bytes_eq(bmap_get(m, text_view("Host"), d), bytes_from_str("example.com")), 1)
+    assert_eq(bytes_eq(bmap_get(m, text_view("Accept"), d), bytes_from_str("*/*")), 1)
+}
+
+test "setting a key again replaces its buffer in place" {
+    let m = bmap_new()
+    let d = bytes_new()
+    bmap_set(m, text_view("k"), bytes_from_str("one"))
+    bmap_set(m, text_view("k"), bytes_from_str("two"))
+    assert_eq(bmap_len(m), 1)
+    assert_eq(bytes_eq(bmap_get(m, text_view("k"), d), bytes_from_str("two")), 1)
+}
+
+test "entries are walked in insertion order" {
+    let m = bmap_new()
+    let d = bytes_from_str("none")
+    bmap_set(m, text_view("b"), bytes_from_str("2"))
+    bmap_set(m, text_view("a"), bytes_from_str("1"))
+    assert_eq(bytes_equal(bmap_key_at(m, 0), text_view("b")), 1)
+    assert_eq(bytes_equal(bmap_key_at(m, 1), text_view("a")), 1)
+    assert_eq(bytes_eq(bmap_val_at(m, 1, d), bytes_from_str("1")), 1)
+    assert_eq(bytes_eq(bmap_val_at(m, 2, d), d), 1)
+    assert_eq(bytes_eq(bmap_val_at(m, 0 - 1, d), d), 1)
+    assert_eq(bytes_equal(bmap_key_at(m, 5), text_view("")), 1)
+}

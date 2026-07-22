@@ -1,0 +1,30 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Tests for lib/any/option.snd: one generic enum, a copy per payload type.
+
+include "any/option.snd"
+include "x86_64/linux/testing.snd"
+
+fn half(n: i64) -> Option<i64> {
+    if n % 2 == 0 { Some(n / 2) } else { None }
+}
+
+fn positive(b: bool) -> Option<bool> {
+    if b { Some(b) } else { None }
+}
+
+test "option: a present integer comes back, an absent one gives the fallback" {
+    assert_eq(option_or(half(8), 99), 4)
+    assert_eq(option_or(half(7), 99), 99)
+}
+
+test "option: the same enum holds a bool without a second declaration" {
+    assert_eq(option_is_some(positive(true)), 1)
+    assert_eq(option_is_some(positive(false)), 0)
+}
+
+test "option: is_some tells presence for each payload type" {
+    assert_eq(option_is_some(half(2)), 1)
+    assert_eq(option_is_some(half(3)), 0)
+}

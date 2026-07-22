@@ -1,0 +1,196 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Tests for the reusable http-server primitives. The client logic is inlined (not a helper)
+// so coverage is scoped to the http-server library itself, not to a test helper.
+//   sond test lib/x86_64/linux/http-server_test.snd
+
+include "x86_64/linux/http-server.snd"
+include "x86_64/linux/os.snd"
+include "x86_64/linux/testing.snd"
+
+// The first `n` bytes of `buf` as a buffer; empty when `n` is outside the view.
+fn bytes_prefix(buf: u8[], n: i64) -> *Bytes {
+    if n < 0 || n > buf.len {
+        return bytes_new()
+    }
+    bytes_from_raw(buf[0:n])
+}
+
+test "http_safe_path allows names and subdirs, rejects traversal and bad chars" {
+    let __s0_15: string = "index.html"
+    assert_eq(http_safe_path(bytes_from_cstr(__s0_15)), 1)
+    let __s1_17: string = "assets/logo.svg"
+    assert_eq(http_safe_path(bytes_from_cstr(__s1_17)), 1)
+    let __s2_19: string = "../etc/passwd"
+    assert_eq(http_safe_path(bytes_from_cstr(__s2_19)), 0)
+    let __s3_21: string = "x..y"
+    assert_eq(http_safe_path(bytes_from_cstr(__s3_21)), 0)
+    let __s4_23: string = "a b"
+    assert_eq(http_safe_path(bytes_from_cstr(__s4_23)), 0)
+    let __s5_25: string = ""
+    assert_eq(http_safe_path(bytes_from_cstr(__s5_25)), 0)
+}
+
+test "http_send_redirect writes a 301 with the Location header" {
+    // Self-contained: write the redirect into a pipe and read it back (no socket needed).
+    let fds: i32[2]
+    sys_pipe(fds)
+    let rfd = fds[0]
+    let wfd = fds[1]
+    let __lit0: string = "https://sondlang.org/"
+    http_send_redirect(wfd, __lit0)
+    close_fd(wfd)
+    let buf: u8[512]
+    let n = read_buf(rfd, buf, 512)
+    close_fd(rfd)
+    let resp = bytes_prefix(buf, n)
+    let __s6_42: string = "HTTP/1.1 301 Moved Permanently\r\nLocation: https://sondlang.org/"
+    let want = bytes_from_cstr(__s6_42)
+    assert_eq(bytes_eq(bytes_slice(resp, 0, bytes_len(want)), want), 1)
+}
+
+// The status line goes in as it is written, with no `.utf8` at the call site, and the bytes on
+// the wire are the same ones as before: the signature changed, the response did not.
+test "http_send_status takes the status line as text" {
+    let fds: i32[2]
+    sys_pipe(fds)
+    let rfd = fds[0]
+    let wfd = fds[1]
+
+    http_send_status(wfd, "404 Not Found")
+    close_fd(wfd)
+
+    let buf: u8[256]
+    let n = read_buf(rfd, buf, 256)
+    close_fd(rfd)
+
+    let want = bytes_from_str("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+    assert_eq(n, bytes_len(want))
+    assert_eq(bytes_eq(bytes_prefix(buf, n), want), 1)
+}
+
+// Integration: over a real loopback socket, http_serve_file streams a file as 200 (covering
+// http_file_size), and a missing file falls to http_send_status's 404.
+test "http_serve_file streams a 200 and 404s a missing file" {
+    let __s0_50: string = "__httptest.txt"
+    let fd = open_file_str(__s0_50, O_WRONLY | O_CREAT | O_TRUNC, 420)
+    let __s0_52: string = "hello sond\n"
+    write_buf(fd, text_view(__s0_52), 11)
+    close_fd(fd)
+
+    let sfd_port: i64[1]
+    let sfd = listen_loopback(0, 4, sfd_port)
+    assert(sfd >= 0)
+    let port = sfd_port[0]
+    let ip = 0x7f000001
+
+    let pid = sys_fork()
+    if pid == 0 {
+        // CLIENT (inlined): request 1 must be 200, request 2 (missing file) must not be.
+        let mut passed = 1
+        let mut r = 0
+        for r < 2 {
+            let cfd = sock(AF_INET, SOCK_STREAM, 0)
+            let ca: i64[2]
+            sockaddr_in_build(ca, ip, port)
+            if connect_sock(cfd, ca, 16) < 0 { os_exit(2) }
+            let __s7_73: string = "GET /x HTTP/1.1\r\n\r\n"
+            let rq = bytes_from_cstr(__s7_73)
+            write_buf(cfd, bytes_data(rq), bytes_len(rq))
+            let rbuf: u8[256]
+            let rn = read_buf(cfd, rbuf, 256)
+            close_fd(cfd)
+            let resp = bytes_prefix(rbuf, rn)
+            let __s8_80: string = "HTTP/1.1 200 OK"
+            let want = bytes_from_cstr(__s8_80)
+            let mut is200 = 1
+            let mut i = 0
+            for i < 15 {
+                if bytes_get(resp, i) != bytes_get(want, i) { is200 = 0 }
+                i = i + 1
+            }
+            // request 0 (r==0) expects 200; request 1 expects NOT 200 (a 404).
+            if r == 0 && is200 == 0 { passed = 0 }
+            if r == 1 && is200 == 1 { passed = 0 }
+            r = r + 1
+        }
+        if passed == 1 { os_exit(0) } else { os_exit(3) }
+    }
+    // SERVER: first request → serve the real file (200); second → a missing path (404).
+    let a1 = accept_within(sfd, 10000)
+    let rb1: u8[128]
+    read_buf(a1, rb1, 128)
+    let __lit1: string = "__httptest.txt"
+    let __lit2: string = "text/plain"
+    let __lit3: string = "no-store"
+    http_serve_file_cc(a1, bytes_from_cstr(__lit1), __lit2, __lit3)
+    http_finish(a1)
+
+    let a2 = accept_within(sfd, 10000)
+    let rb2: u8[128]
+    read_buf(a2, rb2, 128)
+    let __lit4: string = "__no_such_file__"
+    let __lit5: string = "text/plain"
+    http_serve_file(a2, bytes_from_cstr(__lit4), __lit5)
+    http_finish(a2)
+
+    close_fd(sfd)
+    let st: i64[1]
+    sys_wait4(pid, st, 0)
+    assert_eq(sys_exit_code(st[0]), 0)
+}
+
+// A directory opens fine and lseek even reports a size for it, but read() then returns -EISDIR:
+// the old code answered 200 with a Content-Length and zero bytes of body, and the peer read the
+// NEXT response as the missing body (a proxy turns that into an intermittent 502).
+test "http_serve_file 404s a directory instead of promising a body it cannot send" {
+    let fds: i32[2]
+    sys_pipe(fds)
+    let rfd = fds[0]
+    let wfd = fds[1]
+
+    http_serve_file(wfd, bytes_from_str("."), "text/plain")
+    close_fd(wfd)
+
+    let buf: u8[256]
+    let n = read_buf(rfd, buf, 256)
+    close_fd(rfd)
+
+    let want = bytes_from_str("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+    assert_eq(n, bytes_len(want))
+    assert_eq(bytes_eq(bytes_prefix(buf, n), want), 1)
+}
+
+// HEAD: byte for byte the headers a GET would send (Content-Length included, so it still states
+// the real size), and then nothing at all.
+test "http_head_file sends the GET headers and no body" {
+    let fd = open_file_str("__httptest.txt", O_WRONLY | O_CREAT | O_TRUNC, 420)
+    write_buf(fd, text_view("hello sond\n"), 11)
+    close_fd(fd)
+
+    let fds: i32[2]
+    sys_pipe(fds)
+    let rfd = fds[0]
+    let wfd = fds[1]
+
+    http_head_file(wfd, bytes_from_str("__httptest.txt"), "text/plain")
+    close_fd(wfd)
+
+    let buf: u8[256]
+    let n = read_buf(rfd, buf, 256)
+    close_fd(rfd)
+
+    let want = bytes_from_str("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 11\r\nConnection: keep-alive\r\n\r\n")
+    assert_eq(n, bytes_len(want))
+    assert_eq(bytes_eq(bytes_prefix(buf, n), want), 1)
+}
+
+test "http_safe_path accepts upper case, digits, dashes and underscores and refuses a long name" {
+    assert_eq(http_safe_path(bytes_from_str("A-Z_09/file.tar.gz")), 1)
+    let long = bytes_new()
+    for i in 0..300 {
+        bytes_push(long, 97)
+    }
+    assert_eq(http_safe_path(long), 0)
+}

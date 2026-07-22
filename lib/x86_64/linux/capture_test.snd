@@ -1,0 +1,121 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Tests for lib/x86_64/linux/capture.snd: fork + pipe + execve, with the child's stdout read
+// back into the caller's buffer.
+//
+// Every failure path is provoked for real (no descriptors left, no processes left) on this
+// process alone: the harness forks a child per test, so what is done here dies with the test.
+
+unsafe
+
+include "x86_64/linux/capture.snd"
+include "x86_64/linux/testing.snd"
+
+let ECHO_PATH: string = "/bin/echo"
+let SH_PATH: string = "/bin/sh"
+let MISSING_PATH: string = "/bin/no-such-program-4b1c"
+let DEVNULL: string = "/dev/null"
+
+let SYS_prlimit64 = 302
+let RLIMIT_NOFILE = 7
+let RLIMIT_NPROC = 6
+
+let mut buf: i64[64]         // 512 bytes
+let mut argv: i64[8]
+let mut lim: i64[2]
+let mut old: i64[2]
+
+let mut arg_hi: string = "hi"
+let mut arg_c: string = "-c"
+let mut arg_two: string = "echo outside >&2; echo inside"
+
+fn poison(n: i64) {
+    unsafe { for i in 0..n { *((buf + i) as *u8) = 0xbb } }
+}
+
+test "the child's stdout comes back byte for byte" {
+    argv[0] = ECHO_PATH.utf8
+    argv[1] = arg_hi.utf8
+    argv[2] = 0
+    poison(64)
+    assert_eq(run_capture(ECHO_PATH.utf8, argv, buf, 512), 3)
+    unsafe {
+        assert_eq(*(buf as *u8), 104)      // 'h'
+        assert_eq(*((buf + 1) as *u8), 105)  // 'i'
+        assert_eq(*((buf + 2) as *u8), 10)   // '\n'
+        // Nothing beyond what was read: the poison byte is still there.
+        assert_eq(*((buf + 3) as *u8), 0xbb)
+    }
+}
+
+test "what the child writes to stderr is not what it wrote to stdout" {
+    // The child's stderr goes to /dev/null on purpose: a command's status messages must not end
+    // up inside the bytes the caller is about to parse.
+    argv[0] = SH_PATH.utf8
+    argv[1] = arg_c.utf8
+    argv[2] = arg_two.utf8
+    argv[3] = 0
+    poison(64)
+    assert_eq(run_capture(SH_PATH.utf8, argv, buf, 512), 7)
+    let expected: string = "inside\n"
+    unsafe { for i in 0..7 { assert_eq(*((buf + i) as *u8), *((expected.utf8 + i) as *u8)) } }
+}
+
+test "a command that is not there captures nothing instead of leaking the shell's complaint" {
+    argv[0] = MISSING_PATH.utf8
+    argv[1] = 0
+    poison(64)
+    assert_eq(run_capture(MISSING_PATH.utf8, argv, buf, 512), 0)
+    unsafe { assert_eq(*(buf as *u8), 0xbb) }
+}
+
+test "output longer than the buffer stops at the buffer, and not one byte past it" {
+    // `buflen - total` reaches zero and the read loop has to end there. Writing on would corrupt
+    // whatever the caller keeps behind the buffer, which is the bug this file exists to prevent.
+    argv[0] = ECHO_PATH.utf8
+    argv[1] = arg_hi.utf8
+    argv[2] = 0
+    poison(64)
+    assert_eq(run_capture(ECHO_PATH.utf8, argv, buf, 2), 2)
+    unsafe { assert_eq(*((buf + 2) as *u8), 0xbb) }
+}
+
+test "with no descriptors left there is no pipe, and that is -1" {
+    // Not zero: zero is what a command that printed nothing returns, and the caller has to be
+    // able to tell "it said nothing" from "it never ran".
+    unsafe {
+        assert_eq(syscall(SYS_prlimit64, 0, RLIMIT_NOFILE, 0, old), 0)
+        lim[0] = 4
+        lim[1] = old[1]
+        assert_eq(syscall(SYS_prlimit64, 0, RLIMIT_NOFILE, lim, 0), 0)
+        // Take what few descriptors the new limit still allows, so the pipe has none.
+        for i in 0..4 { syscall(SYS_open, DEVNULL.utf8, 0, 0) }
+        argv[0] = ECHO_PATH.utf8
+        argv[1] = 0
+        let r = run_capture(ECHO_PATH.utf8, argv, buf, 512)
+        syscall(SYS_prlimit64, 0, RLIMIT_NOFILE, old, 0)
+    }
+    assert_eq(r, 0 - 1)
+}
+
+test "a fork that cannot happen closes the pipe it had already opened" {
+    // Both ends, or this leaks two descriptors per attempt: a caller retrying in a loop would run
+    // out of them and start failing at the pipe instead, which points at the wrong thing.
+    unsafe {
+        assert_eq(syscall(SYS_prlimit64, 0, RLIMIT_NPROC, 0, old), 0)
+        lim[0] = 1
+        lim[1] = old[1]
+        assert_eq(syscall(SYS_prlimit64, 0, RLIMIT_NPROC, lim, 0), 0)
+        argv[0] = ECHO_PATH.utf8
+        argv[1] = 0
+        let r = run_capture(ECHO_PATH.utf8, argv, buf, 512)
+        syscall(SYS_prlimit64, 0, RLIMIT_NPROC, old, 0)
+        assert_eq(r, 0 - 1)
+        // The descriptors are back: a pipe still fits.
+        let fds: i64[1]
+        assert(syscall(SYS_pipe, fds) >= 0)
+        close_fd(*(fds as *u32))
+        close_fd(*((fds + 4) as *u32))
+    }
+}

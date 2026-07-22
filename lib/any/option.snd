@@ -1,0 +1,24 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// RFC-0029: `Option<T>`, the value that may be absent, declared in the library as a generic enum.
+// A constructor takes its type from where the value goes: `let x: Option<i64> = Some(5)`, a
+// function that returns `Option<i64>`, or the payload it carries.
+
+pub enum Option<T> { Some(T), None }
+
+// The payload, or `fallback` when there is none.
+pub fn option_or<T>(o: Option<T>, fallback: T) -> T {
+    match o {
+        Some(v) => v,
+        None => fallback,
+    }
+}
+
+// 1 when there is a payload, else 0.
+pub fn option_is_some<T>(o: Option<T>) -> i64 {
+    match o {
+        Some(v) => 1,
+        None => 0,
+    }
+}

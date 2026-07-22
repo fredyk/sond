@@ -1,0 +1,53 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// lib/x86_64/linux/os.snd: typed wrappers for the kernel calls that otherwise typed modules
+// need (randomness, the kernel's name, the monotonic clock, exit). Each one checks its buffer
+// against the length of the view it is given, so the caller stays a normal file (RFC-0025).
+//
+// API: os_random(buf, n) -> n or -errno ; os_uname(u) -> 0 or -errno (u: at least 390 bytes,
+//      six 65-byte fields) ; os_monotonic_ms() -> milliseconds ; os_exit(code) ;
+//      os_read(f, buf, n) / os_write(f, buf, n) -> count or -errno.
+
+unsafe
+
+include "x86_64/linux/syscall-nums.snd"
+
+// Fills `buf[0:n]` with random bytes from the kernel. The count written, or -EINVAL when `n`
+// does not fit the view.
+pub fn os_random(buf: u8[], n: i64) -> i64 {
+    if n < 0 || n > buf.len { return 0 - 22 }
+    unsafe { syscall(SYS_getrandom, buf, n, 0) }
+}
+
+// The kernel's uname record into `u`: 0, or -EINVAL when `u` is shorter than the record.
+pub fn os_uname(u: u8[]) -> i64 {
+    if u.len < 390 { return 0 - 22 }
+    unsafe { syscall(SYS_uname, u) }
+}
+
+// Milliseconds on the monotonic clock, which an NTP step never moves.
+let mut os_ts: i64[2]
+pub fn os_monotonic_ms() -> i64 {
+    unsafe { syscall(SYS_clock_gettime, 1, os_ts) } // CLOCK_MONOTONIC
+    os_ts[0] * 1000 + os_ts[1] / 1000000
+}
+
+// Ends the process with `code`.
+pub fn os_exit(code: i64) {
+    unsafe { syscall(SYS_exit, code) }
+}
+
+// Reads up to `n` bytes from descriptor `f` into `buf[0:n]`: the count read, 0 at the end, or
+// -errno; -EINVAL when `n` does not fit the view.
+pub fn os_read(f: i64, buf: u8[], n: i64) -> i64 {
+    if n < 0 || n > buf.len { return 0 - 22 }
+    unsafe { syscall(SYS_read, f, buf, n) }
+}
+
+// Writes up to `n` bytes of `buf[0:n]` to descriptor `f`: the count written, or -errno;
+// -EINVAL when `n` does not fit the view.
+pub fn os_write(f: i64, buf: u8[], n: i64) -> i64 {
+    if n < 0 || n > buf.len { return 0 - 22 }
+    unsafe { syscall(SYS_write, f, buf, n) }
+}

@@ -1,0 +1,459 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Tests for lib/x86_64/linux/xdpudp.snd.
+//   sond test lib/x86_64/linux/xdpudp_test.snd
+//
+// Sending and receiving only touch the socket's rings and frames, which are memory, so the data
+// path is checked over an endpoint whose socket is heap memory laid out as the kernel lays out a
+// real one (see xdp_test.snd): a send must leave a correct frame on the transmit ring, and a frame
+// put on the receive ring must come out as the datagram it carries. Opening a real endpoint needs
+// CAP_NET_RAW, CAP_BPF and CAP_NET_ADMIN: without them it must fail with -errno and leave nothing
+// open, with them it must open and close cleanly. The suite passes both ways.
+//
+// Addresses are the documentation ranges and locally administered hardware addresses.
+
+unsafe
+
+include "x86_64/linux/xdpudp.snd"
+include "x86_64/linux/testing.snd"
+
+let LO: string = "lo"
+let ABSENT_IF: string = "nosuchif0"
+let HELLO: string = "hello"
+let ABC: string = "abc"
+let DEFG: string = "defg"
+let LONG_TEXT: string = "a datagram longer than the buffer it is read into"
+
+let OWN_MAC = 0x020000000001
+let OWN_IP = 0xC0000201          // 192.0.2.1
+let PEER_MAC = 0x020000000002
+let PEER_IP = 0xC6336407         // 198.51.100.7
+
+fn lowest_free_fd() -> i64 {
+    unsafe {
+        let fd = syscall(SYS_socket, 1, 2, 0)          // AF_UNIX, SOCK_DGRAM
+        syscall(SYS_close, fd)
+    }
+    fd
+}
+
+fn fd_state(fd: i64) -> i64 {
+    unsafe { syscall(SYS_fcntl, fd, 1, 0) }             // F_GETFD: -EBADF once closed
+}
+
+fn ring_get(at: i64) -> i64 {
+    unsafe { *(at as *u32) }
+}
+
+fn ring_set(at: i64, v: i64) {
+    unsafe { *(at as *u32) = v }
+}
+
+fn word_at(at: i64) -> i64 {
+    unsafe { *(at as *i64) }
+}
+
+fn put_word(at: i64, v: i64) {
+    unsafe { *(at as *i64) = v }
+}
+
+// One end of a connected datagram socket pair: the empty sends of a kick go to the other end.
+fn kick_target() -> i64 {
+    let sv: i64[1]
+    unsafe {
+        syscall(SYS_socketpair, 1, 2, 0, sv)
+        let a: i64 = *(sv as *i32)
+    }
+    a
+}
+
+// The rings and frames of a socket, in heap memory: producer at +0, consumer at +4, descriptors
+// from +16.
+fn fake_rings(x: *Xsk, frames: i64) {
+    let _m, m = heap_alloc_ret_addr(frames * XSK_FRAME)
+    let _t, t = heap_alloc_ret_addr(16 + frames * 16)
+    let _c, c = heap_alloc_ret_addr(16 + frames * 8)
+    let _r, r = heap_alloc_ret_addr(16 + frames * 16)
+    let _f, f = heap_alloc_ret_addr(16 + frames * 8)
+    x.umem = m.addr
+    x.frames = frames
+    x.tx_prod = t.addr
+    x.tx_cons = t.addr + 4
+    x.tx_desc = t.addr + 16
+    x.cq_prod = c.addr
+    x.cq_cons = c.addr + 4
+    x.cq_desc = c.addr + 16
+    x.rx_prod = r.addr
+    x.rx_cons = r.addr + 4
+    x.rx_desc = r.addr + 16
+    x.fq_prod = f.addr
+    x.fq_cons = f.addr + 4
+    x.fq_desc = f.addr + 16
+}
+
+// An endpoint over such a socket, set up as xu_open sets up a real one, with `fd` as the
+// socket's descriptor and no redirect.
+fn fake_endpoint(u: *XdpUdp, fd: i64) {
+    let _xs, xa = heap_alloc_ret_addr(256)
+    let x = xu_xsk_at(xa.addr)
+    fake_rings(x, XU_FRAMES)
+    x.fd = fd
+    x.zc = 0
+    xu_setup(u, x)
+    u.xsk = xa.addr
+    u.redir = 0
+    u.ifindex = 1
+    u.mac = OWN_MAC
+    u.ip = OWN_IP
+    u.port = 5353
+}
+
+fn peer() -> XuPeer {
+    XuPeer { mac: PEER_MAC, ip: PEER_IP, port: 4000 }
+}
+
+// Puts a datagram from PEER to the endpoint into frame `i`, after `headroom` bytes, on the
+// receive ring, as the kernel does.
+fn deliver(u: XdpUdp, i: i64, headroom: i64, payload: i64, n: i64) {
+    let x = xu_xsk_at(u.xsk)
+    let data = xsk_frame(x, i) + headroom
+    memcpy(data + 42, payload, n)
+    let p = UdpPath {
+        src_mac: PEER_MAC,
+        dst_mac: u.mac,
+        src_ip: PEER_IP,
+        dst_ip: u.ip,
+        src_port: 4000,
+        dst_port: u.port,
+    }
+    let mut len = 0
+    unsafe {
+        let g: u8[2048] = ptr_from_int(data)
+        len = udpframe_build(g, 2048 - headroom, p, n)
+    }
+    let prod = ring_get(x.rx_prod)
+    let d = x.rx_desc + (prod & (x.frames - 1)) * 16
+    put_word(d, i * 2048 + headroom)
+    ring_set(d + 8, len)
+    ring_set(x.rx_prod, prod + 1)
+}
+
+test "open refuses a port outside 1..65535 before it opens anything" {
+    let before = lowest_free_fd()
+    let u: XdpUdp
+    assert_eq(xu_open(u, LO.utf8, 0), -22)
+    assert_eq(xu_open(u, LO.utf8, 65536), -22)
+    assert_eq(xu_open(u, LO.utf8, -1), -22)
+    assert_eq(u.xsk, 0)
+    assert_eq(u.redir, 0)
+    assert_eq(lowest_free_fd(), before)
+}
+
+test "open on an interface that does not exist reports it" {
+    let before = lowest_free_fd()
+    let u: XdpUdp
+    assert_eq(xu_open(u, ABSENT_IF.utf8, 5353), -19)       // -ENODEV
+    assert_eq(u.xsk, 0)
+    assert_eq(xu_native(u), 0)
+    assert_eq(lowest_free_fd(), before)
+}
+
+test "open on loopback either works and closes, or fails with nothing left open" {
+    let before = lowest_free_fd()
+    let u: XdpUdp
+    let r = xu_open(u, LO.utf8, 5353)
+    if r == 0 {
+        assert(u.xsk != 0)
+        assert(u.redir != 0)
+        assert_eq(u.mac, 0)
+        assert_eq(u.ip, 0x7F000001)
+        assert_eq(u.port, 5353)
+        assert_eq(u.nfree, XU_FRAMES - XU_RX_FRAMES)
+        let n = xu_native(u)
+        assert(n >= 0 && n <= 2)
+        let buf: i64[4]
+        let from: XuPeer
+        assert_eq(xu_recv(u, buf, 32, from), -11)
+        assert_eq(xu_close(u), 0)
+    } else {
+        assert(r < 0)
+    }
+    assert_eq(u.xsk, 0)
+    assert_eq(u.redir, 0)
+    assert_eq(lowest_free_fd(), before)
+}
+
+test "setup lends the first frames to receive and keeps the rest to send" {
+    let u: XdpUdp
+    fake_endpoint(u, -1)
+    let x = xu_xsk_at(u.xsk)
+    assert_eq(ring_get(x.fq_prod), XU_RX_FRAMES)
+    assert_eq(word_at(x.fq_desc), 0)
+    assert_eq(word_at(x.fq_desc + (XU_RX_FRAMES - 1) * 8), (XU_RX_FRAMES - 1) * 2048)
+    assert_eq(u.nfree, XU_FRAMES - XU_RX_FRAMES)
+    assert_eq(word_at(u.free), XU_RX_FRAMES)
+    assert_eq(word_at(u.free + (u.nfree - 1) * 8), XU_FRAMES - 1)
+    assert_eq(u.pend, 0)
+}
+
+test "send checks its lengths before it touches the socket" {
+    let u: XdpUdp
+    fake_endpoint(u, -1)
+    let to = peer()
+    assert_eq(xu_send(u, HELLO.utf8, 0, to), -22)
+    assert_eq(xu_send(u, HELLO.utf8, -1, to), -22)
+    assert_eq(xu_send_parts(u, HELLO.utf8, 2, HELLO.utf8, -1, to), -22)
+    assert_eq(xu_send_parts(u, 0, 0, 0, 0, to), -22)
+    assert_eq(xu_send(u, HELLO.utf8, XU_MAX_PAYLOAD + 1, to), -90)
+    assert_eq(xu_send_parts(u, HELLO.utf8, 1000, HELLO.utf8, 473, to), -90)
+    assert_eq(xu_send_parts(u, HELLO.utf8, 1, HELLO.utf8, XU_MAX_PAYLOAD + 1, to), -90)
+    assert_eq(u.nfree, XU_FRAMES - XU_RX_FRAMES)
+    assert_eq(u.pend, 0)
+}
+
+test "a send leaves a whole frame on the transmit ring" {
+    let u: XdpUdp
+    fake_endpoint(u, -1)
+    let x = xu_xsk_at(u.xsk)
+    assert_eq(xu_send(u, HELLO.utf8, 5, peer()), 5)
+    assert_eq(u.nfree, XU_FRAMES - XU_RX_FRAMES - 1)
+    assert_eq(u.pend, 1)
+    assert_eq(ring_get(x.tx_prod), 1)
+    // The last free frame went out.
+    let frame = word_at(x.tx_desc) / 2048
+    assert_eq(frame, XU_FRAMES - 1)
+    assert_eq(ring_get(x.tx_desc + 8), 47)
+    let got: UdpPath
+    let mut n = 0
+    unsafe {
+        let g: u8[2048] = ptr_from_int(xsk_frame(x, frame))
+        n = udpframe_parse(g, 47, got)
+    }
+    assert_eq(n, 5)
+    assert_eq(got.src_mac, OWN_MAC)
+    assert_eq(got.dst_mac, PEER_MAC)
+    assert_eq(got.src_ip, OWN_IP)
+    assert_eq(got.dst_ip, PEER_IP)
+    assert_eq(got.src_port, 5353)
+    assert_eq(got.dst_port, 4000)
+    assert_eq(memcmp(xsk_frame(x, frame) + 42, HELLO.utf8, 5), 0)
+}
+
+test "a datagram in two parts is copied into one payload" {
+    let u: XdpUdp
+    fake_endpoint(u, -1)
+    let x = xu_xsk_at(u.xsk)
+    assert_eq(xu_send_parts(u, ABC.utf8, 3, DEFG.utf8, 4, peer()), 7)
+    let fr = xsk_frame(x, word_at(x.tx_desc) / 2048)
+    assert_eq(memcmp(fr + 42, ABC.utf8, 3), 0)
+    assert_eq(memcmp(fr + 45, DEFG.utf8, 4), 0)
+    assert_eq(ring_get(x.tx_desc + 8), 49)
+    // Either part may be empty.
+    assert_eq(xu_send_parts(u, 0, 0, DEFG.utf8, 4, peer()), 4)
+    assert_eq(xu_send_parts(u, ABC.utf8, 3, 0, 0, peer()), 3)
+}
+
+test "flush asks the kernel only when something is waiting" {
+    let u: XdpUdp
+    fake_endpoint(u, -1)
+    assert_eq(xu_flush(u), 0)                           // nothing waiting: no system call
+    assert_eq(xu_send(u, HELLO.utf8, 5, peer()), 5)
+    assert_eq(xu_flush(u), -9)                          // the kernel's answer for the descriptor
+    assert_eq(u.pend, 0)
+}
+
+test "every XU_KICK_EVERY sends the kernel is asked to send" {
+    let u: XdpUdp
+    let fd = kick_target()
+    fake_endpoint(u, fd)
+    for k in 0..XU_KICK_EVERY - 1 { assert_eq(xu_send(u, HELLO.utf8, 5, peer()), 5) }
+    assert_eq(u.pend, XU_KICK_EVERY - 1)
+    assert_eq(xu_send(u, HELLO.utf8, 5, peer()), 5)
+    assert_eq(u.pend, 0)
+}
+
+test "a kick that fails is the send's answer" {
+    let u: XdpUdp
+    fake_endpoint(u, -1)
+    for k in 0..XU_KICK_EVERY - 1 { assert_eq(xu_send(u, HELLO.utf8, 5, peer()), 5) }
+    assert_eq(xu_send(u, HELLO.utf8, 5, peer()), -9)
+}
+
+test "with every frame in flight a send says so, and finished frames come back" {
+    let u: XdpUdp
+    let fd = kick_target()
+    fake_endpoint(u, fd)
+    let x = xu_xsk_at(u.xsk)
+    let free = XU_FRAMES - XU_RX_FRAMES
+    for k in 0..free { assert_eq(xu_send(u, HELLO.utf8, 5, peer()), 5) }
+    assert_eq(u.nfree, 0)
+    assert_eq(xu_send(u, HELLO.utf8, 5, peer()), -11)
+    // The kernel finishes two frames: their addresses come back on the completion ring.
+    put_word(x.cq_desc, (XU_FRAMES - 1) * 2048)
+    put_word(x.cq_desc + 8, (XU_FRAMES - 2) * 2048)
+    ring_set(x.cq_prod, 2)
+    assert_eq(xu_send(u, HELLO.utf8, 5, peer()), 5)
+    assert_eq(u.nfree, 1)
+    assert_eq(ring_get(x.cq_cons), 2)
+}
+
+test "a full transmit ring gives the frame back and asks to try again" {
+    let u: XdpUdp
+    fake_endpoint(u, -1)
+    let x = xu_xsk_at(u.xsk)
+    ring_set(x.tx_prod, XU_FRAMES)                      // the kernel has not taken any
+    assert_eq(xu_send(u, HELLO.utf8, 5, peer()), -11)
+    assert_eq(u.nfree, XU_FRAMES - XU_RX_FRAMES)
+    assert_eq(u.pend, 0)
+}
+
+test "recv returns the payload and the sender, and gives the frame back" {
+    let u: XdpUdp
+    fake_endpoint(u, -1)
+    let x = xu_xsk_at(u.xsk)
+    let fill = ring_get(x.fq_prod)
+    deliver(u, 3, 256, HELLO.utf8, 5)
+    let buf: i64[4]
+    let from: XuPeer
+    assert_eq(xu_recv(u, buf, 32, from), 5)
+    assert_eq(memcmp(buf, HELLO.utf8, 5), 0)
+    assert_eq(from.mac, PEER_MAC)
+    assert_eq(from.ip, PEER_IP)
+    assert_eq(from.port, 4000)
+    assert_eq(ring_get(x.fq_prod), fill + 1)
+    assert_eq(word_at(x.fq_desc + (fill & (XU_FRAMES - 1)) * 8), 3 * 2048)
+    // Nothing more.
+    assert_eq(xu_recv(u, buf, 32, from), -11)
+}
+
+test "the sender of a datagram is where the answer goes, with no lookup" {
+    let u: XdpUdp
+    fake_endpoint(u, -1)
+    let x = xu_xsk_at(u.xsk)
+    deliver(u, 0, 0, ABC.utf8, 3)
+    let buf: i64[4]
+    let from: XuPeer
+    assert_eq(xu_recv(u, buf, 32, from), 3)
+    assert_eq(xu_send(u, buf, 3, from), 3)
+    let got: UdpPath
+    let mut n = 0
+    unsafe {
+        let g: u8[2048] = ptr_from_int(xsk_frame(x, word_at(x.tx_desc) / 2048))
+        n = udpframe_parse(g, 45, got)
+    }
+    assert_eq(n, 3)
+    assert_eq(got.dst_mac, PEER_MAC)
+    assert_eq(got.dst_ip, PEER_IP)
+    assert_eq(got.dst_port, 4000)
+}
+
+test "recv skips frames that are not datagrams and gives them back" {
+    let u: XdpUdp
+    fake_endpoint(u, -1)
+    let x = xu_xsk_at(u.xsk)
+    let fill = ring_get(x.fq_prod)
+    deliver(u, 1, 0, HELLO.utf8, 5)
+    unsafe { *((xsk_frame(x, 1) + 12) as *u8) = 0x86 }   // now an IPv6 EtherType
+    deliver(u, 2, 0, ABC.utf8, 3)
+    let buf: i64[4]
+    let from: XuPeer
+    assert_eq(xu_recv(u, buf, 32, from), 3)
+    assert_eq(memcmp(buf, ABC.utf8, 3), 0)
+    assert_eq(ring_get(x.fq_prod), fill + 2)
+}
+
+test "recv drops a datagram that does not fit the buffer" {
+    let u: XdpUdp
+    fake_endpoint(u, -1)
+    let x = xu_xsk_at(u.xsk)
+    let fill = ring_get(x.fq_prod)
+    deliver(u, 4, 0, LONG_TEXT.utf8, 49)
+    let buf: i64[4]
+    let from: XuPeer
+    assert_eq(xu_recv(u, buf, 32, from), -90)
+    assert_eq(ring_get(x.fq_prod), fill + 1)
+    assert_eq(xu_recv(u, buf, 32, from), -11)
+}
+
+test "a loopback peer needs no route and no hardware address" {
+    let u: XdpUdp
+    fake_endpoint(u, -1)
+    u.mac = 0
+    let p: XuPeer
+    p.mac = 99
+    assert_eq(xu_peer(u, p, 0x7F000001, 7000), 0)
+    assert_eq(p.mac, 0)
+    assert_eq(p.ip, 0x7F000001)
+    assert_eq(p.port, 7000)
+}
+
+test "a peer routed through another interface is no route on this one" {
+    let u: XdpUdp
+    fake_endpoint(u, -1)
+    u.ifindex = -5                                      // no interface has this index
+    let p: XuPeer
+    assert_eq(xu_peer(u, p, 0xC0000263, 7000), -101)
+    assert_eq(xu_peer(u, p, 0x7F000001, 7000), -101)    // with a hardware address of its own
+    assert_eq(p.ip, 0x7F000001)
+}
+
+test "a peer routed through this interface is resolved or reported unanswered" {
+    // Only where the machine has a route for a documentation address (a default route).
+    let dev: i64[2]
+    let hop = route_next_hop(0xC0000263, dev)
+    if hop != 0 {
+        let u: XdpUdp
+        fake_endpoint(u, -1)
+        u.ifindex = if_index(dev)
+        let p: XuPeer
+        u.mac = 0
+        assert_eq(xu_peer(u, p, 0xC0000263, 7000), 0)  // a loopback-like device: no address
+        assert_eq(p.mac, 0)
+        u.mac = OWN_MAC
+        let r = xu_peer(u, p, 0xC0000263, 7000)
+        assert(r == 0 || r == -113)
+        if r == 0 { assert(p.mac != 0) }
+    }
+}
+
+test "how the socket ended up is read from the socket and the hook" {
+    let u: XdpUdp
+    fake_endpoint(u, -1)
+    let _rs, ra = heap_alloc_ret_addr(32)
+    let rd = xu_redir_at(ra.addr)
+    u.redir = ra.addr
+    rd.mode = BPF_XDP_SKB_MODE
+    assert_eq(xu_native(u), 0)
+    rd.mode = BPF_XDP_DRV_MODE
+    assert_eq(xu_native(u), 1)
+    let x = xu_xsk_at(u.xsk)
+    x.zc = 1
+    assert_eq(xu_native(u), 2)
+}
+
+test "close closes the socket and the redirect and forgets both" {
+    let u: XdpUdp
+    fake_endpoint(u, -1)
+    let x = xu_xsk_at(u.xsk)
+    unsafe {
+        // Close unmaps the frame memory: give it memory of its own to unmap.
+        let mem = syscall(SYS_mmap, 0, XU_FRAMES * 2048, 3, 0x22, -1, 0)
+        let s = syscall(SYS_socket, 1, 2, 0)
+        let m = syscall(SYS_socket, 1, 2, 0)
+    }
+    x.umem = mem
+    x.fd = s
+    let _rs, ra = heap_alloc_ret_addr(32)
+    let rd = xu_redir_at(ra.addr)
+    rd.map = m
+    rd.prog = -1
+    rd.link = -1
+    u.redir = ra.addr
+    assert_eq(xu_close(u), 0)
+    assert_eq(fd_state(s), -9)
+    assert_eq(fd_state(m), -9)
+    assert_eq(u.xsk, 0)
+    assert_eq(u.redir, 0)
+    assert_eq(xu_close(u), 0)
+}

@@ -1,0 +1,135 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Tests for serial.snd: the termios builder for a raw 9600 8N1 line.
+// The struct byte layout is the kernel `struct termios` (asm-generic, NCCS=19,
+// 36 bytes) consumed by the TCSETS ioctl, so we assert it byte-for-byte.
+//   sond test lib/x86_64/linux/serial_test.snd
+
+unsafe
+
+include "x86_64/linux/serial.snd"
+include "x86_64/linux/testing.snd"
+
+// ioctls to allocate a pseudo-terminal pair, so the wrappers can be exercised
+// end-to-end against a real tty without any hardware attached.
+let TIOCSPTLCK = 0x40045431   // unlock the slave
+let TIOCGPTN = 0x80045430     // fetch the slave's number
+
+let mut t: i64[8]     // 64 bytes, holds the 36-byte struct termios
+let mut ptspath: i64[8]
+let mut txbuf: i64[2]
+let mut rxbuf: i64[2]
+
+// Write the decimal form of n into buf, NUL-terminated; return the digit count.
+fn utoa(buf: i64, n: i64) -> i64 {
+    unsafe {
+        if n == 0 { *(buf as *u8) = 0x30; *((buf + 1) as *u8) = 0; return 1 }
+        let mut d = 0
+        let mut tmp = n
+        for tmp > 0 { d = d + 1; tmp = tmp / 10 }
+        let mut i = d
+        let mut v = n
+        for i > 0 { i = i - 1; *((buf + i) as *u8) = 0x30 + (v % 10); v = v / 10 }
+        *((buf + d) as *u8) = 0
+    }
+    d
+}
+
+fn peek32le(a: i64) -> i64 {
+    unsafe { *(a as *u8) | (*((a + 1) as *u8) << 8) | (*((a + 2) as *u8) << 16) | (*((a + 3) as *u8) << 24) }
+}
+
+test "serial: termios_raw clears iflag/oflag/lflag" {
+    let mut i = 0
+    unsafe {
+        for i < 64 { *((t + i) as *u8) = 0xAA; i = i + 1 }   // poison first
+        termios_raw(t, B9600, 0, 20)
+        assert_eq(peek32le(t + 0), 0)     // c_iflag: no ICRNL/IXON/...
+        assert_eq(peek32le(t + 4), 0)     // c_oflag: no OPOST
+        assert_eq(peek32le(t + 12), 0)    // c_lflag: no ICANON/ECHO/ISIG
+        assert_eq(*((t + 16) as *u8), 0)       // c_line
+    }
+}
+
+test "serial: termios_raw sets cflag to B9600|CS8|CREAD|CLOCAL" {
+    unsafe { termios_raw(t, B9600, 0, 20) }
+    // 0x0d | 0x30 | 0x80 | 0x800 = 0x08BD
+    unsafe { assert_eq(peek32le(t + 8), 0x08BD) }
+}
+
+test "serial: termios_raw honours a different baud" {
+    unsafe { termios_raw(t, B115200, 1, 0) }
+    // 0x1002 | 0x30 | 0x80 | 0x800 = 0x18B2
+    unsafe { assert_eq(peek32le(t + 8), B115200 | 0x30 | 0x80 | 0x800) }
+}
+
+test "serial: termios_raw writes VMIN/VTIME in c_cc" {
+    termios_raw(t, B9600, 0, 20)
+    // c_cc starts at offset 17; VTIME index 5, VMIN index 6.
+    unsafe {
+        assert_eq(*((t + 17 + 5) as *u8), 20)  // VTIME
+        assert_eq(*((t + 17 + 6) as *u8), 0)   // VMIN
+        termios_raw(t, B9600, 1, 0)
+        assert_eq(*((t + 17 + 5) as *u8), 0)
+        assert_eq(*((t + 17 + 6) as *u8), 1)
+    }
+}
+
+test "serial: utoa renders small integers" {
+    assert_eq(utoa(ptspath, 0), 1)
+    unsafe {
+        assert_eq(*((ptspath + 0) as *u8), 0x30)   // '0'
+        assert_eq(utoa(ptspath, 12), 2)
+        assert_eq(*((ptspath + 0) as *u8), 0x31)   // '1'
+        assert_eq(*((ptspath + 1) as *u8), 0x32)   // '2'
+    }
+}
+
+// Integration: allocate a real pty pair, configure the slave as a raw 9600 8N1
+// line (the kernel must accept our struct termios), and round-trip bytes. This
+// exercises serial_open/config/flush/read/write/close without any hardware.
+test "serial: open+config+write+read round-trip over a pty" {
+    let __s0_82: string = "/dev/ptmx"
+    let master = serial_open_str(__s0_82)
+    assert(master >= 0)
+
+    let lock: i64[1]
+    unsafe {
+        *(lock as *u32) = 0
+        assert_eq(syscall(SYS_ioctl, master, TIOCSPTLCK, lock), 0)  // unlock slave
+
+        let np: i64[1]
+        *(np as *u32) = 0
+        assert_eq(syscall(SYS_ioctl, master, TIOCGPTN, np), 0)
+        let n = *(np as *u32)
+
+        // Build "/dev/pts/<n>"
+        let mut i = 0
+        let dev_text: string = "/dev/pts/"
+        let dev = dev_text.utf8
+        for i < 9 { *((ptspath + i) as *u8) = dev[i]; i = i + 1 }
+    }
+    unsafe { utoa(ptspath + 9, n) }
+
+    let slave = serial_open(ptspath)
+    assert(slave >= 0)
+
+    // The kernel accepts our termios iff TCSETS returns 0: validates the layout.
+    assert_eq(serial_config(slave, B9600, 0, 5), 0)
+    serial_flush(slave)
+
+    // Host writes on the master end; the configured slave reads it back.
+    unsafe {
+        *((txbuf + 0) as *u8) = 0x41   // 'A'
+        *((txbuf + 1) as *u8) = 0x5A   // 'Z'
+        assert_eq(serial_write(master, txbuf, 2), 2)
+        let r = serial_read(slave, rxbuf, 8)
+        assert_eq(r, 2)
+        assert_eq(*((rxbuf + 0) as *u8), 0x41)
+        assert_eq(*((rxbuf + 1) as *u8), 0x5A)
+    }
+
+    assert_eq(serial_close(slave), 0)
+    assert_eq(serial_close(master), 0)
+}

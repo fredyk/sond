@@ -1,0 +1,92 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// A growable array of one element type over the arena allocator, the collection a compiler lives
+// on (token lists, work stacks, symbol slots). A `Vec` is a `*Vec<T>` handle to a header of a
+// typed buffer and its length; the handle stays valid across growth. Every access is checked
+// against the buffer (RFC-0029).
+
+unsafe
+
+include "x86_64/linux/heap.snd"
+
+// `data` holds the elements (its length is the capacity); `len` is the number in use.
+pub struct Vec<T> { data: T[], len: i64 }
+
+// A zeroed buffer of `n` elements of T. The allocator counts bytes; the slice must count elements.
+fn vec_buffer<T>(n: i64) -> T[] {
+    let raw, at = heap_alloc_ret_addr(n * size_of<T>())
+    unsafe { let d: T[] = ptr_from_int(at.addr, n) }
+    d
+}
+
+pub fn vec_new<T>() -> *Vec<T> {
+    let h: *Vec<T> = heap_alloc(24) as *Vec<T>
+    let d: T[] = vec_buffer(8)                          // capacity 8 elements
+    h.data = d
+    h.len = 0
+    h
+}
+
+pub fn vec_len<T>(v: Vec<T>) -> i64 {
+    v.len
+}
+
+// The element at index `i`, or a zero element when `i` is outside the elements in use.
+pub fn vec_get<T>(v: Vec<T>, i: i64) -> T {
+    let d = v.data
+    if i >= 0 && i < d.len && i < v.len { return d[i] }
+    let z: T
+    z
+}
+
+// Overwrites the element at index `i`. Nothing is written when `i` is outside the elements in use.
+pub fn vec_set<T>(v: Vec<T>, i: i64, x: T) {
+    let d = v.data
+    if i >= 0 && i < d.len && i < v.len { d[i] = x }
+}
+
+pub fn vec_push<T>(v: *Vec<T>, x: T) {
+    if v.len >= v.data.len {
+        let od = v.data
+        let nd: T[] = vec_buffer(od.len * 2)
+        for i in 0..v.len {
+            if i < nd.len && i < od.len { nd[i] = od[i] }
+        }
+        v.data = nd
+    }
+    let d = v.data
+    let n = v.len
+    if n >= 0 && n < d.len { d[n] = x }
+    v.len = n + 1
+}
+
+// Removes and returns the last element. The caller must ensure the vec is non-empty
+// (`vec_len(v) > 0`); popping an empty vec returns a zero element.
+pub fn vec_pop<T>(v: *Vec<T>) -> T {
+    let d = v.data
+    let n = v.len
+    if n <= 0 || n > d.len {
+        // The zero element exists only on this path: for a `*S` element it is a fresh allocation,
+        // which the caller owns.
+        let z: T
+        return z
+    }
+    v.len = n - 1
+    d[n - 1]
+}
+
+// Removes the element at index `i`, shifting every later element one slot to the left, so the
+// order of the remaining elements is preserved (unlike a tombstone/swap-remove). `i` must be a
+// valid index (`0 <= i < vec_len(v)`).
+pub fn vec_remove<T>(v: *Vec<T>, i: i64) {
+    let d = v.data
+    let n = v.len
+    if i < 0 || i >= n || n > d.len { return }
+    let mut j = i
+    for j < n - 1 {
+        if j + 1 < d.len { d[j] = d[j + 1] }
+        j = j + 1
+    }
+    v.len = n - 1
+}

@@ -1,0 +1,36 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// The structured join must actually wait for a thread, even one that exits in a
+// few instructions. A worker sets a shared flag; the spawn and its join live in
+// a helper, so by the time the helper returns the thread has been joined and the
+// flag is set. main reads it and must see the written value, not the initial 0.
+// A join that did not wait would race here and usually read 0. Run it in a loop
+// to expose any timing race (the bug this guards was invisible in a single slow
+// traced run but reproduced on two real cores).
+
+unsafe
+
+include "x86_64/linux/fd.snd"
+
+fn setter(flag: i64) -> i64 {
+    unsafe { *(flag as *i64) = 12345 }
+    0
+}
+
+fn main() -> i64 {
+    let f: i64[1]
+    f[0] = 0
+    let spawn_and_join = fn(flag: i64) -> i64 {
+        spawn setter(flag)
+        0
+    }
+    spawn_and_join(f)
+    if f[0] == 12345 {
+        write(fd_stdout(), "OK join waited\n")
+        0
+    } else {
+        write(fd_stdout(), "FAIL join did not wait\n")
+        1
+    }
+}

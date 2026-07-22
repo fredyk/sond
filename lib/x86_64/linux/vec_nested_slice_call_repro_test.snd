@@ -1,0 +1,47 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+include "x86_64/linux/vec.snd"
+include "x86_64/linux/testing.snd"
+
+// The index is a field of the vec, read in the call's argument list.
+
+
+
+test "a field read as an index, in a test body" {
+    let v: *Vec<i64> = vec_new<i64>()
+    vec_push(v, 10)
+    vec_push(v, 20)
+    assert_eq(vec_get(v, v.len - 1), 20)
+}
+
+test "a field read as an index, in a function" {
+    let v: *Vec<i64> = vec_new<i64>()
+    vec_push(v, 10)
+    vec_push(v, 20)
+    let last_field_index = fn(v: *Vec<i64>) -> i64 {
+        vec_get(v, v.len - 1)
+    }
+    assert_eq(last_field_index(v), 20)
+}
+
+test "the index taken from a local" {
+    let v: *Vec<i64> = vec_new<i64>()
+    vec_push(v, 10)
+    vec_push(v, 20)
+    let last_local_index = fn(v: *Vec<i64>) -> i64 {
+        let n = v.len
+        vec_get(v, n - 1)
+    }
+    assert_eq(last_local_index(v), 20)
+}
+
+test "the field itself as the index" {
+    let v: *Vec<i64> = vec_new<i64>()
+    vec_push(v, 10)
+    vec_push(v, 20)
+    let at_len = fn(v: *Vec<i64>) -> i64 {
+        vec_get(v, v.len)
+    }
+    assert_eq(at_len(v), 0)
+}

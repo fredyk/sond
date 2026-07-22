@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+// Runs /bin/true via lib/x86_64/linux (fork+execve+wait4). The program's exit code = 0.
+include "../../../lib/x86_64/linux/syscall-nums.snd"
+include "../../../lib/x86_64/linux/io.snd"
+include "../../../lib/x86_64/linux/proc.snd"
+fn main() -> i64 {
+    let path: string = "/bin/true"
+    let argv: i64[2]
+    argv[0] = path.utf8
+    argv[1] = 0
+    run(path.utf8, argv)
+}

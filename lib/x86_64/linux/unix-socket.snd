@@ -1,0 +1,151 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// lib/x86_64/linux/unix-socket.snd: a client stream socket to a unix socket path (the Docker
+// engine's /var/run/docker.sock), and a client to an IPv4 TCP peer. lib/x86_64/linux/net.snd
+// has only the server and raw wrappers, and its descriptors are integers; this file hands out
+// `fd` values, the only type that a later read or write through this library can take.
+//
+// API:
+//   unix_sockaddr_len(path) -> addrlen | -ENAMETOOLONG
+//   unix_sockaddr_fill(sa, path)                           (sa: u8[110])
+//   unix_connect(path) -> fd | fd carrying -errno
+//   unix_connect_u8(path, n) -> fd | fd carrying -errno   (path as a u8[] slice)
+//   tcp_connect_ipv4(ip, port) -> fd | fd carrying -errno   (ip as a big-endian u32)
+//   unix_send_all(f, buf, n) -> 0 | -errno                 (whole buffer, MSG_NOSIGNAL)
+//   unix_recv(f, buf, n) -> bytes | 0 at end of stream | -errno
+//   unix_close(f)
+//
+// A failed call carries -errno in its descriptor: check it with fd_is_valid before use.
+// Every syscall boundary is marked with int_from_fd / int_from_ptr, the only two bridges.
+
+unsafe
+
+include "x86_64/linux/syscall-nums.snd"
+
+let UDS_AF_UNIX = 1
+let UDS_AF_INET = 2
+let UDS_SOCK_STREAM = 1
+let UDS_MSG_NOSIGNAL = 16384
+let UDS_SUN_PATH_MAX = 107
+let UDS_ENAMETOOLONG = 36
+let UDS_EINTR = 4
+
+// The length the kernel is given for the sockaddr_un of `path`: 2 + the path + its NUL, or
+// -ENAMETOOLONG when the path does not fit sun_path. Writes nothing.
+pub fn unix_sockaddr_len(path: string) -> i64 {
+    let n = unix_path_len(path)
+    if n > UDS_SUN_PATH_MAX { return 0 - UDS_ENAMETOOLONG }
+    2 + n + 1
+}
+
+// Writes the sockaddr_un for `path` into `sa` (110 bytes). Call unix_sockaddr_len first: a path
+// that does not fit is not written.
+pub fn unix_sockaddr_fill(sa: u8[110], path: string) {
+    let p = path.utf8
+    let n = unix_path_len(path)
+    sa[0] = UDS_AF_UNIX
+    sa[1] = 0
+    for i in 0..108 {
+        if i < n {
+            unsafe { sa[2 + i] = *((p + i) as *u8) }
+        } else if i == n {
+            sa[2 + i] = 0
+        }
+    }
+}
+
+fn unix_path_len(path: string) -> i64 {
+    let p = path.utf8
+    let mut n = 0
+    unsafe { for *((p + n) as *u8) != 0 { n = n + 1 } }
+    n
+}
+
+// The socket and connect of an address already in `addr` (`addrlen` bytes), for family `family`.
+// Returns the connected descriptor, or -errno. Nothing else leaves this call.
+fn unix_socket_connect(addr: u8[], addrlen: i64, family: i64) -> i64 {
+    unsafe {
+        let s = syscall(SYS_socket, family, UDS_SOCK_STREAM, 0)
+        if s < 0 { return s }
+        let r = syscall(SYS_connect, s, addr, addrlen)
+    }
+    if r < 0 {
+        unsafe { syscall(SYS_close, s) }
+        return r
+    }
+    s
+}
+
+// A connected stream socket to the unix socket at `path`, or the errno as an invalid descriptor.
+pub fn unix_connect(path: string) -> fd {
+    let salen = unix_sockaddr_len(path)
+    if salen < 0 { return fd_from_int(salen) }
+    let sa: u8[110]
+    unix_sockaddr_fill(sa, path)
+    fd_from_int(unix_socket_connect(sa, salen, UDS_AF_UNIX))
+}
+
+// A connected stream socket to the unix socket whose path is the first `n` bytes of `path` (a
+// u8[] slice, not NUL-terminated), or the errno as an invalid descriptor. A path that does not fit
+// sun_path is -ENAMETOOLONG and nothing is connected.
+pub fn unix_connect_u8(path: u8[], n: i64) -> fd {
+    if n > UDS_SUN_PATH_MAX { return fd_from_int(0 - UDS_ENAMETOOLONG) }
+    let sa: u8[110]
+    sa[0] = UDS_AF_UNIX
+    sa[1] = 0
+    for i in 0..108 {
+        if i == n { sa[2 + i] = 0 }
+    }
+    for i in 0..path.len {
+        if i < n && i < UDS_SUN_PATH_MAX { sa[2 + i] = path[i] }
+    }
+    fd_from_int(unix_socket_connect(sa, 2 + n + 1, UDS_AF_UNIX))
+}
+
+// A connected stream socket to the IPv4 peer `ip` (a big-endian u32, 0x7f000001 is loopback) on
+// `port`, or the errno as an invalid descriptor.
+pub fn tcp_connect_ipv4(ip: i64, port: i64) -> fd {
+    let sa: u8[16]
+    sa[0] = UDS_AF_INET
+    sa[1] = 0
+    sa[2] = (port >> 8) & 255
+    sa[3] = port & 255
+    sa[4] = (ip >> 24) & 255
+    sa[5] = (ip >> 16) & 255
+    sa[6] = (ip >> 8) & 255
+    sa[7] = ip & 255
+    fd_from_int(unix_socket_connect(sa, 16, UDS_AF_INET))
+}
+
+// Sends all `n` bytes of `buf`, looping over short writes. Returns 0, or -errno. A peer that has
+// gone away is an error return, not a SIGPIPE that kills the process.
+pub fn unix_send_all(f: fd, buf: u8[], n: i64) -> i64 {
+    if n < 0 || n > buf.len { return 0 - 22 }
+    let mut done = 0
+    for done < n {
+        let rest = buf[done:n]
+        unsafe { let w = syscall(SYS_sendto, int_from_fd(f), rest, n - done, UDS_MSG_NOSIGNAL, 0, 0) }
+        if w == 0 - UDS_EINTR { continue }
+        if w < 0 { return w }
+        done = done + w
+    }
+    0
+}
+
+// Reads up to `n` bytes into `buf`. Returns the count, 0 at the end of the stream, or -errno.
+pub fn unix_recv(f: fd, buf: u8[], n: i64) -> i64 {
+    if n < 0 || n > buf.len { return 0 - 22 }
+    unsafe { let mut r = syscall(SYS_read, int_from_fd(f), buf, n) }
+    for r == 0 - UDS_EINTR {
+        unsafe { r = syscall(SYS_read, int_from_fd(f), buf, n) }
+    }
+    r
+}
+
+// Closes the descriptor. A descriptor that is not valid is left alone.
+pub fn unix_close(f: fd) {
+    if fd_is_valid(f) {
+        unsafe { syscall(SYS_close, int_from_fd(f)) }
+    }
+}

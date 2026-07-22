@@ -1,0 +1,248 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// A hosted ARENA (bump) allocator over anonymous mmap, the foundation the dynamic parts of
+// the standard library (growable buffers, strings, collections) build on, since the hosted
+// target has no `alloc` builtin (that one is UEFI-only).
+//
+// The arena state is PER THREAD. It lives in a control block of 256 bytes, reached through the
+// arena register (`arena_tcb()`, the reserved %r15), not a shared global. Two threads that both
+// allocate therefore never race on the bump pointer: each has its own block. main and every
+// spawned thread seed the register with their own control block at entry.
+//
+// Free lists (RFC-0026). A block given back with `heap_free` (what the
+// compiler writes for `free(p)`) waits in a list per SIZE CLASS of the thread that frees it, and
+// `heap_alloc` takes the last block freed in its class, zeroed, before it advances the bump pointer.
+// Up to 256 bytes a request rounds up to a multiple of 16; past that, to a power of two, up to 2 MiB:
+// 29 classes. Every request of a class takes the whole class from the bump pointer, so any block in
+// a list serves any request of its class. The size is known at the free (the compiler passes the
+// size of the type the pointer points at), so a block carries no header; while it waits, its first
+// word links it to the next block of the list. A request past 2 MiB has no class: it is bumped
+// rounded up to 8 and a free of it keeps nothing (its memory returns with `heap_release` or at exit).
+//
+// Typed memory. `heap_alloc` hands out a `u8[]`: a slice that carries its length, so every index
+// is checked against it. A raw address exists in exactly two places here, both at the kernel
+// boundary: the arena register and the mmap result. Each is bridged once, with `ptr_from_int`,
+// and nothing else in the library turns an integer into memory.
+//
+// Word access. A buffer of 64-bit words is a `u8[]` read eight bytes at a time (`word_get`,
+// `word_set`), so the collections built on this file keep one typed representation.
+
+unsafe
+
+include "x86_64/linux/syscall-nums.snd"
+
+// The per-thread control block, 256 bytes (the size the runtime reserves for it): `next` is the
+// address of the first unused byte of the current block, `end` the address just past it, and
+// `total` the bytes the bump pointer has advanced for this thread. The 29 words after them are the
+// heads of the free lists, one per size class (0 for an empty list), reached with `heap_list`. Only
+// integers are stored: the slices are rebuilt from the addresses on each call, with the two-argument
+// pointer bridge.
+struct ArenaBlock { next: i64, end: i64, total: i64 }
+
+// A block waiting in a free list: its first word points at the next one (0 at the end). `free(p)`
+// hands `p` over as this type.
+pub struct FreeBlock { next: *FreeBlock }
+
+// A free-list head in the control block, seen as the pointer it holds.
+struct FreeHead { first: *FreeBlock }
+
+// The size class of a request of `n` bytes, 0 to 28, or -1 for none (`n` not positive, or past
+// 2 MiB).
+pub fn heap_class(n: i64) -> i64 {
+    let mut c = 0 - 1
+    if n > 0 && n <= 256 {
+        c = (n + 15) / 16 - 1
+    }
+    if n > 256 {
+        let mut size = 512
+        let mut k = 16
+        for size < n && k < 29 {
+            size = size * 2
+            k = k + 1
+        }
+        if k < 29 {
+            c = k
+        }
+    }
+    c
+}
+
+// The bytes every block of class `c` has.
+pub fn heap_class_bytes(c: i64) -> i64 {
+    if c < 16 { (c + 1) * 16 } else { 512 << (c - 16) }
+}
+
+// The head of the calling thread's free list of class `c`, as the address it holds.
+fn heap_list(c: i64) -> *i64 {
+    unsafe { ptr_from_int(arena_tcb() + 24 + c * 8) }
+}
+
+// The same head, as the pointer it holds: a pointer is stored as itself, never as a number.
+fn heap_list_head(c: i64) -> *FreeHead {
+    unsafe { ptr_from_int(arena_tcb() + 24 + c * 8) }
+}
+
+// The calling thread's control block. The register holds its address; the bridge is the one
+// place that reads the register.
+pub fn arena_block() -> *ArenaBlock {
+    unsafe { ptr_from_int(arena_tcb()) }
+}
+
+// Allocate `n` bytes from the arena, zero-filled, and return them as a slice of exactly `n` bytes.
+// A block from the free list of `n`'s size class is zeroed here, word by word, before it is handed
+// out; memory from the bump pointer is zero already (mmap gives zeroed pages, and `heap_release`
+// zeroes what it takes back). Each allocation starts on an 8-byte boundary. Grows the arena on
+// demand, so it never returns an empty slice for a reasonable request.
+pub fn heap_alloc(n: i64) -> u8[] {
+    let at = heap_take(n)
+    unsafe { let taken: u8[] = ptr_from_int(at, n) }
+    taken
+}
+
+// The address of `n` fresh, zeroed bytes: what `heap_alloc` and `heap_alloc_ret_addr` hand out. The
+// number comes from the allocator itself (a free-list link or the bump pointer), the one place
+// that knows it, and is never taken back from a pointer.
+fn heap_take(n: i64) -> i64 {
+    let c = heap_class(n)
+    let mut aligned = (n + 7) & (0 - 8)
+    let mut at = 0
+    if c >= 0 {
+        aligned = heap_class_bytes(c)
+        let head: *i64 = heap_list(c)
+        unsafe { at = *head }
+        if at != 0 {
+            // Unlink the block, then zero it whole: its first word held the link.
+            unsafe {
+                let link: *i64 = ptr_from_int(at)
+                *head = *link
+            }
+            let mut i = 0
+            for i < aligned {
+                unsafe {
+                    let w: *i64 = ptr_from_int(at + i)
+                    *w = 0
+                }
+                i = i + 8
+            }
+        }
+    }
+    if at == 0 {
+        let b: *ArenaBlock = arena_block()
+        if b.end - b.next < aligned {
+            // Map a fresh block big enough for `need` bytes and make it the current block. Called on the
+            // first allocation (at least 4 MiB) and whenever the current block is exhausted (at least
+            // 16 MiB). The old block is abandoned; the arena only grows.
+            let __arena_grow = fn(b: *ArenaBlock, need: i64) {
+                // `total` is zero until the first allocation, so that one maps the 4 MiB block.
+                let block = if b.total == 0 { 4194304 } else { 16777216 }
+                let size = if need > block { need } else { block }
+                // PROT_READ|PROT_WRITE = 3; MAP_PRIVATE|MAP_ANONYMOUS = 2|32 = 34; fd = -1; offset = 0.
+                unsafe { let base = syscall(SYS_mmap, 0, size, 3, 34, 0 - 1, 0) }
+                b.next = base
+                b.end = base + size
+            }
+            __arena_grow(b, aligned)
+        }
+        at = b.next
+        b.next = at + aligned
+        b.total = b.total + aligned
+    }
+    at
+}
+
+// Gives back the block at `p`, of `n` bytes as it was asked of `heap_alloc`: it joins the free list
+// of `n`'s size class in the calling thread's control block. A block with no class is not kept.
+pub fn heap_free(p: *FreeBlock, n: i64) {
+    let c = heap_class(n)
+    if c >= 0 {
+        let head: *FreeHead = heap_list_head(c)
+        p.next = head.first
+        head.first = p
+    }
+}
+
+// RFC-0026: an arena can be released back to a mark. `heap_mark()` records
+// where the calling thread's arena stands; `heap_release(m)` returns to that point and zeroes every
+// byte handed out since, so the memory the arena hands out next is zero exactly as it is when it comes
+// straight from `mmap`. The zero fill is paid at the release, only for the part that was used. If the
+// arena grew into a new block after the mark, the block the mark names is no longer the current one
+// and the release leaves the arena as it is. The mark itself lives before the point it records, so a
+// release never takes it back. A release that takes memory back also EMPTIES every free list: a
+// list may hold blocks past the mark, and handing one out after the release would give the same
+// bytes twice. Blocks freed before the mark are dropped with them (they stay in the arena, unused,
+// until the arena is released further back or the thread exits).
+pub struct HeapMark { next: i64, end: i64 }
+
+pub fn heap_mark() -> *HeapMark {
+    let m: *HeapMark = heap_alloc(16) as *HeapMark
+    let b: *ArenaBlock = arena_block()
+    m.next = b.next
+    m.end = b.end
+    m
+}
+
+pub fn heap_release(m: HeapMark) {
+    let b: *ArenaBlock = arena_block()
+    if b.end == m.end && b.next > m.next {
+        let used = b.next - m.next
+        unsafe { let region: u8[] = ptr_from_int(m.next, used) }
+        let mut i = 0
+        for i < used {
+            if i < region.len { region[i] = 0 }
+            i = i + 1
+        }
+        b.total = b.total - used
+        b.next = m.next
+        let mut c = 0
+        for c < 29 {
+            let head: *i64 = heap_list(c)
+            unsafe { *head = 0 }
+            c = c + 1
+        }
+    }
+}
+
+// RFC-0028: `let p, at = heap_alloc_ret_addr(n)`: the same zeroed `n` bytes as `heap_alloc`, plus
+// the address of the first byte as a `Pointer`, read as `at.addr`. The only way to learn the number
+// a pointer has: it is handed out with the memory, never taken from a pointer.
+pub fn heap_alloc_ret_addr(n: i64) -> (u8[], Pointer) {
+    let at = heap_take(n)
+    unsafe { let p: u8[] = ptr_from_int(at, n) }
+    let address = Pointer { addr: at }
+    return p, address
+}
+
+// Total bytes the calling thread's bump pointer has advanced, each request rounded up to its size
+// class (to 8 past the last class). A block handed out again from a free list does not count twice,
+// and a free does not lower it: it measures the arena's footprint (for diagnostics and tests).
+pub fn heap_used() -> i64 {
+    let b: *ArenaBlock = arena_block()
+    b.total
+}
+
+// The 64-bit little-endian word `i` of `s` (bytes 8*i .. 8*i+7). A byte outside the buffer reads
+// as zero, so a word that runs past the end is zero in its missing high bytes.
+pub fn word_get(s: u8[], i: i64) -> i64 {
+    let base = i * 8
+    let mut w = 0
+    for k in 0..8 {
+        let at = base + k
+        if at >= 0 && at < s.len {
+            w = w | (s[at] << (8 * k))
+        }
+    }
+    w
+}
+
+// Stores `v` as the 64-bit little-endian word `i` of `s`. A byte outside the buffer is not
+// written.
+pub fn word_set(s: u8[], i: i64, v: i64) {
+    let base = i * 8
+    for k in 0..8 {
+        let at = base + k
+        if at >= 0 && at < s.len {
+            s[at] = (v >> (8 * k)) & 255
+        }
+    }
+}

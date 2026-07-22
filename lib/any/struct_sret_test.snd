@@ -1,0 +1,98 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+include "x86_64/linux/testing.snd"
+// Struct returns by value, past the two words that travel in registers: a three- and a four-word
+// struct come back through a buffer the caller passes, and a struct call can stand anywhere a struct
+// value can (a field access, a by-value argument, an operand of a larger call).
+struct Totals { base: i64, tax: i64, total: i64 }
+struct Quad { a: i64, b: i64, c: i64, d: i64 }
+struct Pair { a: i64, b: i64 }
+
+fn totals_literal(x: i64) -> Totals {
+    Totals { base: x, tax: x + 1, total: x + 2 }
+}
+
+
+fn make_pair(x: i64, y: i64) -> Pair {
+    Pair { a: x, b: y }
+}
+
+// A by-value parameter of each size, used with a call in argument position.
+
+fn pair_sum(p: Pair) -> i64 {
+    p.a + p.b
+}
+
+// A nested call: the inner result is the outer's result.
+
+// An early return of a call, and a fall-through tail.
+fn pick(x: i64) -> Totals {
+    if x > 0 {
+        return totals_literal(x)
+    }
+    Totals { base: 0, tax: 0, total: 0 }
+}
+
+// Recursion: each level's buffer is its own temporary.
+fn chain(n: i64) -> Totals {
+    if n == 0 {
+        return totals_literal(0)
+    }
+    chain(n - 1)
+}
+
+test "a four-word struct built in a local and returned by value: all four words arrive" {
+    let quad_local = fn(x: i64) -> Quad {
+        let q: Quad
+        q.a = x
+        q.b = x + 1
+        q.c = x + 2
+        q.d = x + 3
+        q
+    }
+    let q = quad_local(10)
+    assert_eq(q.a, 10)
+    assert_eq(q.b, 11)
+    assert_eq(q.c, 12)
+    assert_eq(q.d, 13)
+}
+
+test "a three-word struct call passed straight into a by-value parameter: the callee reads its fields" {
+    let total_of = fn(t: Totals) -> i64 {
+        t.total
+    }
+    assert_eq(total_of(totals_literal(10)), 12)
+}
+
+test "a two-word struct call passed straight into a by-value parameter: the callee reads its fields" {
+    assert_eq(pair_sum(make_pair(3, 4)), 7)
+}
+
+test "two struct calls in one expression, each passed by value" {
+    assert_eq(pair_sum(make_pair(1, 2)) + pair_sum(make_pair(3, 4)), 10)
+}
+
+test "a field read straight off a struct call" {
+    assert_eq(totals_literal(10).total, 12)
+}
+
+test "a nested call returns the inner call's struct" {
+    let relabel = fn(x: i64) -> Totals {
+        totals_literal(x + 10)
+    }
+    let t = relabel(5)
+    assert_eq(t.base, 15)
+    assert_eq(t.total, 17)
+}
+
+test "an early return of a struct call, and the fall-through tail" {
+    let a = pick(4)
+    assert_eq(a.total, 6)
+    let b = pick(0)
+    assert_eq(b.total, 0)
+}
+
+test "a recursive struct return three calls deep" {
+    assert_eq(chain(3).total, 2)
+}

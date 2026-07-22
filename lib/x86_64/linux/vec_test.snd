@@ -1,0 +1,116 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+//   sond test lib/x86_64/linux/vec_test.snd
+include "x86_64/linux/vec.snd"
+include "x86_64/linux/testing.snd"
+
+test "a new vec is empty" {
+    assert_eq(vec_len(vec_new<i64>()), 0)
+}
+test "push then get" {
+    let v: *Vec<i64> = vec_new<i64>()
+    vec_push(v, 100)
+    vec_push(v, 200)
+    assert_eq(vec_len(v), 2)
+    assert_eq(vec_get(v, 0), 100)
+    assert_eq(vec_get(v, 1), 200)
+}
+test "set overwrites an element" {
+    let v: *Vec<i64> = vec_new<i64>()
+    vec_push(v, 1)
+    vec_set(v, 0, 42)
+    assert_eq(vec_get(v, 0), 42)
+}
+test "growing past the initial capacity preserves elements" {
+    let v: *Vec<i64> = vec_new<i64>()
+    let mut i = 0
+    for i < 50 { vec_push(v, i * i)  i = i + 1 }
+    assert_eq(vec_len(v), 50)
+    assert_eq(vec_get(v, 0), 0)
+    assert_eq(vec_get(v, 7), 49)
+    assert_eq(vec_get(v, 49), 2401)
+}
+test "pop returns and removes the last element" {
+    let v: *Vec<i64> = vec_new<i64>()
+    vec_push(v, 10)
+    vec_push(v, 20)
+    vec_push(v, 30)
+    assert_eq(vec_pop(v), 30)
+    assert_eq(vec_len(v), 2)
+    assert_eq(vec_pop(v), 20)
+    assert_eq(vec_len(v), 1)
+    assert_eq(vec_get(v, 0), 10)
+}
+test "remove deletes an element and shifts the rest left, preserving order" {
+    let v: *Vec<i64> = vec_new<i64>()
+    vec_push(v, 10)
+    vec_push(v, 20)
+    vec_push(v, 30)
+    vec_push(v, 40)
+    vec_remove(v, 1)
+    assert_eq(vec_len(v), 3)
+    assert_eq(vec_get(v, 0), 10)
+    assert_eq(vec_get(v, 1), 30)
+    assert_eq(vec_get(v, 2), 40)
+}
+test "remove the first element" {
+    let v: *Vec<i64> = vec_new<i64>()
+    vec_push(v, 1)
+    vec_push(v, 2)
+    vec_push(v, 3)
+    vec_remove(v, 0)
+    assert_eq(vec_len(v), 2)
+    assert_eq(vec_get(v, 0), 2)
+    assert_eq(vec_get(v, 1), 3)
+}
+test "remove the last element" {
+    let v: *Vec<i64> = vec_new<i64>()
+    vec_push(v, 1)
+    vec_push(v, 2)
+    vec_remove(v, 1)
+    assert_eq(vec_len(v), 1)
+    assert_eq(vec_get(v, 0), 1)
+}
+test "vec_get past the end reads zero instead of the spare capacity" {
+    let v: *Vec<i64> = vec_new<i64>()
+    vec_push(v, 5)
+    assert_eq(vec_get(v, 1), 0)
+    assert_eq(vec_get(v, 0 - 1), 0)
+}
+test "vec_set past the end writes nothing" {
+    let v: *Vec<i64> = vec_new<i64>()
+    vec_push(v, 5)
+    vec_set(v, 3, 9)
+    assert_eq(vec_len(v), 1)
+    assert_eq(vec_get(v, 0), 5)
+}
+test "the elements survive a grow that doubles the capacity several times" {
+    let v: *Vec<i64> = vec_new<i64>()
+    let mut i = 0
+    for i < 1000 { vec_push(v, 0 - i)  i = i + 1 }
+    assert_eq(vec_len(v), 1000)
+    assert_eq(vec_get(v, 0), 0)
+    assert_eq(vec_get(v, 999), 0 - 999)
+    assert_eq(vec_get(v, 512), 0 - 512)
+}
+test "pop on an empty vec returns zero and leaves it empty" {
+    let v: *Vec<i64> = vec_new<i64>()
+    assert_eq(vec_pop(v), 0)
+    assert_eq(vec_len(v), 0)
+}
+
+test "a vec of bytes keeps one byte per element" {
+    let v: *Vec<u8> = vec_new<u8>()
+    let mut i = 0
+    for i < 40 {
+        let b: u8 = 65 + i
+        vec_push(v, b)
+        i = i + 1
+    }
+    assert_eq(vec_len(v), 40)
+    assert_eq(vec_get(v, 0), 65)
+    assert_eq(vec_get(v, 39), 104)
+    vec_remove(v, 0)
+    assert_eq(vec_get(v, 0), 66)
+}

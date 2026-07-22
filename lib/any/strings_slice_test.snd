@@ -1,0 +1,79 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Tests for the slice forms of lib/any/strings.snd (slice_cstr_len, slice_find_byte,
+// slice_starts_with_str, slice_eq_str, slice_atoi): each one reads only inside its slice.
+
+include "any/text.snd"
+include "any/strings.snd"
+include "x86_64/linux/testing.snd"
+
+// ── The slice forms ─────────────────────────────────────────────────────────────────────────
+
+let mut text: u8[16]
+
+// Fills `text` with the bytes of `s`, zero after them.
+fn load_text(s: string) {
+    for i in 0..16 { text[i] = 0 }
+    let mut i = 0
+    for i < 16 {
+        let c = text_byte(s, i)
+        if c == 0 { break }
+        text[i] = c
+        i = i + 1
+    }
+}
+
+test "slice_cstr_len stops at the terminator, or at the end of the slice" {
+    load_text("hold")
+    let all: u8[] = text[0:16]
+    assert_eq(slice_cstr_len(all), 4)
+    let cut: u8[] = text[0:2]
+    assert_eq(slice_cstr_len(cut), 2)
+    let none: u8[] = text[0:0]
+    assert_eq(slice_cstr_len(none), 0)
+}
+
+test "slice_find_byte gives the first match inside the slice, and -1 when there is none" {
+    load_text("hold world")
+    let all: u8[] = text[0:10]
+    assert_eq(slice_find_byte(all, 32), 4)
+    assert_eq(slice_find_byte(all, 111), 1)
+    assert_eq(slice_find_byte(all, 122), 0 - 1)
+    // It does not look past the slice, even when the byte is there.
+    let head: u8[] = text[0:4]
+    assert_eq(slice_find_byte(head, 32), 0 - 1)
+}
+
+test "slice_eq_str wants the same length and the same bytes" {
+    load_text("hold")
+    let word: u8[] = text[0:4]
+    assert_eq(slice_eq_str(word, "hold"), 1)
+    assert_eq(slice_eq_str(word, "holo"), 0)
+    assert_eq(slice_eq_str(word, "hol"), 0)
+    assert_eq(slice_eq_str(word, "hold world"), 0)
+    let none: u8[] = text[0:0]
+    assert_eq(slice_eq_str(none, ""), 1)
+}
+
+test "slice_starts_with_str does not accept a prefix longer than the slice" {
+    load_text("hold")
+    let word: u8[] = text[0:4]
+    assert_eq(slice_starts_with_str(word, "ho"), 1)
+    assert_eq(slice_starts_with_str(word, ""), 1)
+    assert_eq(slice_starts_with_str(word, "hx"), 0)
+    assert_eq(slice_starts_with_str(word, "hold world"), 0)
+}
+
+test "slice_atoi reads the sign and stops at a non-digit or at the end of the slice" {
+    load_text("1234")
+    let all: u8[] = text[0:4]
+    assert_eq(slice_atoi(all), 1234)
+    let two: u8[] = text[0:2]
+    assert_eq(slice_atoi(two), 12)
+    load_text("-42x7")
+    let neg: u8[] = text[0:5]
+    assert_eq(slice_atoi(neg), 0 - 42)
+    let none: u8[] = text[0:0]
+    assert_eq(slice_atoi(none), 0)
+}

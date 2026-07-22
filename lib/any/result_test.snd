@@ -1,0 +1,27 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Tests for lib/any/result.snd.
+
+include "any/result.snd"
+include "x86_64/linux/testing.snd"
+
+fn half(n: i64) -> Result<i64, i64> {
+    if n % 2 == 0 { Ok(n / 2) } else { Err(n) }
+}
+
+fn quarter(n: i64) -> Result<i64, i64> {
+    let h = half(n)?
+    half(h)
+}
+
+test "result: a value comes back, an error gives the fallback" {
+    assert_eq(result_or(half(8), 99), 4)
+    assert_eq(result_or(half(7), 99), 99)
+}
+
+test "result: `?` passes the first error up" {
+    assert_eq(result_or(quarter(12), 99), 3)
+    assert_eq(result_or(quarter(6), 99), 99)
+    assert_eq(result_is_ok(quarter(7)), 0)
+}

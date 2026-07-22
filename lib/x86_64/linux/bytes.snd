@@ -1,0 +1,194 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// A growable byte buffer over the arena allocator, the workhorse for parsing and building
+// wire data (HTTP requests/responses, tokens, output) and the basis for dynamic strings.
+//
+// A `Bytes` is a `*Bytes` handle to a header of [data, len]: `data` is the backing `u8[]` slice
+// (its length is the capacity) and `len` is the number of bytes in use. The handle stays valid
+// across growth (only the header's `data` is repointed), so callers hold a stable pointer. There
+// is no free (the arena reclaims in bulk).
+
+include "x86_64/linux/heap.snd"
+include "any/text.snd"
+
+struct Bytes { data: u8[], len: i64 }
+
+// A fresh, empty buffer with a small initial capacity.
+pub fn bytes_new() -> *Bytes {
+    let h: *Bytes = heap_alloc(24) as *Bytes
+    let d: u8[] = heap_alloc(16)
+    h.data = d
+    h.len = 0
+    h
+}
+
+// Number of bytes in the buffer.
+pub fn bytes_len(b: Bytes) -> i64 {
+    b.len
+}
+
+// The byte at index `i` (0-based), or 0 when `i` is outside the bytes in use.
+pub fn bytes_get(b: Bytes, i: i64) -> i64 {
+    if i >= 0 && i < b.len && i < b.data.len {
+        b.data[i]
+    } else {
+        0
+    }
+}
+
+// The bytes in use, as a slice of exactly `bytes_len(b)` bytes. It is a view of the buffer: it
+// is valid until the next push or append, which may move the buffer.
+pub fn bytes_data(b: Bytes) -> u8[] {
+    b.data[0:b.len]
+}
+
+// Append one byte, doubling the backing buffer (copying the old bytes) when full.
+pub fn bytes_push(b: *Bytes, byte: i64) {
+    if b.len >= b.data.len {
+        let ncap = b.data.len * 2 + 16
+        let nd: u8[] = heap_alloc(ncap)
+        let od: u8[] = b.data
+        for i in 0..b.len {
+            if i < od.len && i < nd.len {
+                nd[i] = od[i]
+            }
+        }
+        b.data = nd
+    }
+    let d: u8[] = b.data
+    if b.len >= 0 && b.len < d.len {
+        d[b.len] = byte
+    }
+    b.len = b.len + 1
+}
+
+// Build a buffer from a string literal's bytes (the UTF-8 bytes, NUL excluded).
+pub fn bytes_from_str(s: string) -> *Bytes {
+    let b: *Bytes = bytes_new()
+    bytes_append_str(b, s)
+    b
+}
+
+// Build a buffer from a NUL-terminated string. Same bytes as `bytes_from_str`; kept for callers
+// that name the C form.
+pub fn bytes_from_cstr(s: string) -> *Bytes {
+    bytes_from_str(s)
+}
+
+// Build a buffer by copying the bytes of a slice (e.g. the result of a read).
+pub fn bytes_from_raw(src: u8[]) -> *Bytes {
+    let b: *Bytes = bytes_new()
+    let mut i = 0
+    for i < src.len {
+        bytes_push(b, src[i])
+        i = i + 1
+    }
+    b
+}
+
+// Build a buffer from the first `n` bytes of a slice; empty when `n` is outside the slice.
+pub fn bytes_from_prefix(src: u8[], n: i64) -> *Bytes {
+    if n < 0 || n > src.len {
+        return bytes_new()
+    }
+    bytes_from_raw(src[0:n])
+}
+
+// 1 if two byte slices have the same length and the same bytes, else 0.
+pub fn bytes_equal(a: u8[], b: u8[]) -> i64 {
+    if a.len != b.len {
+        return 0
+    }
+    let mut i = 0
+    for i < a.len {
+        if i >= b.len || a[i] != b[i] {
+            return 0
+        }
+        i = i + 1
+    }
+    1
+}
+
+// 1 if two buffers have the same length and the same bytes, else 0.
+// (The two slices are bound first: passing two slice-returning calls directly as arguments
+// hands the callee the wrong bytes.)
+pub fn bytes_eq(a: Bytes, b: Bytes) -> i64 {
+    let x: u8[] = bytes_data(a)
+    let y: u8[] = bytes_data(b)
+    bytes_equal(x, y)
+}
+
+// First index of `byte` at or after `from`, or -1 if it does not occur.
+pub fn bytes_index_of_from(b: Bytes, byte: i64, from: i64) -> i64 {
+    let mut i = from
+    for i < b.len {
+        if bytes_get(b, i) == byte {
+            return i
+        }
+        i = i + 1
+    }
+    0 - 1
+}
+
+// First index of `byte` in the buffer, or -1 if it does not occur.
+pub fn bytes_index_of(b: Bytes, byte: i64) -> i64 {
+    bytes_index_of_from(b, byte, 0)
+}
+
+// A new buffer holding bytes [start, end) of `b`.
+pub fn bytes_slice(b: Bytes, start: i64, end: i64) -> *Bytes {
+    let out: *Bytes = bytes_new()
+    let mut i = start
+    for i < end {
+        bytes_push(out, bytes_get(b, i))
+        i = i + 1
+    }
+    out
+}
+
+// Append every UTF-8 byte of a string literal to `b`.
+pub fn bytes_append_str(b: *Bytes, s: string) {
+    let t: u8[] = text_view(s)
+    for i in 0..t.len {
+        bytes_push(b, t[i])
+    }
+}
+
+// Append every byte of a NUL-terminated string to `b`.
+pub fn bytes_append_cstr(b: *Bytes, s: string) {
+    bytes_append_str(b, s)
+}
+
+// Append every byte of buffer `src` to `b`.
+pub fn bytes_append(b: *Bytes, src: Bytes) {
+    let n = bytes_len(src)
+    let mut i = 0
+    for i < n {
+        bytes_push(b, bytes_get(src, i))
+        i = i + 1
+    }
+}
+
+// Append the decimal ASCII of a non-negative integer to `b` (e.g. 0 -> "0", 42 -> "42").
+pub fn bytes_append_int(b: *Bytes, n: i64) {
+    if n < 0 {
+        bytes_push(b, 45)
+        bytes_append_int(b, 0 - n)
+    } else if n == 0 {
+        bytes_push(b, 48)
+    } else {
+        // Push digits least-significant first into a temp buffer, then reverse into `b`.
+        let tmp: *Bytes = bytes_new()
+        let mut v = n
+        for v > 0 {
+            bytes_push(tmp, 48 + (v % 10))
+            v = v / 10
+        }
+        let mut i = bytes_len(tmp)
+        for i > 0 {
+            bytes_push(b, bytes_get(tmp, i - 1))
+            i = i - 1
+        }
+    }
+}

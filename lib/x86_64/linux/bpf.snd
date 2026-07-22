@@ -1,0 +1,83 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// lib/x86_64/linux/bpf.snd: the bpf() system call: maps, XDP programs and attaching them.
+//
+//   bpf_insn(op, dst, src, off, imm)       one instruction, as the 8 bytes the kernel reads
+//   bpf_map_create(type, key, value, n)    a map with `key`- and `value`-byte entries; fd or -errno
+//   bpf_map_set(map, key, value)           stores a 4-byte value under a 4-byte key
+//   bpf_load_xdp(insns, count)             loads an XDP program; fd or -errno
+//   bpf_attach_xdp(prog, ifindex, flags)   attaches it to an interface; the fd returned holds
+//                                          the attachment, closing it detaches
+//
+// Needs CAP_BPF and CAP_NET_ADMIN (or root).
+
+unsafe
+
+include "syscall-nums.snd"
+
+let BPF_MAP_TYPE_XSKMAP = 17
+let BPF_XDP_SKB_MODE = 2        // the generic hook, which every driver has
+let BPF_XDP_DRV_MODE = 4        // the driver's own hook (native), only where the driver has one
+
+// Commands, program type and attach type of uapi/linux/bpf.h.
+let BPF_CMD_MAP_CREATE = 0
+let BPF_CMD_MAP_UPDATE_ELEM = 2
+let BPF_CMD_PROG_LOAD = 5
+let BPF_CMD_LINK_CREATE = 28
+let BPF_PROG_TYPE_XDP = 6
+let BPF_ATTACH_XDP = 37
+
+fn bpf_insn(op: i64, dst: i64, src: i64, off: i64, imm: i64) -> i64 {
+    op | (dst << 8) | (src << 12) | ((off & 0xFFFF) << 16) | (imm << 32)
+}
+
+// union bpf_attr: every command reads its own fields and wants the rest zero.
+fn bpf_clear(a: i64) { unsafe {
+    for k in 0..16 { *((a + k * 8) as *i64) = 0 }
+} }
+
+fn bpf_map_create(kind: i64, key_size: i64, value_size: i64, entries: i64) -> i64 { unsafe {
+    let a: i64[16]
+    bpf_clear(a)
+    *(a as *u32) = kind
+    *((a + 4) as *u32) = key_size
+    *((a + 8) as *u32) = value_size
+    *((a + 12) as *u32) = entries
+    syscall(SYS_bpf, BPF_CMD_MAP_CREATE, a, 128)
+} }
+
+fn bpf_map_set(map: i64, key: i64, value: i64) -> i64 { unsafe {
+    let k: i64[1]
+    k[0] = key
+    let v: i64[1]
+    v[0] = value
+    let a: i64[16]
+    bpf_clear(a)
+    *(a as *u32) = map
+    *((a + 8) as *i64) = k
+    *((a + 16) as *i64) = v
+    syscall(SYS_bpf, BPF_CMD_MAP_UPDATE_ELEM, a, 128)
+} }
+
+fn bpf_load_xdp(insns: i64, count: i64) -> i64 { unsafe {
+    let license: string = "Apache-2.0"
+    let a: i64[16]
+    bpf_clear(a)
+    *(a as *u32) = BPF_PROG_TYPE_XDP
+    *((a + 4) as *u32) = count
+    *((a + 8) as *i64) = insns
+    *((a + 16) as *i64) = license.utf8
+    *((a + 68) as *u32) = BPF_ATTACH_XDP          // expected_attach_type
+    syscall(SYS_bpf, BPF_CMD_PROG_LOAD, a, 128)
+} }
+
+fn bpf_attach_xdp(prog: i64, ifindex: i64, flags: i64) -> i64 { unsafe {
+    let a: i64[16]
+    bpf_clear(a)
+    *(a as *u32) = prog
+    *((a + 4) as *u32) = ifindex
+    *((a + 8) as *u32) = BPF_ATTACH_XDP
+    *((a + 12) as *u32) = flags
+    syscall(SYS_bpf, BPF_CMD_LINK_CREATE, a, 128)
+} }

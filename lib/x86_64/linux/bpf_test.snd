@@ -1,0 +1,104 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Tests for lib/x86_64/linux/bpf.snd.
+//   sond test lib/x86_64/linux/bpf_test.snd
+//
+// Instruction encoding is pure and checked bit by bit. The system calls need CAP_BPF and
+// CAP_NET_ADMIN: without them the kernel answers -EPERM, and with them the call succeeds. The
+// suite runs both ways, so each call accepts exactly those two answers and, when it succeeds,
+// checks what it made and closes it.
+
+unsafe
+
+include "x86_64/linux/bpf.snd"
+include "x86_64/linux/testing.snd"
+
+fn close_raw(fd: i64) -> i64 {
+    unsafe { syscall(SYS_close, fd) }
+}
+
+test "the constants are the kernel's" {
+    assert_eq(BPF_MAP_TYPE_XSKMAP, 17)
+    assert_eq(BPF_XDP_SKB_MODE, 2)
+    assert_eq(BPF_XDP_DRV_MODE, 4)
+    assert_eq(SYS_bpf, 321)
+    assert_eq(BPF_CMD_MAP_CREATE, 0)
+    assert_eq(BPF_CMD_MAP_UPDATE_ELEM, 2)
+    assert_eq(BPF_CMD_PROG_LOAD, 5)
+    assert_eq(BPF_CMD_LINK_CREATE, 28)
+    assert_eq(BPF_PROG_TYPE_XDP, 6)
+    assert_eq(BPF_ATTACH_XDP, 37)
+}
+
+test "an instruction packs opcode, registers, offset and immediate" {
+    assert_eq(bpf_insn(0x95, 0, 0, 0, 0), 0x95)                      // exit
+    assert_eq(bpf_insn(0xb7, 0, 0, 0, 2), 0x00000002000000b7)        // r0 = 2
+    assert_eq(bpf_insn(0x61, 2, 1, 0, 0), 0x1261)                    // r2 = *(u32 *)(r1 + 0)
+    assert_eq(bpf_insn(0x61, 3, 1, 4, 0), 0x00041361)                // r3 = *(u32 *)(r1 + 4)
+    assert_eq(bpf_insn(0x2d, 4, 3, 14, 0), 0x000e342d)               // if r4 > r3 goto +14
+    assert_eq(bpf_insn(0x55, 4, 0, 12, 0x0008), 0x00000008000c0455)  // if r4 != 8 goto +12
+}
+
+test "a negative offset or immediate keeps to its own field" {
+    assert_eq(bpf_insn(0x05, 0, 0, -1, 0), 0xffff0005)               // goto -1
+    assert_eq(bpf_insn(0xb7, 0, 0, 0, -1), -4294967113)              // r0 = -1: imm 0xffffffff
+    assert_eq(bpf_insn(0x05, 0, 0, -2, 0) >> 32, 0)
+}
+
+test "an instruction lies in memory as the kernel reads it" {
+    let b: i64[1]
+    b[0] = bpf_insn(0x18, 1, 2, 0x1234, 0x0a0b0c0d)
+    unsafe {
+        assert_eq(*(b as *u8), 0x18)                     // opcode
+        assert_eq(*((b + 1) as *u8), 0x21)               // dst in the low nibble, src in the high
+        assert_eq(*((b + 2) as *u16), 0x1234)            // offset
+        assert_eq(*((b + 4) as *u32), 0x0a0b0c0d)        // immediate
+    }
+}
+
+test "bpf_clear zeroes the whole attribute block" {
+    let a: i64[16]
+    for k in 0..16 { a[k] = -1 }
+    bpf_clear(a)
+    for k in 0..16 { assert_eq(a[k], 0) }
+}
+
+test "map, program and link: the kernel's answer, and what was made is closed" {
+    let map = bpf_map_create(BPF_MAP_TYPE_XSKMAP, 4, 4, 64)
+    // -EPERM without the capabilities; a descriptor above the standard three with them.
+    assert(map == -1 || map > 2)
+    let code: i64[2]
+    code[0] = bpf_insn(0xb7, 0, 0, 0, 2)                 // r0 = XDP_PASS
+    code[1] = bpf_insn(0x95, 0, 0, 0, 0)                 // exit
+    let prog = bpf_load_xdp(code, 2)
+    assert(prog == -1 || prog > 2)
+    if map > 2 {
+        // Privileged: a program that only passes is accepted, attached to loopback (index 1 in
+        // every network namespace) and detached by closing the link.
+        assert(prog > 2)
+        let link = bpf_attach_xdp(prog, 1, BPF_XDP_SKB_MODE)
+        assert(link > 2)
+        assert_eq(close_raw(link), 0)
+        assert_eq(close_raw(prog), 0)
+        assert_eq(close_raw(map), 0)
+    } else {
+        assert_eq(prog, -1)
+    }
+}
+
+test "a descriptor that is not a map or a program is refused" {
+    // -EPERM without the capabilities, -EBADF with them.
+    let s = bpf_map_set(-1, 0, 0)
+    assert(s == -1 || s == -9)
+    let l = bpf_attach_xdp(-1, 1, BPF_XDP_SKB_MODE)
+    assert(l == -1 || l == -9)
+}
+
+test "a program the verifier cannot accept is refused" {
+    // No exit: the verifier refuses it (-EINVAL) when the call is allowed at all.
+    let code: i64[1]
+    code[0] = bpf_insn(0xb7, 0, 0, 0, 2)
+    let prog = bpf_load_xdp(code, 1)
+    assert(prog == -1 || prog == -22)
+}

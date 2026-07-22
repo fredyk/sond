@@ -1,0 +1,116 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Tests for lib/any/span.snd: byte ranges given as a u8[] view and its length, never
+// NUL-terminated, so a NUL inside a range is an ordinary byte and nothing reads past the length.
+// Every buffer is a typed array with its bytes written in its initializer (no integer address).
+
+include "any/span.snd"
+include "x86_64/linux/testing.snd"
+
+test "span: a byte inside the range is read, outside it is -1" {
+    let s: u8[2] = {'a', 'b'}
+    assert_eq(span_at(s, 2, 0), 'a')
+    assert_eq(span_at(s, 2, 1), 'b')
+    assert_eq(span_at(s, 2, 2), -1)
+    assert_eq(span_at(s, 2, -1), -1)
+}
+
+test "span: equality needs the same length and the same bytes" {
+    let a: u8[4] = {'0', '0', '0', '0'}
+    let b: u8[4] = {'0', '0', '0', '1'}
+    assert_eq(span_eq(a, 4, b, 4), 0)
+    assert_eq(span_eq(a, 3, b, 3), 1)
+    assert_eq(span_eq(a, 3, b, 4), 0)
+    assert_eq(span_eq(a, 0, b, 0), 1)
+}
+
+test "span: comparison is bytewise and a proper prefix sorts first" {
+    let a: u8[3] = {'a', 'b', 'c'}
+    let b: u8[3] = {'a', 'b', 'd'}
+    assert_eq(span_cmp(a, 3, b, 3), -1)
+    assert_eq(span_cmp(b, 3, a, 3), 1)
+    assert_eq(span_cmp(a, 3, a, 3), 0)
+    assert_eq(span_cmp(a, 2, a, 3), -1)
+    assert_eq(span_cmp(a, 3, a, 2), 1)
+    let hi: u8[1] = {0xC3}
+    assert_eq(span_cmp(a, 1, hi, 1), -1)
+}
+
+test "span: prefixes and suffixes, the empty one included" {
+    let s: u8[13] = {'i', 'n', 'v', 'e', 'n', 't', 'o', 'r', 'y', '-', 'a', 'p', 'i'}
+    let pre: u8[3] = {'i', 'n', 'v'}
+    let suf: u8[4] = {'-', 'a', 'p', 'i'}
+    assert_eq(span_starts_with(s, 13, pre, 3), 1)
+    assert_eq(span_starts_with(s, 13, suf, 4), 0)
+    assert_eq(span_starts_with(pre, 3, s, 13), 0)
+    assert_eq(span_starts_with(s, 13, pre, 0), 1)
+    assert_eq(span_ends_with(s, 13, suf, 4), 1)
+    assert_eq(span_ends_with(s, 13, pre, 3), 0)
+    assert_eq(span_ends_with(suf, 4, s, 13), 0)
+    assert_eq(span_ends_with(s, 13, suf, 0), 1)
+}
+
+test "span: a signed decimal is read from an offset and says where it ended" {
+    let s: u8[9] = {'x', '-', '1', '2', '0', ' ', '7', ' ', '-'}
+    let end: i64[1]
+    assert_eq(span_parse_dec(s, 9, 1, end), -120)
+    assert_eq(end[0], 5)
+    assert_eq(span_parse_dec(s, 9, 6, end), 7)
+    assert_eq(end[0], 7)
+    assert_eq(span_parse_dec(s, 9, 0, end), 0)
+    assert_eq(end[0], 0)
+    assert_eq(span_parse_dec(s, 9, 8, end), 0)
+    assert_eq(end[0], 8)
+    assert_eq(span_parse_dec(s, 9, 9, end), 0)
+    assert_eq(end[0], 9)
+}
+
+test "span: a decimal that does not fit in i64 is not read" {
+    let max: u8[19] = {'9', '2', '2', '3', '3', '7', '2', '0', '3', '6', '8', '5', '4', '7', '7', '5', '8', '0', '7'}
+    let min: u8[20] = {'-', '9', '2', '2', '3', '3', '7', '2', '0', '3', '6', '8', '5', '4', '7', '7', '5', '8', '0', '8'}
+    let over: u8[19] = {'9', '2', '2', '3', '3', '7', '2', '0', '3', '6', '8', '5', '4', '7', '7', '5', '8', '0', '8'}
+    let under: u8[20] = {'-', '9', '2', '2', '3', '3', '7', '2', '0', '3', '6', '8', '5', '4', '7', '7', '5', '8', '0', '9'}
+    let end: i64[1]
+    assert_eq(span_parse_dec(max, 19, 0, end), 9223372036854775807)
+    assert_eq(end[0], 19)
+    assert_eq(span_parse_dec(min, 20, 0, end), -9223372036854775807 - 1)
+    assert_eq(end[0], 20)
+    assert_eq(span_parse_dec(over, 19, 0, end), 0)
+    assert_eq(end[0], 0)
+    assert_eq(span_parse_dec(under, 20, 0, end), 0)
+    assert_eq(end[0], 0)
+}
+
+test "span: every byte alphanumeric or in an extra set" {
+    let s: u8[11] = {'i', 'n', 'v', '-', 'a', 'p', 'i', '_', '1', '.', 'x'}
+    let both: u8[3] = {'-', '_', '.'}
+    let dash: u8[2] = {'-', '_'}
+    assert_eq(span_all_alnum_or(s, 11, both), 1)
+    assert_eq(span_all_alnum_or(s, 11, dash), 0)
+    assert_eq(span_all_alnum_or(s, 0, dash), 1)
+    assert_eq(span_all_alnum_or(s, 3, dash), 1)
+}
+
+test "span: a byte is found from an offset, -1 when it is not there" {
+    let s: u8[6] = {'a', ',', 'b', ',', ',', 'c'}
+    assert_eq(span_find(s, 6, 0, 44), 1)
+    assert_eq(span_find(s, 6, 2, 44), 3)
+    assert_eq(span_find(s, 6, 4, 44), 4)
+    assert_eq(span_find(s, 6, 5, 44), -1)
+    assert_eq(span_find(s, 6, -3, 97), 0)
+    assert_eq(span_find(s, 6, 6, 99), -1)
+    assert_eq(span_find(s, 3, 0, 99), -1)
+    let z: u8[3] = {1, 0, 0}
+    assert_eq(span_find(z, 3, 0, 0), 1)
+}
+
+test "span: every byte printable ASCII" {
+    let s: u8[4] = {'a', ' ', 'b', '~'}
+    assert_eq(span_all_print(s, 4), 1)
+    assert_eq(span_all_print(s, 0), 1)
+    let t: u8[2] = {0x61, 10}
+    assert_eq(span_all_print(t, 2), 0)
+    let u: u8[2] = {0x61, 0x7f}
+    assert_eq(span_all_print(u, 2), 0)
+}

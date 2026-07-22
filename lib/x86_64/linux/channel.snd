@@ -1,0 +1,159 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Bounded, blocking channels of fixed-size messages (RFC-0010 §4). A channel is a handle to a
+// header and a ring of slots in anonymous mmap memory. That memory is shared by every thread of the
+// process and belongs to none of them, so a message is copied in and out by value and never leaves a
+// pointer into a thread's arena behind.
+//
+// `send(c, m)` MOVES the sender's buffer `m`: the compiler refuses any use of `m` after the send, until
+// it is bound again. The channel copies `words` words out of `m` (the message size, fixed at
+// `chan_new`), so the bytes that cross the channel are exactly those words.
+//
+// Blocking: one futex-backed spin lock guards the header. A full `send` or an empty `recv` sleeps on
+// the eventcount word (`seq`), which every state change bumps under the lock, so no wakeup is lost: the
+// sleeper passes the value it read under the lock, and the kernel refuses to sleep if it has changed.
+//
+// Raw addresses are handled with `ptr_from_int`, the explicit bridge the pointer rules ask for.
+//
+// Header words (byte offsets from the channel handle):
+//   0 lock   0 free, 1 held          8 seq    eventcount, bumped under the lock on every change
+//   16 cap   24 words per message    32 count 40 head (next slot to take)   48 tail (next slot to fill)
+//   56 closed (0 open, 1 closed)     64 slots: cap * words * 8 bytes
+
+unsafe
+
+include "x86_64/linux/syscall-nums.snd"
+
+fn __chan_get(a: i64) -> i64 {
+    unsafe { *((ptr_from_int(a)) as *i64) }
+}
+
+fn __chan_set(a: i64, v: i64) {
+    unsafe { *((ptr_from_int(a)) as *i64) = v }
+}
+
+// Spin on the lock word; sleep on it (FUTEX_WAIT, value 1) while another thread holds it.
+fn __chan_lock(c: i64) {
+    unsafe {
+        for atomic_cas64(ptr_from_int(c), 0, 1) != 0 {
+            syscall(SYS_futex, c, 0, 1, 0, 0, 0)
+        }
+    }
+}
+
+// Release the lock word and wake every thread asleep on it (FUTEX_WAKE, all).
+fn __chan_unlock(c: i64) {
+    unsafe {
+        atomic_add64(ptr_from_int(c), 0 - 1)
+        syscall(SYS_futex, c, 1, 2147483647, 0, 0, 0)
+    }
+}
+
+// Record a state change. Called with the lock held, so a sleeper that read `seq` under the lock sees it.
+fn __chan_bump(c: i64) {
+    __chan_set(c + 8, __chan_get(c + 8) + 1)
+}
+
+// Sleep while `seq` still equals `seen` (FUTEX_WAIT on the eventcount word). Returns at once if it moved.
+fn __chan_sleep(c: i64, seen: i64) {
+    unsafe { syscall(SYS_futex, c + 8, 0, seen, 0, 0, 0) }
+}
+
+// Wake every sleeper on the eventcount. Called after the lock is released.
+fn __chan_notify(c: i64) {
+    unsafe { syscall(SYS_futex, c + 8, 1, 2147483647, 0, 0, 0) }
+}
+
+fn __chan_copy(src: i64, dst: i64, words: i64) {
+    let mut i = 0
+    for i < words {
+        __chan_set(dst + i * 8, __chan_get(src + i * 8))
+        i = i + 1
+    }
+}
+
+// A channel that holds up to `cap` messages of `words` words each. Returns the handle, or 0 when the
+// sizes are not usable (cap or words below 1).
+pub fn chan_new(cap: i64, words: i64) -> i64 {
+    if cap < 1 || words < 1 {
+        return 0
+    }
+    // PROT_READ|PROT_WRITE = 3; MAP_PRIVATE|MAP_ANONYMOUS = 2|32 = 34; fd = -1; offset = 0.
+    unsafe { let c = syscall(SYS_mmap, 0, 64 + cap * words * 8, 3, 34, 0 - 1, 0) }
+    __chan_set(c + 16, cap)
+    __chan_set(c + 24, words)
+    c
+}
+
+// Copies the message in `msg` (`words` words) into the channel. Blocks while the channel is full.
+// Returns 0 when the message is in the channel, 1 when the channel is closed (nothing was copied).
+pub fn send(c: i64, msg: i64) -> i64 {
+    let mut result = 2
+    for result == 2 {
+        __chan_lock(c)
+        if __chan_get(c + 56) != 0 {
+            result = 1
+        } else {
+            if __chan_get(c + 32) < __chan_get(c + 16) {
+                let words = __chan_get(c + 24)
+                let slot = c + 64 + __chan_get(c + 48) * words * 8
+                __chan_copy(msg, slot, words)
+                __chan_set(c + 48, (__chan_get(c + 48) + 1) % __chan_get(c + 16))
+                __chan_set(c + 32, __chan_get(c + 32) + 1)
+                result = 0
+            }
+        }
+        if result == 2 {
+            let seen = __chan_get(c + 8)
+            __chan_unlock(c)
+            __chan_sleep(c, seen)
+        } else {
+            __chan_bump(c)
+            __chan_unlock(c)
+            __chan_notify(c)
+        }
+    }
+    result
+}
+
+// Copies the oldest message into `msg`. Blocks while the channel is empty and open.
+// Returns 1 when a message was copied, 0 when the channel is closed and drained (nothing was copied).
+pub fn recv(c: i64, msg: i64) -> i64 {
+    let mut result = 2
+    for result == 2 {
+        __chan_lock(c)
+        if __chan_get(c + 32) > 0 {
+            let words = __chan_get(c + 24)
+            let slot = c + 64 + __chan_get(c + 40) * words * 8
+            __chan_copy(slot, msg, words)
+            __chan_set(c + 40, (__chan_get(c + 40) + 1) % __chan_get(c + 16))
+            __chan_set(c + 32, __chan_get(c + 32) - 1)
+            result = 1
+        } else {
+            if __chan_get(c + 56) != 0 {
+                result = 0
+            }
+        }
+        if result == 2 {
+            let seen = __chan_get(c + 8)
+            __chan_unlock(c)
+            __chan_sleep(c, seen)
+        } else {
+            __chan_bump(c)
+            __chan_unlock(c)
+            __chan_notify(c)
+        }
+    }
+    result
+}
+
+// Closes the channel: later sends report closed, and receivers drain what is queued, then report closed.
+// Wakes every blocked sender and receiver.
+pub fn chan_close(c: i64) {
+    __chan_lock(c)
+    __chan_set(c + 56, 1)
+    __chan_bump(c)
+    __chan_unlock(c)
+    __chan_notify(c)
+}

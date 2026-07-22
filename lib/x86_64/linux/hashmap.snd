@@ -1,0 +1,143 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// `HashMap<K, V>` (RFC-0029): a hash map from scalar keys (`i64`, `u32`, `u8`, ...) to values of any
+// scalar type. Open addressing with linear probing over three parallel buffers (keys, values, one
+// state byte per slot: 0 empty, 1 in use, 2 deleted). The table is kept under half full, so a
+// lookup probes about 1.5 slots on average. Every access is checked against its buffer.
+// The map with text keys and insertion order is `map.snd`; this one is for numeric keys.
+
+unsafe
+
+include "x86_64/linux/heap.snd"
+
+pub struct HashMap<K, V> { keys: K[], vals: V[], state: u8[], cap: i64, len: i64, used: i64 }
+
+// A zeroed buffer of `n` elements of T (the allocator counts bytes, a slice counts elements).
+fn hm_buffer<T>(n: i64) -> T[] {
+    let raw, at = heap_alloc_ret_addr(n * size_of<T>())
+    unsafe { let d: T[] = ptr_from_int(at.addr, n) }
+    d
+}
+
+// The first slot a key probes: a bounded mix of its low and high halves, masked to the table.
+fn hm_slot<K>(k: K, cap: i64) -> i64 {
+    let x = k as i64
+    let lo = x & 268435455
+    let hi = (x >> 28) & 268435455
+    (lo * 40503 + hi * 69069) & (cap - 1)
+}
+
+fn hm_make<K, V>(cap: i64) -> *HashMap<K, V> {
+    let m: *HashMap<K, V> = heap_alloc(72) as *HashMap<K, V>
+    let ks: K[] = hm_buffer(cap)
+    let vs: V[] = hm_buffer(cap)
+    let st: u8[] = hm_buffer(cap)
+    m.keys = ks
+    m.vals = vs
+    m.state = st
+    m.cap = cap
+    m.len = 0
+    m.used = 0
+    m
+}
+
+pub fn hashmap_new<K, V>() -> *HashMap<K, V> {
+    hm_make<K, V>(16)
+}
+
+pub fn hashmap_len<K, V>(m: HashMap<K, V>) -> i64 {
+    m.len
+}
+
+// The slot holding `k`, or -1 when it is not in the map.
+fn hm_find<K, V>(m: HashMap<K, V>, k: K) -> i64 {
+    let ks = m.keys
+    let st = m.state
+    let cap = m.cap
+    let mut at = hm_slot(k, cap)
+    let mut probes = 0
+    for probes < cap && at >= 0 && at < ks.len && at < st.len {
+        let s = st[at]
+        if s == 0 { return 0 - 1 }
+        if s == 1 && ks[at] == k { return at }
+        at = (at + 1) & (cap - 1)
+        probes = probes + 1
+    }
+    0 - 1
+}
+
+pub fn hashmap_has<K, V>(m: HashMap<K, V>, k: K) -> i64 {
+    if hm_find(m, k) >= 0 { 1 } else { 0 }
+}
+
+// The value stored under `k`, or a zero value when there is none (`hashmap_has` tells them apart).
+pub fn hashmap_get<K, V>(m: HashMap<K, V>, k: K) -> V {
+    let vs = m.vals
+    let at = hm_find(m, k)
+    if at >= 0 && at < vs.len { return vs[at] }
+    let z: V
+    z
+}
+
+// Stores every live entry of `m` in a table twice as big and makes that table `m`'s.
+fn hm_grow<K, V>(m: *HashMap<K, V>) {
+    let ncap = m.cap * 2
+    let fresh: *HashMap<K, V> = hm_make<K, V>(ncap)
+    let ks = m.keys
+    let vs = m.vals
+    let st = m.state
+    for i in 0..m.cap {
+        if i < ks.len && i < vs.len && i < st.len && st[i] == 1 { hm_insert(fresh, ks[i], vs[i]) }
+    }
+    m.keys = fresh.keys
+    m.vals = fresh.vals
+    m.state = fresh.state
+    m.cap = fresh.cap
+    m.used = fresh.used
+    m.len = fresh.len
+}
+
+// Inserts into a table known to have room and not to hold `k`.
+fn hm_insert<K, V>(m: *HashMap<K, V>, k: K, v: V) {
+    let ks = m.keys
+    let vs = m.vals
+    let st = m.state
+    let cap = m.cap
+    let mut at = hm_slot(k, cap)
+    let mut probes = 0
+    for probes < cap && at >= 0 && at < ks.len && at < vs.len && at < st.len {
+        if st[at] != 1 {
+            if st[at] == 0 { m.used = m.used + 1 }
+            st[at] = 1
+            ks[at] = k
+            vs[at] = v
+            m.len = m.len + 1
+            return
+        }
+        at = (at + 1) & (cap - 1)
+        probes = probes + 1
+    }
+}
+
+// Stores `v` under `k`, replacing the value it had.
+pub fn hashmap_put<K, V>(m: *HashMap<K, V>, k: K, v: V) {
+    let vs = m.vals
+    let at = hm_find(m, k)
+    if at >= 0 && at < vs.len {
+        vs[at] = v
+        return
+    }
+    if (m.used + 1) * 2 > m.cap { hm_grow(m) }
+    hm_insert(m, k, v)
+}
+
+// Removes `k`; 1 when it was there, 0 when it was not.
+pub fn hashmap_remove<K, V>(m: *HashMap<K, V>, k: K) -> i64 {
+    let st = m.state
+    let at = hm_find(m, k)
+    if at < 0 || at >= st.len { return 0 }
+    st[at] = 2
+    m.len = m.len - 1
+    1
+}

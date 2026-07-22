@@ -1,0 +1,41 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// lib/any/text.snd: the bytes of a `string`, through a checked view. A text is a pointer to
+// NUL-terminated bytes with no length of its own; this file is the one place that walks it raw,
+// so the code that only reads a text can index a `u8[]` and stay a normal file (RFC-0025).
+//
+// API: text_len(s) -> bytes before the terminator ; text_view(s) -> u8[] over those bytes
+//      (read only: a literal lives in read-only memory) ; text_byte(s, i) -> byte, 0 outside.
+
+unsafe
+
+// The number of bytes before the terminating zero.
+pub fn text_len(s: string) -> i64 {
+    let mut n = 0
+    unsafe {
+        for *((s.utf8 + n) as *u8) != 0 {
+            n = n + 1
+        }
+    }
+    n
+}
+
+// A view over the bytes of `s`, without the terminator. Read it; do not write through it.
+pub fn text_view(s: string) -> u8[] {
+    unsafe { let v: u8[] = ptr_from_int(s.utf8, text_len(s)) }
+    v
+}
+
+// The byte of `s` at `i`, or 0 when `i` is outside the text.
+pub fn text_byte(s: string, i: i64) -> i64 {
+    if i < 0 { return 0 }
+    let mut k = 0
+    unsafe {
+        for k < i {
+            if *((s.utf8 + k) as *u8) == 0 { return 0 }
+            k = k + 1
+        }
+    }
+    unsafe { *((s.utf8 + i) as *u8) }
+}

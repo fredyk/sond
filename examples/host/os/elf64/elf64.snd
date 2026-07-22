@@ -1,0 +1,115 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// ELF64 header parser, phase 3 loader
+// Build a header, verify magic, read fields, print results.
+
+// The byte of `b` at `i`, or 0 outside it.
+fn b_at(b: u8[], i: i64) -> i64 {
+    if i < 0 || i >= b.len { return 0 }
+    b[i]
+}
+
+// Writes the byte `v` at `i` of `b`; outside it, nothing.
+fn b_put(b: u8[], i: i64, v: i64) {
+    if i >= 0 && i < b.len { b[i] = v }
+}
+
+// Get little-endian 16-bit from byte buffer at offset
+fn get_le16(buf: u8[], off: i64) -> i64 {
+    let mut lo = b_at(buf, off)
+    let mut hi = b_at(buf, off + 1)
+    hi << 8 | lo
+}
+
+// Get little-endian 64-bit from byte buffer at offset
+fn get_le64(buf: u8[], off: i64) -> i64 {
+    let mut v = 0
+    let mut i = 0
+    for i < 8 {
+        let mut b = b_at(buf, off + 7 - i)
+        v = v << 8 | b
+        i = i + 1
+    }
+    v
+}
+
+fn main() -> i64 {
+    let a: i64[64]
+    let buf = a
+
+    // ELF magic: 7F 45 4C 46
+    b_put(buf, 0, 0x7F)
+    b_put(buf, 1, 'E')
+    b_put(buf, 2, 'L')
+    b_put(buf, 3, 'F')
+
+    // Byte 4: class = 2 (ELFCLASS64)
+    b_put(buf, 4, 2)
+
+    // Byte 5: data = 1 (ELFDATA2LSB, little-endian)
+    b_put(buf, 5, 1)
+
+    // Byte 6: version = 1
+    b_put(buf, 6, 1)
+
+    // Byte 7: OS/ABI = 0 (ELFOSABI_NONE, System V)
+    b_put(buf, 7, 0)
+
+    // Bytes 8-15: padding (zero)
+    let mut p = 8
+    for p < 16 {
+        b_put(buf, p, 0)
+        p = p + 1
+    }
+
+    // e_type (le16 at offset 16): ET_EXEC = 2
+    b_put(buf, 16, 2 & 0xFF)
+    b_put(buf, 17, 2 >> 8)
+
+    // e_machine (le16 at offset 18): EM_X86_64 = 0x3E = 62
+    b_put(buf, 18, 0x3E & 0xFF)
+    b_put(buf, 19, 0x3E >> 8)
+
+    // e_version (le32 at offset 20): 1
+    b_put(buf, 20, 1 & 0xFF)
+    b_put(buf, 21, 1 >> 8)
+    b_put(buf, 22, 0)
+    b_put(buf, 23, 0)
+
+    // e_entry (le64 at offset 24): 0x401000 = 4198400
+    // LE bytes: 00 10 40 00 00 00 00 00
+    b_put(buf, 24, 0x00)
+    b_put(buf, 25, 0x10)
+    b_put(buf, 26, 0x40)
+    b_put(buf, 27, 0x00)
+    b_put(buf, 28, 0x00)
+    b_put(buf, 29, 0x00)
+    b_put(buf, 30, 0x00)
+    b_put(buf, 31, 0x00)
+
+    // Output: is_elf e_type e_machine e_entry
+    // Check if buffer starts with ELF magic: 0x7F 'E' 'L' 'F'
+    let is_elf = fn(buf: u8[]) -> i64 {
+        if b_at(buf, 0) == 0x7F {
+            if b_at(buf, 1) == 'E' {
+                if b_at(buf, 2) == 'L' {
+                    if b_at(buf, 3) == 'F' {
+                        return 1
+                    }
+                }
+            }
+        }
+        0
+    }
+    print_int(is_elf(buf))
+    print(" ")
+    print_int(get_le16(buf, 16))
+    print(" ")
+    print_int(get_le16(buf, 18))
+    print(" ")
+    print_int(get_le64(buf, 24))
+    print("")
+
+    0
+}

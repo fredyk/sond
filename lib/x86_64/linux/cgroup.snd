@@ -1,0 +1,829 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// lib/x86_64/linux/cgroup.snd: read the CPU and memory limits a process actually runs under,
+// out of cgroup v2, cgroup v1, or a hybrid tree, falling back to the host's own limits.
+//
+// Nothing in the stdlib or the compiler read the cgroup files, so a program inside a container
+// with `--cpus=2` and 256 MB saw the whole machine and sized its pools and caches for it. This
+// module answers the question with the same sources `nproc` / `/sys/fs/cgroup` use.
+//
+// Public API (the contract the rest of the tree programs against):
+//   fn cg_cpu_limit(root: u8[]) -> i64        cgroup CPU limit; -1 = none / not found
+//   fn cg_mem_limit(root: u8[]) -> i64        cgroup memory limit (bytes); -1 = none / not found
+//   fn cg_host_cpus() -> i64                  CPUs in the affinity mask; >= 1
+//   fn cg_host_mem(root: u8[]) -> i64         physical RAM in bytes; 0 = unknown
+//   pub fn cg_effective_cpus(root: u8[]) -> i64        min(host, cgroup); never < 1
+//   pub fn cg_effective_mem_bytes(root: u8[]) -> i64   min(host, cgroup); 0 only if neither is known
+//
+// The sentinel for "no limit / not found" is -1, never 0: `memory.max=0` is a legal cgroup that
+// can use no memory at all, and reporting it as "unlimited" would be the exact bug this module
+// exists to prevent.
+//
+// `root` is the live-system prefix. An empty slice reads /proc and /sys/fs/cgroup directly; any
+// other value is used as a path prefix (up to its length, or a NUL), so the tests can resolve a
+// synthetic tree without touching the machine's real cgroup: files are read under
+// `<root>/proc/...` and the mount point named by mountinfo is opened at `<root><mountpoint>`.
+//
+// The parser holds its scratch buffers in module globals and is therefore NOT reentrant: it is
+// meant to be called from one thread at a time. The alternative (a throwaway heap allocation per
+// call) would leak from an arena that never frees.
+
+unsafe
+
+include "x86_64/linux/syscall-nums.snd"
+include "x86_64/linux/io.snd"
+include "any/strings.snd"
+
+// File read buffer, bytes; read_file reports -EFBIG rather than truncating, and a file that does
+// not fit is treated as unreadable (the caller falls back to the host).
+let CG_FILE_BYTES = 65536
+let CG_FILE_MAX = 65535
+// Path buffer, bytes. PATH_MAX is 4096, so this holds root + mount point + cgroup path with room.
+let CG_PATH_MAX = 8192
+// memory.limit_in_bytes values at or above 2^60 are the kernel's "unlimited" marker.
+let CG_GIANT = 1152921504606846976
+
+let CG_KIND_CPU_V2 = 1
+let CG_KIND_CPU_V1 = 2
+let CG_KIND_MEM_V2 = 3
+let CG_KIND_MEM_V1 = 4
+
+let CG_LIT_PROC_CGROUP: string = "/proc/self/cgroup"
+let CG_LIT_MOUNTINFO: string = "/proc/self/mountinfo"
+let CG_LIT_MEMINFO: string = "/proc/meminfo"
+let CG_LIT_CPU: string = "cpu"
+let CG_LIT_MEMORY: string = "memory"
+let CG_LIT_CGROUP: string = "cgroup"
+let CG_LIT_CGROUP2: string = "cgroup2"
+let CG_LIT_MAX: string = "max"
+let CG_LIT_NEG1: string = "-1"
+let CG_LIT_CPU_MAX: string = "/cpu.max"
+let CG_LIT_CPU_QUOTA: string = "/cpu.cfs_quota_us"
+let CG_LIT_CPU_PERIOD: string = "/cpu.cfs_period_us"
+let CG_LIT_MEM_MAX: string = "/memory.max"
+let CG_LIT_MEM_LIMIT: string = "/memory.limit_in_bytes"
+let CG_LIT_MEMTOTAL: string = "MemTotal:"
+
+let mut cg_filebuf: u8[65536]
+let mut cg_pathbuf: u8[8192]     // scratch for a path to read
+let mut cg_dir: u8[8192]         // the resolved cgroup directory
+let mut cg_mount: u8[8192]       // the mount point from mountinfo
+let mut cg_cgpath: u8[8192]      // the cgroup path from /proc/self/cgroup
+
+let mut cg_v2 = 0            // 1 if the current family resolved through cgroup v2
+let mut cg_base_len = 0      // length of root prefix + mount point (the walk may not cross it)
+let mut cg_fs = 0            // current field span within its line, start
+let mut cg_fe = 0            // current field span within its line, end
+let mut cg_ts0 = 0           // token 0 span within the file buffer, start
+let mut cg_te0 = 0           // token 0 span, end
+let mut cg_ts1 = 0           // token 1 span, start
+let mut cg_te1 = 0           // token 1 span, end
+
+// The whole of each buffer, as a slice.
+fn cg_file() -> u8[] {
+    cg_filebuf[0:CG_FILE_BYTES]
+}
+
+fn cg_scratch() -> u8[] {
+    cg_pathbuf[0:CG_PATH_MAX]
+}
+
+fn cg_dirbuf() -> u8[] {
+    cg_dir[0:CG_PATH_MAX]
+}
+
+fn cg_mountbuf() -> u8[] {
+    cg_mount[0:CG_PATH_MAX]
+}
+
+fn cg_cgpathbuf() -> u8[] {
+    cg_cgpath[0:CG_PATH_MAX]
+}
+
+// The byte of `s` at `i`, or 0 outside it: the text parsers treat the end like a terminator.
+fn cg_byte(s: u8[], i: i64) -> i64 {
+    if i >= 0 && i < s.len {
+        return s[i]
+    }
+    0
+}
+
+// ── String and path helpers ────────────────────────────────────────────────────────────────
+
+// Appends the text of `src` (up to its length or a NUL) to `dst` at `n`, keeping room for the
+// terminator. Returns the new length, or -1 if it would not fit (and passes a -1 through).
+fn cg_put(dst: u8[], n: i64, src: u8[]) -> i64 {
+    if n < 0 {
+        return n
+    }
+    let mut m = n
+    let mut i = 0
+    while i < src.len {
+        if src[i] == 0 {
+            break
+        }
+        if m + 1 >= dst.len {
+            return 0 - 1
+        }
+        if m >= 0 && m < dst.len {
+            dst[m] = src[i]
+        }
+        m = m + 1
+        i = i + 1
+    }
+    m
+}
+
+// `cg_put` for a string literal.
+fn cg_put_str(dst: u8[], n: i64, src: string) -> i64 {
+    if n < 0 {
+        return n
+    }
+    let mut m = n
+    let mut i = 0
+    unsafe {
+        while *((src.utf8 + i) as *u8) != 0 {
+            if m + 1 >= dst.len {
+                return 0 - 1
+            }
+            if m >= 0 && m < dst.len {
+                unsafe { dst[m] = *((src.utf8 + i) as *u8) }
+            }
+            m = m + 1
+            i = i + 1
+        }
+    }
+    m
+}
+
+// NUL-terminates `dst` at `n`. Returns 1, or 0 if what was being built did not fit.
+fn cg_terminate(dst: u8[], n: i64) -> i64 {
+    if n >= 0 && n < dst.len {
+        dst[n] = 0
+        return 1
+    }
+    0
+}
+
+// Builds the NUL-terminated path `<dir><leaf>` in the scratch buffer. Returns 1, or 0 if the
+// result would not fit.
+fn cg_path(dir: u8[], leaf: string) -> i64 {
+    let dst: u8[] = cg_scratch()
+    let mut n = cg_put(dst, 0, dir)
+    n = cg_put_str(dst, n, leaf)
+    cg_terminate(dst, n)
+}
+
+// Copies `src` into `dst` and NUL-terminates it. Returns 0 if it would not fit.
+fn cg_copy_span(dst: u8[], src: u8[]) -> i64 {
+    if src.len + 1 > dst.len {
+        return 0
+    }
+    let mut i = 0
+    while i < src.len {
+        if i < dst.len {
+            dst[i] = src[i]
+        }
+        i = i + 1
+    }
+    cg_terminate(dst, src.len)
+}
+
+// ── Reading ────────────────────────────────────────────────────────────────────────────────
+
+// Reads the file named in the scratch buffer into the shared file buffer, NUL-terminating it.
+// Returns the byte count, or a negative errno.
+fn cg_read() -> i64 {
+    let path: u8[] = cg_scratch()
+    let room: u8[] = cg_filebuf[0:CG_FILE_MAX]
+    let n = read_file_slice(path, room)
+    if n < 0 {
+        return n
+    }
+    let all: u8[] = cg_file()
+    cg_terminate(all, n)
+    n
+}
+
+// 1 if the file was read (an empty file counts; it just parses to "no value"), 0 otherwise.
+fn cg_read_into() -> i64 {
+    let n = cg_read()
+    if n < 0 {
+        return 0
+    }
+    1
+}
+
+// End of the line that starts at offset `p` of `text`: the offset of the '\n', or the length of
+// `text` when the last line has none.
+fn cg_line_end(text: u8[], p: i64) -> i64 {
+    let rest: u8[] = text[p:text.len]
+    let idx = slice_find_byte(rest, 10)
+    if idx < 0 {
+        return text.len
+    }
+    p + idx
+}
+
+
+// 1 if the comma-separated controller list `list` contains the exact token `tok`.
+fn cg_range_has_token(list: u8[], tok: string) -> i64 {
+    let mut a = 0
+    let mut p = 0
+    while p <= list.len {
+        if p == list.len || cg_byte(list, p) == 44 {
+            let item: u8[] = list[a:p]
+            if slice_eq_str(item, tok) == 1 {
+                return 1
+            }
+            a = p + 1
+        }
+        p = p + 1
+    }
+    0
+}
+
+// Scans the /proc/self/cgroup text for the line of one family and copies its path into
+// cg_cgpath. want_v2 == 0 looks for a v1 line whose controller list names `ctrl`; want_v2 == 1
+// looks for the unified `0::<path>` line. Returns 1 on a match.
+fn cg_scan_path(ctrl: string, want_v2: i64, text: u8[]) -> i64 {
+    let mut p = 0
+    while p < text.len {
+        let eol = cg_line_end(text, p)
+        let line: u8[] = text[p:eol]
+        let c1 = slice_find_byte(line, 58)
+        if c1 >= 0 {
+            let after: u8[] = line[c1 + 1:line.len]
+            let c2 = slice_find_byte(after, 58)
+            if c2 >= 0 {
+                let ctrls: u8[] = after[0:c2]
+                let path: u8[] = after[c2 + 1:after.len]
+                let dst: u8[] = cg_cgpathbuf()
+                if want_v2 == 1 {
+                    let id: u8[] = line[0:c1]
+                    let cg_id_zero = fn(s: u8[]) -> i64 {
+                        if s.len != 1 {
+                            return 0
+                        }
+                        if cg_byte(s, 0) == 48 {
+                            return 1
+                        }
+                        0
+                    }
+                    if ctrls.len == 0 && cg_id_zero(id) == 1 {
+                        return cg_copy_span(dst, path)
+                    }
+                } else {
+                    if ctrls.len > 0 && cg_range_has_token(ctrls, ctrl) == 1 {
+                        return cg_copy_span(dst, path)
+                    }
+                }
+            }
+        }
+        p = eol + 1
+    }
+    0
+}
+
+// Resolves the family `ctrl` to a cgroup path. v1 is preferred when a controller-specific line
+// exists (the hybrid case); otherwise the unified line is used. Sets cg_cgpath and cg_v2.
+fn cg_find_path(root: u8[], ctrl: string) -> i64 {
+    if cg_path(root, CG_LIT_PROC_CGROUP) == 0 {
+        return 0
+    }
+    let n = cg_read()
+    if n < 0 {
+        return 0
+    }
+    // The bytes read, as a sub-slice of the whole buffer's slice: a slice's end is checked against
+    // its run-time length, where a fixed view's variable end would have to be proven.
+    let all: u8[] = cg_file()
+    let text: u8[] = all[0:n]
+    if cg_scan_path(ctrl, 0, text) == 1 {
+        cg_v2 = 0
+        return 1
+    }
+    if cg_scan_path(ctrl, 1, text) == 1 {
+        cg_v2 = 1
+        return 1
+    }
+    0
+}
+
+// ── mountinfo parsing ──────────────────────────────────────────────────────────────────────
+// A mountinfo line is: id parent maj:min root mountpoint options [optional...] - fstype source
+// superopts. The "-" separates the two halves; the field after it is the fstype.
+
+fn cg_find_dash(line: u8[]) -> i64 {
+    let mut idx = 0
+    let mut fs = 0
+    let mut p = 0
+    while p <= line.len {
+        if p == line.len || cg_byte(line, p) == 32 {
+            if p - fs == 1 && cg_byte(line, fs) == 45 {
+                return idx
+            }
+            idx = idx + 1
+            fs = p + 1
+        }
+        p = p + 1
+    }
+    0 - 1
+}
+
+// Sets cg_fs/cg_fe to the k-th (0-based) whitespace-separated field of `line`.
+fn cg_field_bounds(line: u8[], k: i64) -> i64 {
+    let mut idx = 0
+    let mut fs = 0
+    let mut p = 0
+    while p <= line.len {
+        if p == line.len || cg_byte(line, p) == 32 {
+            if idx == k {
+                cg_fs = fs
+                cg_fe = p
+                return 1
+            }
+            idx = idx + 1
+            fs = p + 1
+        }
+        p = p + 1
+    }
+    0
+}
+
+
+fn cg_line_is_mount(line: u8[], want_v2: i64, ctrl: string) -> i64 {
+    let di = cg_find_dash(line)
+    if di < 0 {
+        return 0
+    }
+    if cg_field_bounds(line, di + 1) == 0 {
+        return 0
+    }
+    let fstype: u8[] = line[cg_fs:cg_fe]
+    if want_v2 == 1 {
+        return slice_eq_str(fstype, CG_LIT_CGROUP2)
+    }
+    if slice_eq_str(fstype, CG_LIT_CGROUP) == 0 {
+        return 0
+    }
+    if cg_field_bounds(line, di + 3) == 0 {
+        return 0
+    }
+    let options: u8[] = line[cg_fs:cg_fe]
+    cg_range_has_token(options, ctrl)
+}
+
+// Reads the mountinfo file named in the scratch buffer, finds the mount point for the family and
+// copies it into cg_mount. want_v2 == 1 matches fstype `cgroup2`; want_v2 == 0 matches fstype
+// `cgroup` whose super options name the controller. Returns 1 on a match.
+fn cg_mountinfo_find(want_v2: i64, ctrl: string) -> i64 {
+    let n = cg_read()
+    if n < 0 {
+        return 0
+    }
+    // The bytes read, as a sub-slice of the whole buffer's slice: a slice's end is checked against
+    // its run-time length, where a fixed view's variable end would have to be proven.
+    let all: u8[] = cg_file()
+    let text: u8[] = all[0:n]
+    let mut p = 0
+    while p < text.len {
+        let eol = cg_line_end(text, p)
+        let line: u8[] = text[p:eol]
+        if cg_line_is_mount(line, want_v2, ctrl) == 1 {
+            let out: u8[] = cg_mountbuf()
+            let cg_field = fn(line: u8[], k: i64, out: u8[]) -> i64 {
+                if cg_field_bounds(line, k) == 0 {
+                    return 0
+                }
+                let field: u8[] = line[cg_fs:cg_fe]
+                cg_copy_span(out, field)
+            }
+            if cg_field(line, 4, out) == 1 {
+                return 1
+            }
+        }
+        p = eol + 1
+    }
+    0
+}
+
+// Resolves `root` + family to the full directory to start walking from, leaving it in cg_dir and
+// the length that the ancestor walk may not cross in cg_base_len. Returns 0 if there is no usable
+// cgroup (no file, no mount, garbage): the caller then falls back to the host.
+fn cg_resolve_dir(root: u8[], ctrl: string) -> i64 {
+    if cg_find_path(root, ctrl) == 0 {
+        return 0
+    }
+    if cg_path(root, CG_LIT_MOUNTINFO) == 0 {
+        return 0
+    }
+    if cg_mountinfo_find(cg_v2, ctrl) == 0 {
+        return 0
+    }
+    let dir: u8[] = cg_dirbuf()
+    let mount: u8[] = cg_mountbuf()
+    let cgpath: u8[] = cg_cgpathbuf()
+    let mut n = cg_put(dir, 0, root)
+    n = cg_put(dir, n, mount)
+    n = cg_put(dir, n, cgpath)
+    if cg_terminate(dir, n) == 0 {
+        return 0
+    }
+    cg_base_len = slice_cstr_len(root) + slice_cstr_len(mount)
+    1
+}
+
+// ── Value parsing ──────────────────────────────────────────────────────────────────────────
+
+fn cg_is_space(c: i64) -> i64 {
+    if c == 32 {
+        return 1
+    }
+    if c == 9 {
+        return 1
+    }
+    if c == 10 {
+        return 1
+    }
+    if c == 13 {
+        return 1
+    }
+    0
+}
+
+// Splits the NUL-terminated text of `s` into up to two whitespace-separated tokens, stored in
+// cg_ts0/te0 and cg_ts1/te1. Returns the token count, or -1 if there are more than two ("two
+// fields where one is expected" is garbage, not a number).
+fn cg_tokenize(s: u8[]) -> i64 {
+    let mut n = 0
+    let mut i = 0
+    for {
+        while cg_is_space(cg_byte(s, i)) == 1 {
+            i = i + 1
+        }
+        if cg_byte(s, i) == 0 {
+            break
+        }
+        if n >= 2 {
+            return 0 - 1
+        }
+        let start = i
+        while cg_byte(s, i) != 0 && cg_is_space(cg_byte(s, i)) == 0 {
+            i = i + 1
+        }
+        if n == 0 {
+            cg_ts0 = start
+            cg_te0 = i
+        } else {
+            cg_ts1 = start
+            cg_te1 = i
+        }
+        n = n + 1
+    }
+    n
+}
+
+// Token `w` (0 or 1) of the file buffer.
+fn cg_tok(w: i64) -> u8[] {
+    let all: u8[] = cg_file()
+    if w == 0 {
+        return all[cg_ts0:cg_te0]
+    }
+    all[cg_ts1:cg_te1]
+}
+
+fn cg_tok_digits(w: i64) -> i64 {
+    let t: u8[] = cg_tok(w)
+    if t.len <= 0 {
+        return 0
+    }
+    let mut i = 0
+    while i < t.len {
+        let c = t[i]
+        if c < 48 || c > 57 {
+            return 0
+        }
+        i = i + 1
+    }
+    1
+}
+
+fn cg_tok_eq(w: i64, lit: string) -> i64 {
+    let t: u8[] = cg_tok(w)
+    slice_eq_str(t, lit)
+}
+
+fn cg_tok_int(w: i64) -> i64 {
+    let t: u8[] = cg_tok(w)
+    slice_atoi(t)
+}
+
+fn cg_ceil_div(q: i64, p: i64) -> i64 {
+    if p <= 0 {
+        return 1
+    }
+    let mut r = (q + p - 1) / p
+    if r < 1 {
+        r = 1
+    }
+    r
+}
+
+// Returns the CPU count imposed by a v2 cpu.max file ("<quota> <period>" or "max <period>"), or
+// -1 for max / unreadable / garbage. A missing or non-positive period uses the kernel default of
+// 100000 microseconds.
+fn cg_parse_cpu_v2() -> i64 {
+    let all: u8[] = cg_file()
+    let cnt = cg_tokenize(all)
+    if cnt != 2 {
+        return 0 - 1
+    }
+    if cg_tok_eq(0, CG_LIT_MAX) == 1 {
+        return 0 - 1
+    }
+    if cg_tok_digits(0) == 0 {
+        return 0 - 1
+    }
+    if cg_tok_digits(1) == 0 {
+        return 0 - 1
+    }
+    let q = cg_tok_int(0)
+    let mut p = cg_tok_int(1)
+    if p <= 0 {
+        p = 100000
+    }
+    cg_ceil_div(q, p)
+}
+
+// Returns the v1 cpu.cfs_period_us value, or -1 for unreadable / garbage.
+
+// Returns the v1 memory.limit_in_bytes value in bytes, or -1 for unlimited / unreadable /
+// garbage. A value at or above 2^60 is the kernel's "no limit" marker.
+fn cg_parse_mem_v1() -> i64 {
+    let all: u8[] = cg_file()
+    let cnt = cg_tokenize(all)
+    if cnt != 1 {
+        return 0 - 1
+    }
+    if cg_tok_digits(0) == 0 {
+        return 0 - 1
+    }
+    let v = cg_tok_int(0)
+    if v >= CG_GIANT {
+        return 0 - 1
+    }
+    v
+}
+
+// ── Ancestor walk ─────────────────────────────────────────────────────────────────────────
+
+// Reads one limit at the current cg_dir and returns it, or -1 for no constraint at this level.
+fn cg_level_limit(kind: i64) -> i64 {
+    let dir: u8[] = cg_dirbuf()
+    if kind == CG_KIND_CPU_V2 {
+        if cg_path(dir, CG_LIT_CPU_MAX) == 0 {
+            return 0 - 1
+        }
+        if cg_read_into() == 0 {
+            return 0 - 1
+        }
+        return cg_parse_cpu_v2()
+    }
+    if kind == CG_KIND_CPU_V1 {
+        if cg_path(dir, CG_LIT_CPU_QUOTA) == 0 {
+            return 0 - 1
+        }
+        if cg_read_into() == 0 {
+            return 0 - 1
+        }
+        // Returns the v1 cpu.cfs_quota_us value, or -1 for unlimited / unreadable / garbage.
+        let cg_parse_cpu_v1_quota = fn() -> i64 {
+            let all: u8[] = cg_file()
+            let cnt = cg_tokenize(all)
+            if cnt != 1 {
+                return 0 - 1
+            }
+            if cg_tok_eq(0, CG_LIT_NEG1) == 1 {
+                return 0 - 1
+            }
+            if cg_tok_digits(0) == 0 {
+                return 0 - 1
+            }
+            cg_tok_int(0)
+        }
+        let quota = cg_parse_cpu_v1_quota()
+        if quota < 0 {
+            return 0 - 1
+        }
+        let mut period = 0 - 1
+        if cg_path(dir, CG_LIT_CPU_PERIOD) == 1 {
+            if cg_read_into() == 1 {
+                let cg_parse_cpu_v1_period = fn() -> i64 {
+                    let all: u8[] = cg_file()
+                    let cnt = cg_tokenize(all)
+                    if cnt != 1 {
+                        return 0 - 1
+                    }
+                    if cg_tok_digits(0) == 0 {
+                        return 0 - 1
+                    }
+                    cg_tok_int(0)
+                }
+                period = cg_parse_cpu_v1_period()
+            }
+        }
+        if period <= 0 {
+            period = 100000
+        }
+        return cg_ceil_div(quota, period)
+    }
+    if kind == CG_KIND_MEM_V2 {
+        if cg_path(dir, CG_LIT_MEM_MAX) == 0 {
+            return 0 - 1
+        }
+        if cg_read_into() == 0 {
+            return 0 - 1
+        }
+        // Returns the v2 memory.max value in bytes, or -1 for max / unreadable / garbage.
+        let cg_parse_mem_v2 = fn() -> i64 {
+            let all: u8[] = cg_file()
+            let cnt = cg_tokenize(all)
+            if cnt != 1 {
+                return 0 - 1
+            }
+            if cg_tok_eq(0, CG_LIT_MAX) == 1 {
+                return 0 - 1
+            }
+            if cg_tok_digits(0) == 0 {
+                return 0 - 1
+            }
+            cg_tok_int(0)
+        }
+        return cg_parse_mem_v2()
+    }
+    if cg_path(dir, CG_LIT_MEM_LIMIT) == 0 {
+        return 0 - 1
+    }
+    if cg_read_into() == 0 {
+        return 0 - 1
+    }
+    cg_parse_mem_v1()
+}
+
+// Walks from the process's cgroup directory up to and including the mount point, keeping the
+// tightest finite limit. Never reads above the mount point: that would be the host's cgroup, not
+// this process's.
+fn cg_walk(kind: i64) -> i64 {
+    let base = cg_base_len
+    let dir: u8[] = cg_dirbuf()
+    let mut len = slice_cstr_len(dir)
+    let mut best = 0 - 1
+    while len >= base {
+        let cand = cg_level_limit(kind)
+        if cand >= 0 && (best < 0 || cand < best) {
+            best = cand
+        }
+        if len == base {
+            break
+        }
+        let mut k = len - 1
+        while k > base && cg_byte(dir, k) != 47 {
+            k = k - 1
+        }
+        if k < base {
+            break
+        }
+        len = k
+        cg_terminate(dir, len)
+    }
+    best
+}
+
+// ── Host limits ───────────────────────────────────────────────────────────────────────────
+
+fn cg_host_cpus() -> i64 {
+    let mask: u8[128]
+    for z in 0..128 {
+        mask[z] = 0
+    }
+    unsafe { let r = syscall(SYS_sched_getaffinity, 0, 128, mask) }
+    if r < 0 {
+        return 1
+    }
+    let mut n = r
+    if n > 128 {
+        n = 128
+    }
+    let bytes: u8[] = mask[0:128]
+    let mut i = 0
+    let mut count = 0
+    while i < n {
+        let mut x = cg_byte(bytes, i)
+        while x != 0 {
+            count = count + (x & 1)
+            x = x >> 1
+        }
+        i = i + 1
+    }
+    if count < 1 {
+        return 1
+    }
+    count
+}
+
+// Parses the `MemTotal:` line of the /proc/meminfo text, in kB. Returns 0 if absent.
+fn cg_parse_meminfo(text: u8[]) -> i64 {
+    let mut p = 0
+    while p < text.len {
+        let eol = cg_line_end(text, p)
+        let line: u8[] = text[p:eol]
+        if slice_starts_with_str(line, CG_LIT_MEMTOTAL) == 1 {
+            let mut q = strlen(CG_LIT_MEMTOTAL.utf8)
+            while q < line.len && (cg_byte(line, q) == 32 || cg_byte(line, q) == 9) {
+                q = q + 1
+            }
+            let digits: u8[] = line[q:line.len]
+            return slice_atoi(digits)
+        }
+        p = eol + 1
+    }
+    0
+}
+
+// Physical RAM in bytes: /proc/meminfo under `root`, else sysinfo(2), else 0.
+fn cg_host_mem(root: u8[]) -> i64 {
+    if cg_path(root, CG_LIT_MEMINFO) == 1 {
+        let n = cg_read()
+        if n > 0 {
+            let all: u8[] = cg_file()
+            let text: u8[] = all[0:n]
+            let kb = cg_parse_meminfo(text)
+            if kb > 0 {
+                return kb * 1024
+            }
+        }
+    }
+    // struct sysinfo as 16 words: totalram is word 4 (byte 32), mem_unit is the low half of
+    // word 13 (byte 104).
+    let si: i64[16]
+    unsafe { let r = syscall(SYS_sysinfo, si) }
+    if r < 0 {
+        return 0
+    }
+    let mut unit = si[13] & 4294967295
+    if unit == 0 {
+        unit = 1
+    }
+    si[4] * unit
+}
+
+// ── Public contract ───────────────────────────────────────────────────────────────────────
+
+fn cg_cpu_limit(root: u8[]) -> i64 {
+    if cg_resolve_dir(root, CG_LIT_CPU) == 0 {
+        return 0 - 1
+    }
+    if cg_v2 == 1 {
+        return cg_walk(CG_KIND_CPU_V2)
+    }
+    cg_walk(CG_KIND_CPU_V1)
+}
+
+fn cg_mem_limit(root: u8[]) -> i64 {
+    if cg_resolve_dir(root, CG_LIT_MEMORY) == 0 {
+        return 0 - 1
+    }
+    if cg_v2 == 1 {
+        return cg_walk(CG_KIND_MEM_V2)
+    }
+    cg_walk(CG_KIND_MEM_V1)
+}
+
+pub fn cg_effective_cpus(root: u8[]) -> i64 {
+    let host = cg_host_cpus()
+    let cg = cg_cpu_limit(root)
+    if cg < 1 {
+        return host
+    }
+    if cg < host {
+        return cg
+    }
+    host
+}
+
+pub fn cg_effective_mem_bytes(root: u8[]) -> i64 {
+    let host = cg_host_mem(root)
+    let cg = cg_mem_limit(root)
+    if cg < 0 {
+        return host
+    }
+    if host <= 0 {
+        return cg
+    }
+    if cg < host {
+        return cg
+    }
+    host
+}

@@ -1,0 +1,175 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// lib/x86_64/linux/kernel/6.18/kernel/printk.snd -
+// printk console output subsystem for Linux x86_64 6.18, implemented in Sond.
+//
+// printk is the kernel's primary logging mechanism. It prefixes messages with
+// a log-level tag (e.g. "<4>" for KERN_WARNING) and emits them via the serial
+// console (COM1, 8250 UART, 0x3F8).
+//
+// Usage: include "printk.snd" from your kernel module.
+// Call printk(dev, level, msg) where msg is a NUL-terminated buffer.
+//
+// Note: this file does NOT include 8250.snd, so it compiles standalone with
+// --emit-header. For full functionality on real hardware, serial8250_init()
+// must be called first (from the UART driver).
+//
+// The seam: every function down to printk_send_byte takes a `dev` parameter
+// instead of calling outb/inb on 0x3F8/0x3FB directly. `dev == 0` means "use
+// the real COM1 hardware" (production and printk_demo pass 0); any other
+// value is a handle from mock_port_new() (lib/x86_64/linux/mocks.snd), and
+// the byte goes through mock_port_out/mock_port_in instead. This is what
+// lets a hosted test assert the exact "<4>message\n" byte sequence printk
+// writes, on a machine with no COM1 (the reason this file was at 0% coverage
+// before the seam existed: outb executed from ring 3 in a hosted test process
+// is a privileged instruction and simply crashes).
+
+include "x86_64/linux/mocks.snd"
+include "any/text.snd"
+
+// Where the bytes go: the real COM1 (`real` is 1) or a mock port that records them.
+struct PrintkDev { real: i64, mock: *MockPort }
+
+// The real COM1 hardware (production and printk_demo use this).
+pub fn printk_dev_hw() -> *PrintkDev {
+    let d: *PrintkDev = heap_alloc(16) as *PrintkDev
+    d.real = 1
+    d.mock = mock_port_new()
+    d
+}
+
+// A mock port in place of the hardware, so a hosted test can see the bytes.
+pub fn printk_dev_mock(p: *MockPort) -> *PrintkDev {
+    let d: *PrintkDev = heap_alloc(16) as *PrintkDev
+    d.real = 0
+    d.mock = p
+    d
+}
+
+// ── Log levels (match Linux 6.18 / printk levels) ──────────────────────────
+
+let KERN_EMERG   = 0   // system is unusable
+let KERN_ALERT   = 1   // action must be taken immediately
+let KERN_CRIT    = 2   // critical conditions
+let KERN_ERR     = 3   // error conditions
+let KERN_WARNING = 4   // warning conditions
+let KERN_NOTICE  = 5   // normal but significant condition
+let KERN_INFO    = 6   // informational
+let KERN_DEBUG   = 7   // debug-level messages
+
+// ── UART COM1 helper (inline, self-contained) ──────────────────────────────
+
+// LSR bit 5 = Transmitter Holding Register Empty
+// We use the literal 32 (1 << 5) to avoid naming conflicts with 8250.snd's LSR_THRE.
+
+// Wait for THR to be empty (LSR bit 5), then send one byte.
+// `dev`: the real COM1 hardware (inb/outb on 0x3FB/0x3F8), or a mock port so a
+// test can prime the LSR and record the write instead.
+fn printk_send_byte(dev: PrintkDev, byte: i64) {
+    for {
+        let lsr = if dev.real == 1 { inb(0x3FB) } else { mock_port_in(dev.mock, 0x3FB) }
+        if lsr & 32 != 0 { break }
+    }
+    if dev.real == 1 {
+        outb(0x3F8, byte)
+    } else {
+        mock_port_out(dev.mock, 0x3F8, byte)
+    }
+}
+
+// ── printk core ─────────────────────────────────────────────────────────────
+
+// printk, the core logging function.
+// dev: real COM1 hardware or a mock port (see printk_send_byte).
+// level: KERN_* constant (0..7)
+// msg: the message text.
+//
+// Output format: <level>message\n  (e.g. <4>warning message\n)
+//
+// The function emits each byte directly via outb to COM1 port 0x3F8,
+// waiting for the UART THR to be empty before each write.
+// This is a minimal implementation, a full printk would also:
+//   - handle format strings (%d, %s, %x, etc.)
+//   - support log-level filtering (console_loglevel)
+//   - fall back to other consoles (console_drivers)
+//   - print CPU/PID/timestamp metadata
+fn printk(dev: PrintkDev, level: i64, msg: string) {
+    // Emit level tag: '<' + digit + '>'
+    printk_send_byte(dev, 60)   // '<' = 0x3C
+    printk_send_byte(dev, level + 48)  // digit '0'..'7' = ASCII 48..55
+    printk_send_byte(dev, 62)   // '>' = 0x3E
+
+    // Emit the message byte by byte
+    let text = text_view(msg)
+    for i in 0..text.len {
+        printk_send_byte(dev, text[i])
+    }
+
+    // Emit '\n' to terminate the line
+    printk_send_byte(dev, 10)  // LF
+}
+
+// ── Convenience macros, Linux naming convention & semantics ────────────────
+// Each takes the same `dev` seam as printk/printk_send_byte and just forwards it.
+
+fn pr_emerg(dev: PrintkDev, msg: string) {
+    printk(dev, KERN_EMERG, msg)
+}
+
+fn pr_alert(dev: PrintkDev, msg: string) {
+    printk(dev, KERN_ALERT, msg)
+}
+
+fn pr_crit(dev: PrintkDev, msg: string) {
+    printk(dev, KERN_CRIT, msg)
+}
+
+fn pr_err(dev: PrintkDev, msg: string) {
+    printk(dev, KERN_ERR, msg)
+}
+
+fn pr_warn(dev: PrintkDev, msg: string) {
+    printk(dev, KERN_WARNING, msg)
+}
+
+fn pr_notice(dev: PrintkDev, msg: string) {
+    printk(dev, KERN_NOTICE, msg)
+}
+
+fn pr_info(dev: PrintkDev, msg: string) {
+    printk(dev, KERN_INFO, msg)
+}
+
+fn pr_debug(dev: PrintkDev, msg: string) {
+    printk(dev, KERN_DEBUG, msg)
+}
+
+// ── Standalone demo ────────────────────────────────────────────────────────
+// To compile standalone: sondc kernel/printk.snd --uefi -o printk-demo.efi
+// On real hardware, serial8250_init() must be called before using printk.
+// It only ever talks to real COM1 hardware.
+
+// (No attribute here: Sond has no `#[...]` syntax. An unknown one is silently
+//  swallowed by the lexer today, and it takes the next declaration with it.)
+fn printk_demo() -> i64 {
+    let hw = printk_dev_hw()
+    outb(0x3F9, 0x00)
+    outb(0x3FB, 0x80)
+    outb(0x3F8, 3)
+    outb(0x3F9, 0x00)
+    outb(0x3FB, 0x03)
+    outb(0x3FA, 0xC7)
+    // printk() always appends its own trailing '\n' (see its doc comment),
+    // so the message text below must NOT carry one, or the real COM1 output
+    // would show a blank line after every entry. (Bug found while adding
+    // test coverage: these five calls used to end their literals in "\n",
+    // doubling up with printk's own LF and never showing up in any test
+    // because this file had 0% coverage before the mock_port seam existed.)
+    printk(hw, KERN_INFO, "boot: printk ready")
+    printk(hw, KERN_WARNING, "printk works with all levels")
+    pr_info(hw, "via pr_info")
+    pr_err(hw, "via pr_err")
+    pr_warn(hw, "via pr_warn")
+    0
+}

@@ -1,0 +1,75 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+//   sond test lib/x86_64/linux/sys_test.snd
+include "x86_64/linux/sys.snd"
+include "x86_64/linux/io.snd"
+include "x86_64/linux/os.snd"
+include "any/text.snd"
+include "x86_64/linux/testing.snd"
+
+test "a pipe carries bytes from its write end to its read end" {
+    let fds: i32[2]
+    assert_eq(sys_pipe(fds), 0)
+    assert_eq(write_buf(fds[1], text_view("hi"), 2), 2)
+    let buf: u8[8]
+    assert_eq(read_buf(fds[0], buf, 8), 2)
+    assert_eq(buf[0], 104)
+    assert_eq(sys_is_regular(fds[0]), 0)
+    close_fd(fds[0])
+    close_fd(fds[1])
+}
+
+test "a forked child reports its exit code to wait" {
+    let pid = sys_fork()
+    if pid == 0 {
+        os_exit(7)
+    }
+    let st: i64[1]
+    assert_eq(sys_wait4(pid, st, 0), pid)
+    assert_eq(sys_exit_code(st[0]), 7)
+}
+
+test "a regular file reports its kind and size" {
+    let fd = open_file_str("__systest.txt", O_WRONLY | O_CREAT | O_TRUNC, 420)
+    write_buf(fd, text_view("hello"), 5)
+    close_fd(fd)
+    let rd = open_file_str("__systest.txt", 0, 0)
+    assert_eq(sys_is_regular(rd), 1)
+    assert_eq(sys_file_size(rd), 5)
+    let dir = open_file_str(".", 0, 0)
+    assert_eq(sys_is_regular(dir), 0)
+    assert_eq(sys_is_regular(0 - 1), 0)
+    close_fd(rd)
+    close_fd(dir)
+}
+
+test "shutdown of a closed descriptor reports an error" {
+    assert(sys_shutdown(0 - 1, 1) < 0)
+}
+
+test "sleep waits at least as long as asked" {
+    let t0 = os_monotonic_ms()
+    sys_sleep_ms(30)
+    assert(os_monotonic_ms() - t0 >= 30)
+    sys_sleep_ms(0)
+    sys_sleep_ms(0 - 5)
+}
+
+test "a blocked SIGTERM stays pending until it is polled once" {
+    sys_block_sigterm()
+    assert_eq(sys_sigterm_pending(), 0)
+    assert_eq(sys_kill(sys_getpid(), 15), 0)
+    assert_eq(sys_sigterm_pending(), 1)
+    assert_eq(sys_sigterm_pending(), 0)
+}
+
+test "a child that dies with its parent can ask for it" {
+    assert_eq(sys_die_with_parent(), 0)
+}
+
+test "the user id is the one the process runs as" {
+    let uid = sys_getuid()
+    assert(uid >= 0)
+    assert_eq(uid, sys_getuid())
+}

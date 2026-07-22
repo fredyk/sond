@@ -1,0 +1,210 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Tests for the growable byte buffer (lib/x86_64/linux/bytes.snd).
+//   sond test lib/x86_64/linux/bytes_test.snd
+include "x86_64/linux/bytes.snd"
+include "x86_64/linux/testing.snd"
+
+// Byte access with the bound checked at run time, for buffers whose length is known only at
+// run time.
+fn get8(s: u8[], i: i64) -> i64 {
+    let mut r = 0
+    if i >= 0 && i < s.len { r = s[i] }
+    r
+}
+
+fn set8(s: u8[], i: i64, v: i64) {
+    if i >= 0 && i < s.len { s[i] = v }
+}
+
+test "a new buffer is empty" {
+    let b: *Bytes = bytes_new()
+    assert_eq(bytes_len(b), 0)
+}
+
+test "push then read back" {
+    let b: *Bytes = bytes_new()
+    bytes_push(b, 65)
+    bytes_push(b, 66)
+    bytes_push(b, 67)
+    assert_eq(bytes_len(b), 3)
+    assert_eq(bytes_get(b, 0), 65)
+    assert_eq(bytes_get(b, 1), 66)
+    assert_eq(bytes_get(b, 2), 67)
+}
+
+test "bytes_get outside the buffer reads zero" {
+    let b: *Bytes = bytes_from_str("ab")
+    assert_eq(bytes_get(b, 2), 0)
+    assert_eq(bytes_get(b, 0 - 1), 0)
+}
+
+test "growing past the initial capacity preserves the data" {
+    let b: *Bytes = bytes_new()
+    let mut i = 0
+    for i < 100 { bytes_push(b, i & 255)  i = i + 1 }
+    assert_eq(bytes_len(b), 100)
+    assert_eq(bytes_get(b, 0), 0)
+    assert_eq(bytes_get(b, 50), 50)
+    assert_eq(bytes_get(b, 99), 99)
+}
+
+test "bytes_from_cstr copies a string literal" {
+    let b: *Bytes = bytes_from_cstr("Hi!")
+    assert_eq(bytes_len(b), 3)
+    assert_eq(bytes_get(b, 0), 72)
+    assert_eq(bytes_get(b, 2), 33)
+}
+
+test "bytes_eq: equal buffers" {
+    assert_eq(bytes_eq(bytes_from_str("GET"), bytes_from_str("GET")), 1)
+}
+
+test "bytes_eq: different length" {
+    assert_eq(bytes_eq(bytes_from_str("GET"), bytes_from_str("POST")), 0)
+}
+
+test "bytes_eq: same length, different bytes" {
+    assert_eq(bytes_eq(bytes_from_str("GET"), bytes_from_str("PUT")), 0)
+}
+
+test "bytes_equal compares two byte slices by content" {
+    let a: u8[] = bytes_data(bytes_from_str("key"))
+    let b: u8[] = bytes_data(bytes_from_str("key"))
+    let c: u8[] = bytes_data(bytes_from_str("kez"))
+    assert_eq(bytes_equal(a, b), 1)
+    assert_eq(bytes_equal(a, c), 0)
+    assert_eq(bytes_equal(a, bytes_data(bytes_from_str("ke"))), 0)
+}
+
+test "bytes_index_of: found" {
+    assert_eq(bytes_index_of(bytes_from_str("a/b"), 47), 1)
+}
+
+test "bytes_index_of: not found" {
+    assert_eq(bytes_index_of(bytes_from_str("abc"), 47), 0 - 1)
+}
+
+test "bytes_index_of_from starts at the offset" {
+    let b: *Bytes = bytes_from_str("a b c")
+    assert_eq(bytes_index_of_from(b, 32, 2), 3)
+}
+
+test "bytes_slice extracts a subrange" {
+    let b: *Bytes = bytes_from_str("GET /x")
+    let path: *Bytes = bytes_slice(b, 4, 6)
+    assert_eq(bytes_len(path), 2)
+    assert_eq(bytes_get(path, 0), 47)
+    assert_eq(bytes_get(path, 1), 120)
+}
+
+test "bytes_append_cstr appends a literal" {
+    let b: *Bytes = bytes_from_str("AB")
+    bytes_append_cstr(b, "CD")
+    assert_eq(bytes_len(b), 4)
+    assert_eq(bytes_get(b, 3), 68)
+}
+
+test "bytes_append concatenates buffers" {
+    let a: *Bytes = bytes_from_str("foo")
+    bytes_append(a, bytes_from_str("bar"))
+    assert_eq(bytes_eq(a, bytes_from_str("foobar")), 1)
+}
+
+test "bytes_append_int: zero" {
+    let b: *Bytes = bytes_new()
+    bytes_append_int(b, 0)
+    assert_eq(bytes_eq(b, bytes_from_str("0")), 1)
+}
+
+test "bytes_append_int: multi-digit" {
+    let b: *Bytes = bytes_new()
+    bytes_append_int(b, 1234)
+    assert_eq(bytes_eq(b, bytes_from_str("1234")), 1)
+}
+
+test "bytes_from_raw copies a slice of bytes" {
+    let mem: u8[] = heap_alloc(3)
+    set8(mem, 0, 65)
+    set8(mem, 1, 66)
+    set8(mem, 2, 67)
+    let b: *Bytes = bytes_from_raw(mem)
+    assert_eq(bytes_eq(b, bytes_from_str("ABC")), 1)
+}
+
+test "bytes_from_str with a literal gives its UTF-8 bytes" {
+    let b: *Bytes = bytes_from_str("añb")
+    assert_eq(bytes_len(b), 4)
+    assert_eq(bytes_get(b, 0), 97)
+    assert_eq(bytes_get(b, 1), 195)
+    assert_eq(bytes_get(b, 2), 177)
+    assert_eq(bytes_get(b, 3), 98)
+}
+
+test "bytes_from_str with an empty literal gives an empty buffer" {
+    assert_eq(bytes_len(bytes_from_str("")), 0)
+}
+
+test "bytes_append_str appends the UTF-8 bytes to an existing buffer" {
+    let b: *Bytes = bytes_from_str("año")
+    bytes_append_str(b, "ñ")
+    assert_eq(bytes_len(b), 6)
+    assert_eq(bytes_get(b, 0), 97)
+    assert_eq(bytes_get(b, 1), 195)
+    assert_eq(bytes_get(b, 2), 177)
+    assert_eq(bytes_get(b, 3), 111)
+    assert_eq(bytes_get(b, 4), 195)
+    assert_eq(bytes_get(b, 5), 177)
+}
+
+test "bytes_append_str with an empty literal leaves the buffer untouched" {
+    let b: *Bytes = bytes_from_str("ok")
+    bytes_append_str(b, "")
+    assert_eq(bytes_len(b), 2)
+    assert_eq(bytes_get(b, 0), 111)
+    assert_eq(bytes_get(b, 1), 107)
+}
+
+test "bytes_from_str with a variable gives the same UTF-8 bytes as the literal" {
+    let s: string = "añb"
+    let b: *Bytes = bytes_from_str(s)
+    assert_eq(bytes_len(b), 4)
+    assert_eq(bytes_get(b, 0), 97)
+    assert_eq(bytes_get(b, 1), 195)
+    assert_eq(bytes_get(b, 2), 177)
+    assert_eq(bytes_get(b, 3), 98)
+}
+
+// bytes_data is the used part of the buffer as a slice: what a caller writes to a descriptor
+// or compares. Its length is the buffer's length, never the spare capacity.
+test "bytes_data is exactly the used bytes" {
+    let b: *Bytes = bytes_from_str("ABC")
+    let d: u8[] = bytes_data(b)
+    assert_eq(d.len, 3)
+    assert_eq(get8(d, 0), 65)
+    assert_eq(get8(d, 2), 67)
+}
+
+test "bytes_data tracks the buffer as it grows" {
+    let b: *Bytes = bytes_new()
+    let mut i = 0
+    for i < 64 { bytes_push(b, i & 255)  i = i + 1 }
+    let d: u8[] = bytes_data(b)
+    assert_eq(d.len, 64)
+    assert_eq(get8(d, 63), 63)
+}
+
+test "bytes_from_prefix copies a prefix and refuses one outside the slice" {
+    let src: u8[4] = text_view("abcd")
+    assert_eq(bytes_eq(bytes_from_prefix(src, 2), bytes_from_str("ab")), 1)
+    assert_eq(bytes_len(bytes_from_prefix(src, 0)), 0)
+    assert_eq(bytes_len(bytes_from_prefix(src, 5)), 0)
+    assert_eq(bytes_len(bytes_from_prefix(src, 0 - 1)), 0)
+}
+
+test "bytes_append_int: a negative number gets its sign" {
+    let b = bytes_new()
+    bytes_append_int(b, 0 - 42)
+    assert_eq(bytes_eq(b, bytes_from_str("-42")), 1)
+}
