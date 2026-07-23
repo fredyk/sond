@@ -1,0 +1,779 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Tests for lib/any/tls/testserver.snd, the loopback TLS 1.3 server the client suites drive.
+//
+// A test double that nothing tests is a second implementation with no test on it: when it and
+// the client disagree, the client is the one that gets blamed. So the server is exercised here
+// by the real client (`tls_connect`), which is the only thing that can say the bytes it puts on
+// the wire are TLS: the handshake either completes against it or it does not.
+
+unsafe
+
+include "any/tls/testserver.snd"
+include "x86_64/linux/testing.snd"
+
+let HEX_UP: string = "0A1B2C3DFF"
+let HEX_LO: string = "0a1b2c3dff"
+let NO_ALPN: string = ""
+
+let mut ts_roots: u8[32]
+let mut ts_resp: u8[160000]
+let mut ts_hexbuf: u8[64]
+let mut ts_der: u8[128]
+let mut ts_val: u8[32]
+
+// Listen on `port` and fork: the child serves one TLS exchange and exits, the parent gets the
+// listening fd back. Returns (pid << 32) | sfd.
+fn ts_spawn(port: i64, certlen: i64) -> i64 {
+    let sfd = sock(AF_INET, SOCK_STREAM, 0)
+    set_reuseaddr(sfd)
+    let sa: i64[2]
+    sockaddr_in_build(sa, 0x7f000001, port)
+    bind_sock(sfd, sa, 16)
+    listen_sock(sfd, 4)
+    unsafe { let pid = syscall(SYS_fork) }
+    if pid == 0 {
+        let afd = accept_sock(sfd, 0, 0)
+        unsafe {
+            if afd < 0 { syscall(SYS_exit, 2) }
+            tlssrv_serve(afd, certlen)
+            close_fd(afd)
+            syscall(SYS_exit, 0)
+        }
+    }
+    (pid << 32) | sfd
+}
+
+// Reap the child and assert it left of its own accord with status 0. A server that wrote to a
+// socket the client had already closed would die of SIGPIPE instead, and the low seven bits of
+// the wait status would carry the signal: "the client got its answer" and "the server survived
+// giving it" are different claims, and only one of them is visible from the client side.
+fn ts_reap(pid: i64) {
+    let st: i64[1]
+    unsafe { syscall(SYS_wait4, pid, st, 0, 0) }
+    assert_eq(st[0] & 0x7f, 0)          // not killed by a signal
+    assert_eq((st[0] >> 8) & 0xff, 0)   // exit code 0
+}
+
+test "tls testserver: a real client completes the handshake and reads the served response" {
+    let certlen = tlssrv_setup()
+    let ts_roots = x509_list_new()
+    x509_list_add(ts_roots, tlssrv_cert(), certlen)
+    let both = ts_spawn(55501, certlen)
+    let pid = both >> 32
+    let sfd = both & 0xffffffff
+
+    let host: string = "127.0.0.1"
+    let sni: string = "sond.test"
+    let alpn: string = "http/1.1"
+    let now: string = "20270101000000"
+    let sess = tls_connect(tls_text(host), 55501, tls_text(sni), 9, tls_text(alpn), 8, ts_roots, 1, tls_text(now))
+    assert_eq(tls_sess_ok(sess), 1)
+
+    // Anything at all: the server reads one application record and answers, it does not parse
+    // the request. What is under test is that the record arrives readable at the other end.
+    let req: string = "GET / HTTP/1.1\r\n\r\n"
+    assert_eq(tls_write(sess, tls_text(req), req.len), req.len)
+
+    let want: string = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi"
+    let n = tls_read(sess, ts_resp, 20000)
+    assert_eq(n, want.len)
+    for i in 0..n { assert_eq(tls_byte(ts_resp, i), tls_byte(tls_text(want), i)) }
+
+    // And it hangs up the way a real server does, with a close_notify rather than by vanishing.
+    assert_eq(tls_read(sess, ts_resp, 20000), 0)
+    assert_eq(tls_sess_alert(sess), 256)      // level 1 (warning), description 0
+
+    tls_close(sess)
+    close_fd(sfd)
+    ts_reap(pid)
+}
+
+test "tls testserver: a client that rejects the certificate leaves the server exiting cleanly" {
+    // The certificate names sond.test, so a client asking for wrong.test must refuse the chain
+    // and hang up in the middle of the exchange. The server has to notice its reads coming back
+    // empty and leave, instead of going on to write into a dead socket.
+    let certlen = tlssrv_setup()
+    let ts_roots = x509_list_new()
+    x509_list_add(ts_roots, tlssrv_cert(), certlen)
+    let both = ts_spawn(55502, certlen)
+    let pid = both >> 32
+    let sfd = both & 0xffffffff
+
+    let host: string = "127.0.0.1"
+    let sni: string = "wrong.test"
+    let now: string = "20270101000000"
+    assert_eq(tls_sess_ok(tls_connect(tls_text(host), 55502, tls_text(sni), 10, tls_text(NO_ALPN), 0, ts_roots, 1, tls_text(now))), 0)
+    close_fd(sfd)
+    ts_reap(pid)
+}
+
+test "tls testserver: a peer that never sends a ClientHello is not answered" {
+    let certlen = tlssrv_setup()
+    let both = ts_spawn(55503, certlen)
+    let pid = both >> 32
+    let sfd = both & 0xffffffff
+
+    let fd = sock(AF_INET, SOCK_STREAM, 0)
+    let sa: i64[2]
+    sockaddr_in_build(sa, 0x7f000001, 55503)
+    assert(connect_sock(fd, sa, 16) >= 0)
+    close_fd(fd)                              // hang up before saying anything
+    close_fd(sfd)
+    ts_reap(pid)
+}
+
+test "tls testserver: hex loads both cases of a-f, and says how many bytes it wrote" {
+    // The certificate is written in lowercase, so the uppercase branch is reached by nothing
+    // else in the suite: a wrong digit there would quietly corrupt any vector added in capitals.
+    assert_eq(tlssrv_hex_load(HEX_UP, ts_hexbuf), 5)
+    assert_eq(tls_byte(ts_hexbuf, 0), 0x0a)
+    assert_eq(tls_byte(ts_hexbuf, 1), 0x1b)
+    assert_eq(tls_byte(ts_hexbuf, 2), 0x2c)
+    assert_eq(tls_byte(ts_hexbuf, 3), 0x3d)
+    assert_eq(tls_byte(ts_hexbuf, 4), 0xff)
+    for i in 0..5 { tls_set(ts_hexbuf, i, 0) }
+    assert_eq(tlssrv_hex_load(HEX_LO, ts_hexbuf), 5)
+    assert_eq(tls_byte(ts_hexbuf, 0), 0x0a)
+    assert_eq(tls_byte(ts_hexbuf, 4), 0xff)
+}
+
+test "tls testserver: a DER integer drops leading zeros and pads what would read as negative" {
+    // Both are what an ECDSA signature runs into: r or s is a 32-byte big-endian value, and DER
+    // wants it minimal and signed. Getting either wrong produces a signature that some verifiers
+    // accept and others reject, which is the worst kind of broken.
+    for i in 0..32 { tls_set(ts_val, i, 0) }
+    tls_set(ts_val, 31, 0x05)
+    assert_eq(tlssrv_der_int(ts_der, 0, ts_val), 3)
+    assert_eq(tls_byte(ts_der, 0), 2)
+    assert_eq(tls_byte(ts_der, 1), 1)
+    assert_eq(tls_byte(ts_der, 2), 0x05)
+
+    // Top bit set: a 0x00 goes in front, so the 32 bytes are not read as a negative number.
+    for i in 0..32 { tls_set(ts_val, i, 0x11) }
+    tls_set(ts_val, 0, 0x80)
+    assert_eq(tlssrv_der_int(ts_der, 0, ts_val), 35)
+    assert_eq(tls_byte(ts_der, 0), 2)
+    assert_eq(tls_byte(ts_der, 1), 33)
+    assert_eq(tls_byte(ts_der, 2), 0)
+    assert_eq(tls_byte(ts_der, 3), 0x80)
+    assert_eq(tls_byte(ts_der, 34), 0x11)
+
+    // All zeros still has to be an integer: 02 01 00, never an empty one.
+    for i in 0..32 { tls_set(ts_val, i, 0) }
+    assert_eq(tlssrv_der_int(ts_der, 0, ts_val), 3)
+    assert_eq(tls_byte(ts_der, 1), 1)
+    assert_eq(tls_byte(ts_der, 2), 0)
+}
+
+// The P-256 ServerHello builder on its own: no socket, just the bytes it returns. The share
+// it is handed must land in the key_share extension with the group and 65-byte length a
+// secp256r1 entry declares, and a caller sized for x25519 (32 bytes) must be refused the
+// bigger point rather than handed a truncated one.
+test "tls testserver: the P-256 ServerHello carries the 65-byte share it was given" {
+    let mut rnd: u8[256]
+    for i in 0..32 { tls_set(rnd, i, i) }
+    let mut spub: u8[520]
+    for i in 0..65 { tls_set(spub, i, 0x80 + i) }
+    let mut sh: u8[1280]
+    let n = tlssrv_build_sh_p256(rnd, spub, sh)
+    assert_eq(tls_byte(sh, 0), 2)                                       // ServerHello
+    assert_eq((tls_byte(sh, 1) << 16) | (tls_byte(sh, 2) << 8) | tls_byte(sh, 3), n - 4)
+    assert_eq(n, 123)
+    assert_eq(tls_sh_version(sh), 0x0304)
+    assert_eq(tls_sh_cipher(sh), 0x1303)
+    // key_share: ext type 51, length 69, group 0x0017, key length 65, then the point
+    assert_eq((tls_byte(sh, 50) << 8) | tls_byte(sh, 51), 51)
+    assert_eq((tls_byte(sh, 52) << 8) | tls_byte(sh, 53), 69)
+    assert_eq((tls_byte(sh, 54) << 8) | tls_byte(sh, 55), 0x0017)
+    assert_eq((tls_byte(sh, 56) << 8) | tls_byte(sh, 57), 65)
+    for i in 0..65 { assert_eq(tls_byte(sh, 58 + i), tls_byte(spub, i)) }
+    // A parser sized for the P-256 point takes it, byte for byte...
+    let mut out: u8[520]
+    assert_eq(tls_sh_key_share_capped(sh, out, 65), 0x0017)
+    for i in 0..65 { assert_eq(tls_byte(out, i), tls_byte(spub, i)) }
+    // ...and one sized for x25519 refuses it instead of copying 33 bytes past its buffer.
+    let mut small: u8[256]
+    assert_eq(tls_sh_key_share_capped(sh, small, 32), 0 - 1)
+}
+
+// The plain X25519 ServerHello and the HelloRetryRequest builder, likewise by their bytes: the
+// random they are given is what goes on the wire, and the HRR carries the magic random and a
+// key_share naming one group with no key bytes at all.
+test "tls testserver: the plain and HRR ServerHello builders put their random on the wire" {
+    tlssrv_setup()
+    let mut rnd: u8[256]
+    for i in 0..32 { tls_set(rnd, i, 0xA0 + i) }
+    let mut spub: u8[256]
+    for i in 0..32 { tls_set(spub, i, i) }
+    let mut sh: u8[768]
+    let n = tlssrv_build_sh(rnd, spub, sh)
+    assert_eq(tls_byte(sh, 0), 2)
+    assert_eq(tls_sh_cipher(sh), 0x1303)
+    assert_eq(tls_sh_version(sh), 0x0304)
+    assert_eq((tls_byte(sh, 6) << 8) | tls_byte(sh, 7), (0xA0 << 8) | 0xA1)
+    let mut out: u8[256]
+    assert_eq(tls_sh_key_share_capped(sh, out, 32), 0x001d)
+    for i in 0..32 { assert_eq(tls_byte(out, i), tls_byte(spub, i)) }
+    assert_eq(tls_sh_key_share_capped(sh, out, 31), 0 - 1)
+
+    let mut hrr: u8[768]
+    let hn = tlssrv_build_sh_hrr(rnd, 0x0017, hrr)
+    assert_eq(tls_byte(hrr, 0), 2)
+    assert_eq(hn, 56)
+    for i in 0..32 { assert_eq(tls_byte(hrr, 6 + i), tls_byte(tlssrv_hrr_random, i)) }
+    // one key_share entry, group only, no key length and no key bytes
+    assert_eq((tls_byte(hrr, 50) << 8) | tls_byte(hrr, 51), 51)
+    assert_eq((tls_byte(hrr, 52) << 8) | tls_byte(hrr, 53), 2)
+    assert_eq((tls_byte(hrr, 54) << 8) | tls_byte(hrr, 55), 0x0017)
+}
+
+test "each way of spoiling CertificateVerify changes just what it says" {
+    let mut cv: u8[16]                                    // type+len(4) scheme(2) siglen(2) signature(4)
+    let mut mode = 0
+    for mode <= TLSSRV_CV_LENGTH {
+        hs_put_u16(cv, 4, 0x0403)
+        hs_put_u16(cv, 6, 4)
+        for z in 8..12 { tls_set(cv, z, 0) }
+        let end = tlssrv_spoil_cv(cv, 0, 12, mode)
+        assert_eq(end, if mode == TLSSRV_CV_OMIT { 0 } else { 12 })
+        let scheme = (tls_byte(cv, 4) << 8) | tls_byte(cv, 5)
+        let want = if mode == TLSSRV_CV_SCHEME { 0x0503 } else { if mode == TLSSRV_CV_PKCS1 { 0x0401 } else { 0x0403 } }
+        assert_eq(scheme, want)
+        assert_eq((tls_byte(cv, 6) << 8) | tls_byte(cv, 7), if mode == TLSSRV_CV_LENGTH { 3 } else { 4 })
+        assert_eq(tls_byte(cv, 11), if mode == TLSSRV_CV_FLIP { 1 } else { 0 })
+        mode = mode + 1
+    }
+}
+
+// ts_spawn's sibling: the same fork-and-accept, but the child runs the HelloRetryRequest
+// server (mode 1) or the TLS 1.2 server (mode 2) instead of the default TLS 1.3 one.
+fn ts_spawn_mode(port: i64, certlen: i64, mode: i64) -> i64 {
+    let sfd = sock(AF_INET, SOCK_STREAM, 0)
+    set_reuseaddr(sfd)
+    let sa: i64[2]
+    sockaddr_in_build(sa, 0x7f000001, port)
+    bind_sock(sfd, sa, 16)
+    listen_sock(sfd, 4)
+    unsafe { let pid = syscall(SYS_fork) }
+    if pid == 0 {
+        let afd = accept_sock(sfd, 0, 0)
+        unsafe {
+            if afd < 0 { syscall(SYS_exit, 2) }
+            if mode == 1 { tlssrv_hrr_serve(afd, certlen) }
+            if mode == 2 { tlssrv12_serve(afd, certlen) }
+            close_fd(afd)
+            syscall(SYS_exit, 0)
+        }
+    }
+    (pid << 32) | sfd
+}
+
+test "tls testserver: a real client follows a HelloRetryRequest and reads the served response" {
+    // The server answers the first ClientHello with an HRR for secp256r1; the client re-offers
+    // only that share and the handshake completes over the P-256 secret. The whole HRR server
+    // (the second ClientHello, the P-256 ServerHello and the sealed flight) is exercised.
+    let certlen = tlssrv_setup()
+    let ts_roots = x509_list_new()
+    x509_list_add(ts_roots, tlssrv_cert(), certlen)
+    let both = ts_spawn_mode(55511, certlen, 1)
+    let pid = both >> 32
+    let sfd = both & 0xffffffff
+
+    let host: string = "127.0.0.1"
+    let sni: string = "sond.test"
+    let alpn: string = "http/1.1"
+    let now: string = "20270101000000"
+    let sess = tls_connect(tls_text(host), 55511, tls_text(sni), 9, tls_text(alpn), 8, ts_roots, 1, tls_text(now))
+    assert_eq(tls_sess_ok(sess), 1)
+
+    let req: string = "GET / HTTP/1.1\r\n\r\n"
+    assert_eq(tls_write(sess, tls_text(req), req.len), req.len)
+    let want: string = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi"
+    let n = tls_read(sess, ts_resp, 20000)
+    assert_eq(n, want.len)
+    for i in 0..n { assert_eq(tls_byte(ts_resp, i), tls_byte(tls_text(want), i)) }
+    assert_eq(tls_read(sess, ts_resp, 20000), 0)
+    assert_eq(tls_sess_alert(sess), 256)
+
+    tls_close(sess)
+    close_fd(sfd)
+    ts_reap(pid)
+}
+
+test "tls testserver: a real client completes a TLS 1.2 handshake and reads the served response" {
+    // A server that answers 0x0303 sends the client down its TLS 1.2 path: the 1.2 Certificate,
+    // the signed ServerKeyExchange, the client's key exchange and Finished, the server's own
+    // Finished and the application records. All of tlssrv12_serve_http runs here.
+    let certlen = tlssrv_setup()
+    let ts_roots = x509_list_new()
+    x509_list_add(ts_roots, tlssrv_cert(), certlen)
+    let both = ts_spawn_mode(55512, certlen, 2)
+    let pid = both >> 32
+    let sfd = both & 0xffffffff
+
+    let host: string = "127.0.0.1"
+    let sni: string = "sond.test"
+    let alpn: string = "http/1.1"
+    let now: string = "20270101000000"
+    let sess = tls_connect(tls_text(host), 55512, tls_text(sni), 9, tls_text(alpn), 8, ts_roots, 1, tls_text(now))
+    assert_eq(tls_sess_ok(sess), 1)
+
+    let req: string = "GET / HTTP/1.1\r\n\r\n"
+    assert_eq(tls_write(sess, tls_text(req), req.len), req.len)
+    let want: string = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi"
+    let n = tls_read(sess, ts_resp, 20000)
+    assert_eq(n, want.len)
+    for i in 0..n { assert_eq(tls_byte(ts_resp, i), tls_byte(tls_text(want), i)) }
+    assert_eq(tls_read(sess, ts_resp, 20000), 0)
+    assert_eq(tls_sess_alert(sess), 256)
+
+    tls_close(sess)
+    close_fd(sfd)
+    ts_reap(pid)
+}
+
+// A record the server can parse as far as the ClientHello extensions and then find no key
+// share in: a handshake record whose 4-byte body is a bare ClientHello header. Readable by
+// tls_read_record, refused by tls_ch_key_share, which is what the early returns exist for.
+fn ts_garbage_record(buf: u8[]) -> i64 {
+    tls_set(buf, 0, 22)                              // handshake
+    tls_set(buf, 1, 3)
+    tls_set(buf, 2, 1)            // legacy_record_version
+    tls_set(buf, 3, 0)
+    tls_set(buf, 4, 4)            // fragment length 4
+    tls_set(buf, 5, 1)
+    tls_set(buf, 6, 0)
+    tls_set(buf, 7, 0)
+    tls_set(buf, 8, 0)
+    9
+}
+
+// A raw peer for the servers' failure paths. mode 0 hangs up at once, 1 sends one garbage
+// ClientHello and hangs up, 2 sends one and waits for the answer before hanging up, 3 sends
+// one, waits for the answer, sends a second and hangs up.
+fn ts_raw_client(port: i64, mode: i64) {
+    let fd = sock(AF_INET, SOCK_STREAM, 0)
+    let sa: i64[2]
+    sockaddr_in_build(sa, 0x7f000001, port)
+    if connect_sock(fd, sa, 16) < 0 { close_fd(fd); return }
+    let mut tmp: u8[1024]
+    if mode >= 1 {
+        let mut g: u8[128]
+        let gl = ts_garbage_record(g)
+        unix_send_all(fd_from_int(fd), g, gl)
+    }
+    if mode >= 2 { unix_recv(fd_from_int(fd), tmp, 128) }
+    if mode >= 3 {
+        let mut g2: u8[128]
+        let g2l = ts_garbage_record(g2)
+        unix_send_all(fd_from_int(fd), g2, g2l)
+    }
+    close_fd(fd)
+}
+
+// ts_spawn's other siblings: the child runs the server named by `mode` and, for the split
+// modes, sends the response in two application records at `split`.
+//   3: TLS 1.2 without the extended-master-secret echo (the classic master secret)
+//   4: TLS 1.3, response split at `split`
+//   5: TLS 1.2, response split at `split`
+fn ts_spawn_variant(port: i64, certlen: i64, mode: i64, split: i64) -> i64 {
+    let sfd = sock(AF_INET, SOCK_STREAM, 0)
+    set_reuseaddr(sfd)
+    let sa: i64[2]
+    sockaddr_in_build(sa, 0x7f000001, port)
+    bind_sock(sfd, sa, 16)
+    listen_sock(sfd, 4)
+    unsafe { let pid = syscall(SYS_fork) }
+    if pid == 0 {
+        let afd = accept_sock(sfd, 0, 0)
+        unsafe {
+            if afd < 0 { syscall(SYS_exit, 2) }
+            let resp: string = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi"
+            if mode == 3 { tlssrv12_serve_http_ems(afd, certlen, tls_text(resp), resp.len, 0, 0) }
+            if mode == 4 { tlssrv_serve_http(afd, certlen, tls_text(resp), resp.len, split) }
+            if mode == 5 { tlssrv12_serve_http(afd, certlen, tls_text(resp), resp.len, split) }
+            if mode == 6 { tlssrv12_serve_aes256(afd, certlen) }
+            if mode == 7 { tlssrv_serve_http_suite(afd, certlen, tls_text(resp), resp.len, 0, 0x1302) }
+            close_fd(afd)
+            syscall(SYS_exit, 0)
+        }
+    }
+    (pid << 32) | sfd
+}
+
+// The 1.2 ServerHello builders by their bytes: the EMS echo is present when asked for and
+// absent when not, which is the branch the client uses to pick the classic master secret.
+test "tls testserver: the 1.2 ServerHello echoes the extended master secret only when asked" {
+    let mut rnd: u8[256]
+    for i in 0..32 { tls_set(rnd, i, 0x30 + i) }
+    let mut sh: u8[640]
+    let n1 = tlssrv12_build_sh(rnd, 0xCCA9, sh)
+    assert_eq(tls_byte(sh, 0), 2)
+    assert_eq(n1, 48)                               // 4 header + 38 body + 2 extlen + 4 ext
+    assert_eq((tls_byte(sh, 4) << 8) | tls_byte(sh, 5), 0x0303)
+    assert_eq((tls_byte(sh, 42) << 8) | tls_byte(sh, 43), 2)      // extension list length
+    assert_eq((tls_byte(sh, 44) << 8) | tls_byte(sh, 45), 23)     // extended_master_secret
+    assert_eq((tls_byte(sh, 46) << 8) | tls_byte(sh, 47), 0)      // empty
+    let n0 = tlssrv12_build_sh_ems(rnd, 0xCCA9, sh, 0)
+    assert_eq(n0, 44)                               // 4 header + 38 body + 2 empty extlen
+    assert_eq((tls_byte(sh, 42) << 8) | tls_byte(sh, 43), 0)
+}
+
+test "tls testserver: a 1.2 client without the EMS echo falls back to the classic master secret" {
+    let certlen = tlssrv_setup()
+    let ts_roots = x509_list_new()
+    x509_list_add(ts_roots, tlssrv_cert(), certlen)
+    let both = ts_spawn_variant(55514, certlen, 3, 0)
+    let pid = both >> 32
+    let sfd = both & 0xffffffff
+
+    let host: string = "127.0.0.1"
+    let sni: string = "sond.test"
+    let alpn: string = "http/1.1"
+    let now: string = "20270101000000"
+    let sess = tls_connect(tls_text(host), 55514, tls_text(sni), 9, tls_text(alpn), 8, ts_roots, 1, tls_text(now))
+    assert_eq(tls_sess_ok(sess), 1)
+    let req: string = "GET / HTTP/1.1\r\n\r\n"
+    assert_eq(tls_write(sess, tls_text(req), req.len), req.len)
+    let want: string = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi"
+    let n = tls_read(sess, ts_resp, 20000)
+    assert_eq(n, want.len)
+    for i in 0..n { assert_eq(tls_byte(ts_resp, i), tls_byte(tls_text(want), i)) }
+    assert_eq(tls_read(sess, ts_resp, 20000), 0)
+    assert_eq(tls_sess_alert(sess), 256)
+    tls_close(sess)
+    close_fd(sfd)
+    ts_reap(pid)
+}
+
+test "tls testserver: a 1.3 response split across two records arrives in pieces" {
+    let certlen = tlssrv_setup()
+    let ts_roots = x509_list_new()
+    x509_list_add(ts_roots, tlssrv_cert(), certlen)
+    let both = ts_spawn_variant(55515, certlen, 4, 10)
+    let pid = both >> 32
+    let sfd = both & 0xffffffff
+
+    let host: string = "127.0.0.1"
+    let sni: string = "sond.test"
+    let alpn: string = "http/1.1"
+    let now: string = "20270101000000"
+    let sess = tls_connect(tls_text(host), 55515, tls_text(sni), 9, tls_text(alpn), 8, ts_roots, 1, tls_text(now))
+    assert_eq(tls_sess_ok(sess), 1)
+    let req: string = "GET / HTTP/1.1\r\n\r\n"
+    assert_eq(tls_write(sess, tls_text(req), req.len), req.len)
+    let want: string = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi"
+    let ts_tail: u8[] = ts_resp[10:20000]
+    assert_eq(tls_read(sess, ts_resp, 20000), 10)             // first record
+    assert_eq(tls_read(sess, ts_tail, 20000 - 10), want.len - 10)  // second record
+    for i in 0..want.len { assert_eq(tls_byte(ts_resp, i), tls_byte(tls_text(want), i)) }
+    assert_eq(tls_read(sess, ts_resp, 20000), 0)
+    assert_eq(tls_sess_alert(sess), 256)
+    tls_close(sess)
+    close_fd(sfd)
+    ts_reap(pid)
+}
+
+// The 1.3 server over TLS_AES_256_GCM_SHA384 (0x1302): ServerHello, key schedule, the flight's
+// CertificateVerify and Finished and every record run over SHA-384 and a 32-byte AES-256 key,
+// so a client that only ever spoke SHA-256 suites still completes the whole handshake.
+test "tls testserver: a real client completes a TLS 1.3 AES-256-GCM-SHA384 handshake" {
+    let certlen = tlssrv_setup()
+    let ts_roots = x509_list_new()
+    x509_list_add(ts_roots, tlssrv_cert(), certlen)
+    let both = ts_spawn_variant(55524, certlen, 7, 0)
+    let pid = both >> 32
+    let sfd = both & 0xffffffff
+
+    let host: string = "127.0.0.1"
+    let sni: string = "sond.test"
+    let alpn: string = "http/1.1"
+    let now: string = "20270101000000"
+    let sess = tls_connect(tls_text(host), 55524, tls_text(sni), 9, tls_text(alpn), 8, ts_roots, 1, tls_text(now))
+    assert_eq(tls_sess_ok(sess), 1)
+    assert_eq(sess.suite, 0x1302)
+    let req: string = "GET / HTTP/1.1\r\n\r\n"
+    assert_eq(tls_write(sess, tls_text(req), req.len), req.len)
+    let want: string = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi"
+    let n = tls_read(sess, ts_resp, 20000)
+    assert_eq(n, want.len)
+    for i in 0..n { assert_eq(tls_byte(ts_resp, i), tls_byte(tls_text(want), i)) }
+    assert_eq(tls_read(sess, ts_resp, 20000), 0)
+    assert_eq(tls_sess_alert(sess), 256)
+    tls_close(sess)
+    close_fd(sfd)
+    ts_reap(pid)
+}
+
+test "tls testserver: a 1.2 response split across two records arrives in pieces" {
+    let certlen = tlssrv_setup()
+    let ts_roots = x509_list_new()
+    x509_list_add(ts_roots, tlssrv_cert(), certlen)
+    let both = ts_spawn_variant(55516, certlen, 5, 10)
+    let pid = both >> 32
+    let sfd = both & 0xffffffff
+
+    let host: string = "127.0.0.1"
+    let sni: string = "sond.test"
+    let alpn: string = "http/1.1"
+    let now: string = "20270101000000"
+    let sess = tls_connect(tls_text(host), 55516, tls_text(sni), 9, tls_text(alpn), 8, ts_roots, 1, tls_text(now))
+    assert_eq(tls_sess_ok(sess), 1)
+    let req: string = "GET / HTTP/1.1\r\n\r\n"
+    assert_eq(tls_write(sess, tls_text(req), req.len), req.len)
+    let want: string = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi"
+    let ts_tail: u8[] = ts_resp[10:20000]
+    assert_eq(tls_read(sess, ts_resp, 20000), 10)
+    assert_eq(tls_read(sess, ts_tail, 20000 - 10), want.len - 10)
+    for i in 0..want.len { assert_eq(tls_byte(ts_resp, i), tls_byte(tls_text(want), i)) }
+    assert_eq(tls_read(sess, ts_resp, 20000), 0)
+    assert_eq(tls_sess_alert(sess), 256)
+    tls_close(sess)
+    close_fd(sfd)
+    ts_reap(pid)
+}
+
+test "tls testserver: a client that says nothing to the TLS 1.2 server is not answered" {
+    let certlen = tlssrv_setup()
+    let both = ts_spawn_mode(55517, certlen, 2)
+    let pid = both >> 32
+    let sfd = both & 0xffffffff
+    ts_raw_client(55517, 0)
+    close_fd(sfd)
+    ts_reap(pid)
+}
+
+test "tls testserver: a ClientHello with no P-256 share leaves the TLS 1.2 server exiting cleanly" {
+    let certlen = tlssrv_setup()
+    let both = ts_spawn_mode(55518, certlen, 2)
+    let pid = both >> 32
+    let sfd = both & 0xffffffff
+    ts_raw_client(55518, 1)
+    close_fd(sfd)
+    ts_reap(pid)
+}
+
+test "tls testserver: a ClientHello with no x25519 share leaves the TLS 1.3 server exiting cleanly" {
+    let certlen = tlssrv_setup()
+    let both = ts_spawn(55519, certlen)
+    let pid = both >> 32
+    let sfd = both & 0xffffffff
+    ts_raw_client(55519, 1)
+    close_fd(sfd)
+    ts_reap(pid)
+}
+
+test "tls testserver: a client that says nothing to the HRR server is not answered" {
+    let certlen = tlssrv_setup()
+    let both = ts_spawn_mode(55510, certlen, 1)
+    let pid = both >> 32
+    let sfd = both & 0xffffffff
+    ts_raw_client(55510, 0)
+    close_fd(sfd)
+    ts_reap(pid)
+}
+
+test "tls testserver: a retry that never arrives leaves the HRR server exiting cleanly" {
+    let certlen = tlssrv_setup()
+    let both = ts_spawn_mode(55509, certlen, 1)
+    let pid = both >> 32
+    let sfd = both & 0xffffffff
+    ts_raw_client(55509, 2)
+    close_fd(sfd)
+    ts_reap(pid)
+}
+
+test "tls testserver: a retry with no P-256 share leaves the HRR server exiting cleanly" {
+    let certlen = tlssrv_setup()
+    let both = ts_spawn_mode(55508, certlen, 1)
+    let pid = both >> 32
+    let sfd = both & 0xffffffff
+    ts_raw_client(55508, 3)
+    close_fd(sfd)
+    ts_reap(pid)
+}
+
+test "tls testserver: a 1.2 client that rejects the certificate leaves the server exiting cleanly" {
+    // The certificate names sond.test; a client asking for wrong.test reads the whole 1.2
+    // flight and then refuses the chain, so the server's read of the client key exchange comes
+    // back empty and it leaves instead of writing into a dead socket.
+    let certlen = tlssrv_setup()
+    let ts_roots = x509_list_new()
+    x509_list_add(ts_roots, tlssrv_cert(), certlen)
+    let both = ts_spawn_mode(55507, certlen, 2)
+    let pid = both >> 32
+    let sfd = both & 0xffffffff
+
+    let host: string = "127.0.0.1"
+    let sni: string = "wrong.test"
+    let now: string = "20270101000000"
+    assert_eq(tls_sess_ok(tls_connect(tls_text(host), 55507, tls_text(sni), 10, tls_text(NO_ALPN), 0, ts_roots, 1, tls_text(now))), 0)
+    close_fd(sfd)
+    ts_reap(pid)
+}
+
+test "tls testserver: an HRR client that rejects the certificate leaves the server exiting cleanly" {
+    // Same refusal after the HelloRetryRequest has already been answered: the server has sent
+    // its sealed flight and waits for the client Finished, which never comes.
+    let certlen = tlssrv_setup()
+    let ts_roots = x509_list_new()
+    x509_list_add(ts_roots, tlssrv_cert(), certlen)
+    let both = ts_spawn_mode(55506, certlen, 1)
+    let pid = both >> 32
+    let sfd = both & 0xffffffff
+
+    let host: string = "127.0.0.1"
+    let sni: string = "wrong.test"
+    let now: string = "20270101000000"
+    assert_eq(tls_sess_ok(tls_connect(tls_text(host), 55506, tls_text(sni), 10, tls_text(NO_ALPN), 0, ts_roots, 1, tls_text(now))), 0)
+    close_fd(sfd)
+    ts_reap(pid)
+}
+
+// The AES-256-GCM-SHA384 1.2 server (0xC030): the whole 1.2 script runs under SHA-384, so a
+// client that finishes here has its key block, PRF and Finished in the other hash too.
+test "tls testserver: a real client completes an AES-256-GCM-SHA384 1.2 handshake" {
+    let certlen = tlssrv_setup()
+    let ts_roots = x509_list_new()
+    x509_list_add(ts_roots, tlssrv_cert(), certlen)
+    let both = ts_spawn_variant(55521, certlen, 6, 0)
+    let pid = both >> 32
+    let sfd = both & 0xffffffff
+
+    let host: string = "127.0.0.1"
+    let sni: string = "sond.test"
+    let alpn: string = "http/1.1"
+    let now: string = "20270101000000"
+    let sess = tls_connect(tls_text(host), 55521, tls_text(sni), 9, tls_text(alpn), 8, ts_roots, 1, tls_text(now))
+    assert_eq(tls_sess_ok(sess), 1)
+
+    let req: string = "GET / HTTP/1.1\r\n\r\n"
+    assert_eq(tls_write(sess, tls_text(req), req.len), req.len)
+    let want: string = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi"
+    let n = tls_read(sess, ts_resp, 20000)
+    assert_eq(n, want.len)
+    for i in 0..n { assert_eq(tls_byte(ts_resp, i), tls_byte(tls_text(want), i)) }
+    assert_eq(tls_read(sess, ts_resp, 20000), 0)
+    assert_eq(tls_sess_alert(sess), 256)
+
+    tls_close(sess)
+    close_fd(sfd)
+    ts_reap(pid)
+}
+
+// The RFC 8422 shape of a 1.2 ClientKeyExchange, and the shape the client used to send: the
+// parser must accept ONE length octet (0x41) and refuse the two-byte 0x00 0x41 that put a
+// zero in front. This is the check that turns the old loopback back to red instead of green:
+// it parsed its own convention, which is why a broken ClientKeyExchange failed on every real
+// server while the loopback never noticed.
+test "tls testserver: a 1.2 ClientKeyExchange is one length octet; the two-byte shape is refused" {
+    let mut buf: u8[96]
+    let mut i = 0
+    for i < 96 { tls_set(buf, i, 0); i = i + 1 }
+    // type 16 | uint24 body = 66 | 0x41 | 04 || X || Y (marker + 64 more = a 65-byte point)
+    tls_set(buf, 0, 16)
+    tls_set(buf, 1, 0)
+    tls_set(buf, 2, 0)
+    tls_set(buf, 3, 66)
+    tls_set(buf, 4, 65)
+    tls_set(buf, 5, 4)
+    i = 6
+    for i < 70 { tls_set(buf, i, 0xaa); i = i + 1 }
+    let mut pt: i64[1]
+    assert_eq(tlssrv12_cke_point(buf, 70, pt), 1)
+    assert_eq(pt[0], 5)
+
+    // the old shape: a two-byte 0x00 0x41 length, so out[body + 0] (0x00) != body length - 1
+    tls_set(buf, 1, 0)
+    tls_set(buf, 2, 0)
+    tls_set(buf, 3, 67)
+    tls_set(buf, 4, 0)
+    tls_set(buf, 5, 0x41)
+    i = 6
+    for i < 71 { tls_set(buf, i, 0x04); i = i + 1 }
+    assert_eq(tlssrv12_cke_point(buf, 71, pt), 0)
+
+    // a point that does not start with the uncompressed 0x04 marker
+    tls_set(buf, 3, 66)
+    tls_set(buf, 4, 65)
+    tls_set(buf, 5, 3)
+    assert_eq(tlssrv12_cke_point(buf, 70, pt), 0)
+
+    // cut short, and not a ClientKeyExchange
+    tls_set(buf, 5, 4)
+    assert_eq(tlssrv12_cke_point(buf, 69, pt), 0)
+    tls_set(buf, 0, 12)
+    assert_eq(tlssrv12_cke_point(buf, 70, pt), 0)
+
+    // nothing at all (shorter than a header), an empty body, and a length octet that
+    // declares the wrong point size (32 where secp256r1 needs 65)
+    assert_eq(tlssrv12_cke_point(buf, 4, pt), 0)
+    tls_set(buf, 0, 16)
+    tls_set(buf, 1, 0)
+    tls_set(buf, 2, 0)
+    tls_set(buf, 3, 0)
+    assert_eq(tlssrv12_cke_point(buf, 5, pt), 0)
+    tls_set(buf, 3, 33)
+    tls_set(buf, 4, 32)
+    assert_eq(tlssrv12_cke_point(buf, 37, pt), 0)
+}
+
+// The hybrid mode of the test server: with tlssrv_group set to X25519MLKEM768 it answers a
+// client that offers that group with the ML-KEM ciphertext and its x25519 key, and a client
+// that does not offer it gets no answer at all.
+fn ts_spawn_group(port: i64, certlen: i64, group: i64) -> i64 {
+    tlssrv_group = group
+    let both = ts_spawn_variant(port, certlen, 4, 0)
+    tlssrv_group = 0x001d
+    both
+}
+
+test "tls testserver: the X25519MLKEM768 mode keys a session with a client that offers it" {
+    let certlen = tlssrv_setup()
+    let ts_roots = x509_list_new()
+    x509_list_add(ts_roots, tlssrv_cert(), certlen)
+    let both = ts_spawn_group(55535, certlen, TLS_GROUP_X25519MLKEM768)
+    let fd = sock(AF_INET, SOCK_STREAM, 0)
+    let sa: i64[2]
+    sockaddr_in_build(sa, 0x7f000001, 55535)
+    assert(connect_sock(fd, sa, 16) >= 0)
+    let now: string = "20270101000000"
+    let sess = tls_connect_fd_group(fd_from_int(fd), TLS_GROUP_X25519MLKEM768, tls_text("sond.test"), 9, tls_text("http/1.1"), 8, ts_roots, 1, tls_text(now))
+    assert_eq(tls_sess_ok(sess), 1)
+    let req: string = "GET / HTTP/1.1\r\n\r\n"
+    assert_eq(tls_write(sess, tls_text(req), req.len), req.len)
+    let want: string = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi"
+    let n = tls_read(sess, ts_resp, 20000)
+    assert_eq(n, want.len)
+    tls_close(sess)
+    close_fd(both & 0xffffffff)
+    ts_reap(both >> 32)
+}
+
+test "tls testserver: the X25519MLKEM768 mode does not answer a client that offers only classical groups" {
+    let certlen = tlssrv_setup()
+    let ts_roots = x509_list_new()
+    x509_list_add(ts_roots, tlssrv_cert(), certlen)
+    let both = ts_spawn_group(55536, certlen, TLS_GROUP_X25519MLKEM768)
+    let now: string = "20270101000000"
+    let sess = tls_connect(tls_text("127.0.0.1"), 55536, tls_text("sond.test"), 9, tls_text("http/1.1"), 8, ts_roots, 1, tls_text(now))
+    assert_eq(tls_sess_ok(sess), 0)
+    close_fd(both & 0xffffffff)
+    ts_reap(both >> 32)
+}
+
+// A client that rejects the chain hangs up before its Finished: the server sees the end of the
+// connection where the Finished should be and leaves of its own accord, not by a signal.
+test "tls testserver: a client that rejects the chain leaves the server to exit cleanly" {
+    let certlen = tlssrv_setup()
+    let ts_roots = x509_list_new()
+    x509_list_add(ts_roots, tlssrv_cert(), certlen)
+    let both = ts_spawn_variant(55537, certlen, 4, 0)
+    let now: string = "20270101000000"
+    let sess = tls_connect(tls_text("127.0.0.1"), 55537, tls_text("wrong.test"), 10, tls_text("http/1.1"), 8, ts_roots, 1, tls_text(now))
+    assert_eq(tls_sess_ok(sess), 0)
+    close_fd(both & 0xffffffff)
+    ts_reap(both >> 32)
+}

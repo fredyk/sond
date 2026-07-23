@@ -1,0 +1,149 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+// Self-test: ed25519_sign_h signs a 32-byte message (the KEX-hash use case) and
+// matches a Python (cryptography) Ed25519 signature.
+
+include "any/crypto/sign/ed25519-sign.snd"
+
+fn main() -> i64 {
+    let SK: u8[32]
+    SK[0] = 0x9d
+    SK[1] = 0x61
+    SK[2] = 0xb1
+    SK[3] = 0x9d
+    SK[4] = 0xef
+    SK[5] = 0xfd
+    SK[6] = 0x5a
+    SK[7] = 0x60
+    SK[8] = 0xba
+    SK[9] = 0x84
+    SK[10] = 0x4a
+    SK[11] = 0xf4
+    SK[12] = 0x92
+    SK[13] = 0xec
+    SK[14] = 0x2c
+    SK[15] = 0xc4
+    SK[16] = 0x44
+    SK[17] = 0x49
+    SK[18] = 0xc5
+    SK[19] = 0x69
+    SK[20] = 0x7b
+    SK[21] = 0x32
+    SK[22] = 0x69
+    SK[23] = 0x19
+    SK[24] = 0x70
+    SK[25] = 0x3b
+    SK[26] = 0xac
+    SK[27] = 0x03
+    SK[28] = 0x1c
+    SK[29] = 0xae
+    SK[30] = 0x7f
+    SK[31] = 0x60
+    let H: u8[32]
+    H[0] = 0x00
+    H[1] = 0x01
+    H[2] = 0x02
+    H[3] = 0x03
+    H[4] = 0x04
+    H[5] = 0x05
+    H[6] = 0x06
+    H[7] = 0x07
+    H[8] = 0x08
+    H[9] = 0x09
+    H[10] = 0x0a
+    H[11] = 0x0b
+    H[12] = 0x0c
+    H[13] = 0x0d
+    H[14] = 0x0e
+    H[15] = 0x0f
+    H[16] = 0x10
+    H[17] = 0x11
+    H[18] = 0x12
+    H[19] = 0x13
+    H[20] = 0x14
+    H[21] = 0x15
+    H[22] = 0x16
+    H[23] = 0x17
+    H[24] = 0x18
+    H[25] = 0x19
+    H[26] = 0x1a
+    H[27] = 0x1b
+    H[28] = 0x1c
+    H[29] = 0x1d
+    H[30] = 0x1e
+    H[31] = 0x1f
+    let EXP: u8[64]
+    EXP[0] = 0x00
+    EXP[1] = 0xc1
+    EXP[2] = 0xdb
+    EXP[3] = 0x98
+    EXP[4] = 0x8b
+    EXP[5] = 0xb1
+    EXP[6] = 0x2f
+    EXP[7] = 0xd7
+    EXP[8] = 0x35
+    EXP[9] = 0x1a
+    EXP[10] = 0x60
+    EXP[11] = 0x54
+    EXP[12] = 0xae
+    EXP[13] = 0x3f
+    EXP[14] = 0xac
+    EXP[15] = 0x90
+    EXP[16] = 0xfa
+    EXP[17] = 0xb7
+    EXP[18] = 0xe4
+    EXP[19] = 0xfc
+    EXP[20] = 0x56
+    EXP[21] = 0xb1
+    EXP[22] = 0x65
+    EXP[23] = 0x1c
+    EXP[24] = 0x71
+    EXP[25] = 0x81
+    EXP[26] = 0xf5
+    EXP[27] = 0xf5
+    EXP[28] = 0x5f
+    EXP[29] = 0x89
+    EXP[30] = 0x6f
+    EXP[31] = 0x66
+    EXP[32] = 0x39
+    EXP[33] = 0x33
+    EXP[34] = 0xd3
+    EXP[35] = 0xa9
+    EXP[36] = 0x06
+    EXP[37] = 0x05
+    EXP[38] = 0xd9
+    EXP[39] = 0x05
+    EXP[40] = 0x8e
+    EXP[41] = 0x9d
+    EXP[42] = 0x0a
+    EXP[43] = 0xc4
+    EXP[44] = 0x59
+    EXP[45] = 0x50
+    EXP[46] = 0xee
+    EXP[47] = 0x2d
+    EXP[48] = 0x3c
+    EXP[49] = 0x9c
+    EXP[50] = 0x9b
+    EXP[51] = 0x14
+    EXP[52] = 0x85
+    EXP[53] = 0x74
+    EXP[54] = 0x15
+    EXP[55] = 0x58
+    EXP[56] = 0x71
+    EXP[57] = 0x79
+    EXP[58] = 0xfe
+    EXP[59] = 0x0c
+    EXP[60] = 0xca
+    EXP[61] = 0xc3
+    EXP[62] = 0x5f
+    EXP[63] = 0x09
+    let sig: u8[64]
+    ed25519_sign_h(SK, H, sig)
+    if bytes_cmp(sig, EXP, 64) == 1 {
+        print("PASS: ed25519_sign_h matches Python reference")
+        0
+    } else {
+        print("FAIL")
+        1
+    }
+}

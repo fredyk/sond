@@ -1,0 +1,350 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Test of tls/record.snd, the TLS 1.3 record layer (RFC 8446 §5).
+//
+// The AEAD itself is verified against RFC 8439 in its own suite; here we pin the
+// record-layer logic the record adds on top of it: the per-record nonce (iv XOR
+// seq, right-aligned big-endian, §5.3), the TLSCiphertext framing (§5.2), the
+// content-type carried inside the encrypted TLSInnerPlaintext, and that a tampered
+// record fails to open. The nonce is deterministic arithmetic, so its vector is
+// checked by construction rather than borrowed from a document.
+
+include "any/tls/record.snd"
+include "x86_64/linux/testing.snd"
+
+let mut r_key: u8[256]
+let mut r_iv: u8[96]
+let mut r_nonce: u8[96]
+let mut r_content: u8[512]
+let mut r_record: u8[2048]
+let mut r_plain: u8[2048]
+let mut r_big: u8[133120]     // content over the per-record cap (2^14), to exercise the seal size guard
+let mut r_over: u8[32880]     // a record whose declared inner exceeds the open scratch guard
+
+// iv[i]=0x40+i, seq=0x0001020304050607; the low 8 iv bytes xor the big-endian seq,
+// the high 4 are untouched: 40 41 42 43 | 44^00 45^01 46^02 47^03 | 48^04 .. 4b^07
+//                         = 40 41 42 43   44 44 44 44               4c 4c 4c 4c
+test "tls record: the per-record nonce is iv xor big-endian seq (RFC 8446 §5.3)" {
+    let mut i = 0
+    for i < 12 { r_iv[i] = 0x40 + i; i = i + 1 }
+    tls_nonce(r_iv, 0x0001020304050607, r_nonce)
+    assert_eq(r_nonce[0], 0x40)
+    assert_eq(r_nonce[3], 0x43)
+    assert_eq(r_nonce[4], 0x44)
+    assert_eq(r_nonce[5], 0x44)
+    assert_eq(r_nonce[6], 0x44)
+    assert_eq(r_nonce[7], 0x44)
+    assert_eq(r_nonce[8], 0x4c)
+    assert_eq(r_nonce[11], 0x4c)
+}
+
+// seq=0 leaves the iv unchanged: nonce == iv.
+test "tls record: seq 0 yields the iv unchanged" {
+    let mut i = 0
+    for i < 12 { r_iv[i] = 0x11 + i; i = i + 1 }
+    tls_nonce(r_iv, 0, r_nonce)
+    i = 0
+    for i < 12 { assert_eq(r_nonce[i], r_iv[i]); i = i + 1 }
+}
+
+// Seal a handshake message, then open it back: same content, same type, and the
+// wire framing is a TLSCiphertext with opaque_type=23, version=0x0303, and the
+// length covering inner (content + 1 type byte) + the 16-byte tag.
+test "tls record: seal then open round-trips content and type (RFC 8446 §5.2)" {
+    let mut i = 0
+    for i < 32 { r_key[i] = 0x80 + i; i = i + 1 }
+    i = 0
+    for i < 12 { r_iv[i] = 0x40 + i; i = i + 1 }
+    // content = "hello TLS" (9 bytes), type 22 = handshake
+    r_content[0] = 104
+    r_content[1] = 101
+    r_content[2] = 108
+    r_content[3] = 108
+    r_content[4] = 111
+    r_content[5] = 32
+    r_content[6] = 84
+    r_content[7] = 76
+    r_content[8] = 83
+
+    let reclen = tls_seal(r_key, r_iv, 0, 22, r_content, 9, r_record)
+    // 5 header + (9 content + 1 type = 10 inner) + 16 tag = 31
+    assert_eq(reclen, 31)
+    assert_eq(r_record[0], 23)      // opaque_type = application_data
+    assert_eq(r_record[1], 0x03)    // legacy_record_version high
+    assert_eq(r_record[2], 0x03)    // legacy_record_version low
+    assert_eq(r_record[3], 0x00)    // length high: (10 + 16) = 26 = 0x001a
+    assert_eq(r_record[4], 0x1a)    // length low
+
+    let got = tls_open(r_key, r_iv, 0, r_record, reclen, r_plain)
+    // returns (content_type << 32) | plaintext_len
+    assert_eq(got >> 32, 22)
+    assert_eq(got & 0xffffffff, 9)
+    i = 0
+    for i < 9 { assert_eq(r_plain[i], r_content[i]); i = i + 1 }
+}
+
+// A single flipped ciphertext byte must make the AEAD tag check fail: open returns -1.
+test "tls record: a tampered record fails to open" {
+    let mut i = 0
+    for i < 32 { r_key[i] = 0x80 + i; i = i + 1 }
+    i = 0
+    for i < 12 { r_iv[i] = 0x40 + i; i = i + 1 }
+    r_content[0] = 65
+    r_content[1] = 66
+    r_content[2] = 67
+    let reclen = tls_seal(r_key, r_iv, 7, 23, r_content, 3, r_record)
+    // flip one byte of the encrypted body (past the 5-byte header)
+    r_record[6] = r_record[6] ^ 1
+    let got = tls_open(r_key, r_iv, 7, r_record, reclen, r_plain)
+    assert_eq(got, 0 - 1)
+}
+
+// A record shorter than a 5-byte header + one inner byte + 16-byte tag is malformed.
+test "tls record: a truncated record is rejected" {
+    assert_eq(tls_open(r_key, r_iv, 0, r_record, 21, r_plain), 0 - 1)
+}
+
+// The header length field must match the bytes actually presented.
+test "tls record: a declared-length mismatch is rejected" {
+    let mut i = 0
+    for i < 32 { r_key[i] = 0x80 + i; i = i + 1 }
+    i = 0
+    for i < 12 { r_iv[i] = 0x40 + i; i = i + 1 }
+    r_content[0] = 65
+    let reclen = tls_seal(r_key, r_iv, 0, 23, r_content, 1, r_record)
+    // claim one byte fewer than we hand over
+    assert_eq(tls_open(r_key, r_iv, 0, r_record, reclen - 1, r_plain), 0 - 1)
+}
+
+// Sealing more than the per-record cap is refused rather than overrunning the scratch.
+test "tls record: sealing over the per-record cap is refused" {
+    assert_eq(tls_seal(r_key, r_iv, 0, 22, r_big, 16385, r_record), 0 - 1)
+}
+
+// A record whose declared inner length exceeds the open scratch is refused before the AEAD.
+test "tls record: an oversized declared inner is refused" {
+    // clen = 4097 -> ilen = 4081 > 4080; reclen = 5 + clen = 4102 must match.
+    r_over[0] = 23
+    r_over[1] = 0x03
+    r_over[2] = 0x03
+    r_over[3] = (4097 >> 8) & 0xff
+    r_over[4] = 4097 & 0xff
+    assert_eq(tls_open(r_key, r_iv, 0, r_over, 4102, r_plain), 0 - 1)
+}
+
+// A record that authenticates but decodes to all-zero inner has no content type: rejected
+// (RFC 8446 §5.2, "if a receiving implementation does not find a non-zero octet ... error").
+test "tls record: a record with no content type is rejected" {
+    let mut i = 0
+    for i < 32 { r_key[i] = 0x80 + i; i = i + 1 }
+    i = 0
+    for i < 12 { r_iv[i] = 0x40 + i; i = i + 1 }
+    // Craft a valid AEAD record over a 16-byte all-zero inner, at the record layer directly.
+    i = 0
+    for i < 16 { r_content[i] = 0; i = i + 1 }
+    r_record[0] = 23
+    r_record[1] = 0x03
+    r_record[2] = 0x03
+    r_record[3] = 0x00
+    r_record[4] = 0x20   // clen = 16 inner + 16 tag = 32
+    tls_nonce(r_iv, 0, r_nonce)
+    aead_seal(r_key, r_nonce, r_record, 5, r_content, 16, r_record[5:21], r_record[21:37])
+    assert_eq(tls_open(r_key, r_iv, 0, r_record, 37, r_plain), 0 - 1)
+}
+
+// A full record: 2^14 bytes of content plus the type byte (RFC 8446 section 5.2). A peer that
+// writes a large response sends exactly these.
+let mut r_full: u8[131072]
+let mut r_full_back: u8[133120]
+let mut r_full_record: u8[133120]
+test "tls record: a record full to 2^14 bytes of content opens" {
+    let mut i = 0
+    for i < 32 { r_key[i] = 0x80 + i; i = i + 1 }
+    i = 0
+    for i < 12 { r_iv[i] = 0x40 + i; i = i + 1 }
+    i = 0
+    for i < 16384 { r_full[i] = 1 + (i % 251); i = i + 1 }
+    let n = tls_seal(r_key, r_iv, 3, 23, r_full, 16384, r_full_record)
+    assert_eq(n, 5 + 16384 + 1 + 16)
+    assert_eq(tls_open(r_key, r_iv, 3, r_full_record, n, r_full_back), (23 << 32) | 16384)
+    i = 0
+    let mut differ = 0
+    for i < 16384 { if r_full_back[i] != r_full[i] { differ = differ + 1 }  i = i + 1 }
+    assert_eq(differ, 0)
+}
+
+test "tls record: one byte more than a full record is refused both ways" {
+    let mut i = 0
+    for i < 32 { r_key[i] = 0x80 + i; i = i + 1 }
+    i = 0
+    for i < 12 { r_iv[i] = 0x40 + i; i = i + 1 }
+    assert_eq(tls_seal(r_key, r_iv, 3, 23, r_full, 16385, r_full_record), 0 - 1)
+    // Sealed whole and authentic, 2^14 + 2 inside: too long all the same.
+    i = 0
+    for i < 16386 { r_full_back[i] = 23; i = i + 1 }
+    let elen = 16386 + 16
+    r_full_record[0] = 23
+    r_full_record[1] = 3
+    r_full_record[2] = 3
+    r_full_record[3] = elen >> 8
+    r_full_record[4] = elen & 255
+    tls_nonce(r_iv, 3, r_nonce)
+    aead_seal(r_key, r_nonce, r_full_record, 5, r_full_back, 16386, r_full_record[5:16391], r_full_record[16391:16407])
+    assert_eq(tls_open(r_key, r_iv, 3, r_full_record, 5 + elen, r_plain), 0 - 1)
+}
+
+// ---- TLS_AES_128_GCM_SHA256 (0x1301), against the records of RFC 8448 section 3: the simple
+// 1-RTT handshake negotiates exactly that suite, so these are published bytes, not this
+// implementation's output.
+
+let mut a_key: u8[32]
+let mut a_iv: u8[16]
+let mut a_content: u8[64]
+let mut a_rec: u8[128]
+let mut a_out: u8[128]
+
+// client Finished, sealed under the client handshake key at sequence 0 (RFC 8448 p. 12)
+let FIN_KEY: string = "dbfaa693d1762c5b666af5d950258d01"
+let FIN_IV: string = "5bd3c71b836e0b76bb73265f"
+let FIN_MSG: string = "14000020a8ec436d677634ae525ac1fcebe11a039ec17694fac6e98527b642f2edd5ce61"
+let FIN_REC: string = "170303003575ec4dc238cce60b298044a71e219c56cc77b0517fe9b93c7a4bfc44d87f38f80338ac98fc46deb384bd1caeacab6867d726c40546"
+// server application data at sequence 1 (its NewSessionTicket took 0) (RFC 8448 p. 14)
+let SAP_KEY: string = "9f02283b6c9c07efc26bb9f2ac92e356"
+let SAP_IV: string = "cf782b88dd83549aadf1e984"
+let SAP_REC: string = "17030300432e937e11ef4ac740e538ad36005fc4a46932fc3225d05f82aa1b36e30efaf97d90e6dffc602dcb501a59a8fcc49c4bf2e5f0a21c0047c2abf332540dd032e167c2955d"
+
+fn a_hexval(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    c - 55
+}
+
+fn a_unhex(hexstr: u8[], n: i64, out: u8[]) {
+    for i in 0..n {
+        tls_set(out, i, a_hexval(tls_byte(hexstr, i * 2)) * 16 + a_hexval(tls_byte(hexstr, i * 2 + 1)))
+    }
+}
+
+fn a_eq_hex(buf: u8[], n: i64, hexstr: u8[]) -> i64 {
+    for i in 0..n {
+        if tls_byte(buf, i) != a_hexval(tls_byte(hexstr, i * 2)) * 16 + a_hexval(tls_byte(hexstr, i * 2 + 1)) { return 0 }
+    }
+    1
+}
+
+test "the AES-128-GCM suite seals the client Finished into the RFC 8448 record" {
+    a_unhex(tls_text(FIN_KEY), 16, a_key)
+    a_unhex(tls_text(FIN_IV), 12, a_iv)
+    a_unhex(tls_text(FIN_MSG), 36, a_content)
+    let n = tls_seal_suite(TLS_AES_128_GCM_SHA256, a_key, a_iv, 0, 22, a_content, 36, a_rec)
+    assert_eq(n, 58)
+    assert_eq(a_eq_hex(a_rec, 58, tls_text(FIN_REC)), 1)
+}
+
+test "the AES-128-GCM suite opens the server's application data at sequence 1" {
+    a_unhex(tls_text(SAP_KEY), 16, a_key)
+    a_unhex(tls_text(SAP_IV), 12, a_iv)
+    a_unhex(tls_text(SAP_REC), 72, a_rec)
+    let m = tls_open_suite(TLS_AES_128_GCM_SHA256, a_key, a_iv, 1, a_rec, 72, a_out)
+    assert_eq(m >> 32, 23)
+    assert_eq(m & 0xffffffff, 50)
+    for i in 0..50 { assert_eq(a_out[i], i) }
+}
+
+test "the same record at the wrong sequence, or under ChaCha20, does not open" {
+    a_unhex(tls_text(SAP_KEY), 16, a_key)
+    a_unhex(tls_text(SAP_IV), 12, a_iv)
+    a_unhex(tls_text(SAP_REC), 72, a_rec)
+    assert_eq(tls_open_suite(TLS_AES_128_GCM_SHA256, a_key, a_iv, 0, a_rec, 72, a_out), 0 - 1)
+    assert_eq(tls_open_suite(TLS_CHACHA20_POLY1305_SHA256, a_key, a_iv, 1, a_rec, 72, a_out), 0 - 1)
+}
+
+// TLS_AES_256_GCM_SHA384 (0x1302) is implemented: a 32-byte AES key, the AES-256-GCM AEAD, and
+// the same record framing. Seal a record under it and open it back; a suite this layer does not
+// implement (anything outside the three) is still refused.
+test "TLS_AES_256_GCM_SHA384 keys on 32 bytes and seals and opens a record" {
+    assert_eq(tls_suite_key_len(0x1302), 32)
+    for i in 0..32 { a_key[i] = 0x60 + i }
+    for i in 0..12 { a_iv[i] = 0xc0 + i }
+    for i in 0..4 { a_content[i] = 0x62 + i }
+    let n = tls_seal_suite(TLS_AES_256_GCM_SHA384, a_key, a_iv, 0, 23, a_content, 4, a_rec)
+    assert_eq(n, 5 + 4 + 1 + 16)                     // header + inner(content+type) + tag
+    let m = tls_open_suite(TLS_AES_256_GCM_SHA384, a_key, a_iv, 0, a_rec, n, a_out)
+    assert_eq(m >> 32, 23)
+    assert_eq(m & 0xffffffff, 4)
+    for i in 0..4 { assert_eq(a_out[i], a_content[i]) }
+    // and the same record does not open at another sequence number.
+    assert_eq(tls_open_suite(TLS_AES_256_GCM_SHA384, a_key, a_iv, 1, a_rec, n, a_out), 0 - 1)
+}
+
+test "a suite this layer does not implement seals and opens nothing" {
+    assert_eq(tls_suite_key_len(0x1304), 0)
+    assert_eq(tls_seal_suite(0x1304, a_key, a_iv, 0, 23, a_content, 4, a_rec), 0 - 1)
+    assert_eq(tls_open_suite(0x1304, a_key, a_iv, 1, a_rec, 26, a_out), 0 - 1)
+}
+
+test "the suites' key lengths: 16 for AES-128-GCM, 32 for AES-256-GCM and ChaCha20-Poly1305" {
+    assert_eq(tls_suite_key_len(TLS_AES_128_GCM_SHA256), 16)
+    assert_eq(tls_suite_key_len(TLS_AES_256_GCM_SHA384), 32)
+    assert_eq(tls_suite_key_len(TLS_CHACHA20_POLY1305_SHA256), 32)
+}
+
+test "the old entry points still mean ChaCha20-Poly1305" {
+    for i in 0..32 { a_key[i] = i }
+    for i in 0..12 { a_iv[i] = 0x40 + i }
+    for i in 0..4 { a_content[i] = 0x61 + i }
+    let n = tls_seal(a_key, a_iv, 3, 23, a_content, 4, a_rec)
+    let m = tls_open_suite(TLS_CHACHA20_POLY1305_SHA256, a_key, a_iv, 3, a_rec, n, a_out)
+    assert_eq(m & 0xffffffff, 4)
+    let k = tls_seal_suite(TLS_CHACHA20_POLY1305_SHA256, a_key, a_iv, 3, 23, a_content, 4, a_out)
+    assert_eq(k, n)
+    for i in 0..n { assert_eq(tls_byte(a_out, i), tls_byte(a_rec, i)) }
+}
+
+// ---- the AES-128-GCM record layer end to end, on this implementation's own key: a full
+// 2^14-byte record must seal to a TLSCiphertext with the 16-byte tag and open back unchanged,
+// a flipped tag byte must be refused, and the per-record content cap must hold for AES too.
+// The RFC 8448 vectors above pin the bytes; these pin the record framing and guards.
+
+let mut f_key: u8[32]          // 16-byte AES-128 key (the first 16 bytes are used)
+let mut f_iv: u8[16]
+let mut f_content: u8[16384]
+let mut f_record: u8[16512]
+let mut f_back: u8[16384]
+
+test "a full AES-128-GCM record seals with header and tag, and opens back" {
+    for i in 0..16 { f_key[i] = 0x10 + i }
+    for i in 0..12 { f_iv[i] = 0x90 + i }
+    for i in 0..16384 { r_full[i] = 1 + (i % 251) }
+    let n = tls_seal_suite(TLS_AES_128_GCM_SHA256, f_key, f_iv, 5, 23, r_full, 16384, r_full_record)
+    // 5 header + (16384 content + 1 type = 16385 inner) + 16 tag = 16406
+    assert_eq(n, 5 + 16384 + 1 + 16)
+    assert_eq(r_full_record[0], 23)     // opaque_type = application_data
+    assert_eq(r_full_record[1], 0x03)   // legacy_record_version = 0x0303
+    assert_eq(r_full_record[2], 0x03)
+    // length field = inner (16385) + 16-byte tag = 16401 = 0x4011
+    assert_eq(r_full_record[3], 0x40)
+    assert_eq(r_full_record[4], 0x11)
+    let got = tls_open_suite(TLS_AES_128_GCM_SHA256, f_key, f_iv, 5, r_full_record, n, r_full_back)
+    assert_eq(got, (23 << 32) | 16384)
+    let mut differ = 0
+    for i in 0..16384 { if r_full_back[i] != r_full[i] { differ = differ + 1 } }
+    assert_eq(differ, 0)
+}
+
+test "a flipped AES-128-GCM tag byte fails the tag check and does not open" {
+    for i in 0..16 { f_key[i] = 0x20 + i }
+    for i in 0..12 { f_iv[i] = 0xa0 + i }
+    for i in 0..8 { f_content[i] = 0x30 + i }
+    let n = tls_seal_suite(TLS_AES_128_GCM_SHA256, f_key, f_iv, 2, 23, f_content, 8, f_record)
+    // the tag is the last 16 bytes of the record; flip its final bit.
+    tls_set(f_record, n - 1, tls_byte(f_record, n - 1) ^ 0x01)
+    assert_eq(tls_open_suite(TLS_AES_128_GCM_SHA256, f_key, f_iv, 2, f_record, n, f_back), 0 - 1)
+}
+
+test "AES-128-GCM refuses content over the per-record cap" {
+    for i in 0..16 { f_key[i] = 0x40 + i }
+    for i in 0..12 { f_iv[i] = 0xb0 + i }
+    assert_eq(tls_seal_suite(TLS_AES_128_GCM_SHA256, f_key, f_iv, 0, 23, r_big, 16385, f_record), 0 - 1)
+}

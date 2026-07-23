@@ -1,0 +1,103 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// HMAC-SHA384 (RFC 2104) + HKDF-SHA384 (RFC 5869's extract + expand construction over SHA-384).
+// Uses lib/any/crypto/hash/sha512.snd for the underlying SHA-384.
+//
+// This is the SHA-384 sibling of hkdf-sha256.snd: SHA-384 is a 128-byte-block hash with a
+// 48-byte digest, so the block padding and the digest size change, and nothing else. TLS 1.2's
+// AES-256-GCM-SHA384 suites use hmac_sha384 through the P_SHA384 PRF; HKDF is here because the
+// SHA-256 module has it and a KDF module that only half exists is a trap for the next caller.
+
+include "../hash/sha512.snd"
+
+// ---- HMAC-SHA384 (RFC 2104) ----
+//
+// block_size = 128 bytes (SHA-384 block size)
+// ipad = 0x36, opad = 0x5c
+//
+// If key > 128B: hash it first to get a 48B subkey. Otherwise: pad key to 128B with zeros.
+// hmac = H(K_opad || H(K_ipad || msg))
+
+// H(block || msg) over SHA-384, `block` being one whole 128-byte block, so `msg` needs no copy and
+// has no length limit.
+fn sha384_after_block(blk: u8[128], msg: u8[n], n: i64, out: u8[48]) {
+    let h: i64[8]
+    sha384_iv(h)
+    sha512_block(h, blk)
+    sha512_finish_after(h, msg, n, 128)
+    for i in 0..6 {
+        be_store64(out, 48, i * 8, h[i])
+    }
+}
+
+fn hmac_sha384(key: u8[klen], klen: i64, msg: u8[mlen], mlen: i64, out: u8[48]) {
+    let k0: u8[128]
+    for i in 0..128 { k0[i] = 0 }
+    if klen > 128 {
+        let khash: u8[48]
+        sha384_hash(key, klen, khash)
+        for i in 0..48 { k0[i] = khash[i] }
+    } else {
+        for i in 0..klen { k0[i & 127] = key[i] }
+    }
+
+    let pad: u8[128]
+    for i in 0..128 { pad[i] = k0[i] ^ 0x36 }
+    let inner: u8[48]
+    sha384_after_block(pad, msg, mlen, inner)
+
+    for i in 0..128 { pad[i] = k0[i] ^ 0x5c }
+    sha384_after_block(pad, inner, 48, out)
+}
+
+// ---- HKDF-SHA384 (RFC 5869) ----
+
+// HKDF-Extract: PRK = HMAC(salt, IKM). An empty salt (slen == 0) is 48 zero bytes.
+fn hkdf_extract_sha384(salt: u8[slen], slen: i64, ikm: u8[ilen], ilen: i64, prk: u8[48]) {
+    if slen == 0 {
+        let zeros: u8[48]
+        for i in 0..48 { zeros[i] = 0 }
+        hmac_sha384(zeros, 48, ikm, ilen, prk)
+    } else {
+        hmac_sha384(salt, slen, ikm, ilen, prk)
+    }
+}
+
+// HKDF-Expand: T(1) = HMAC(PRK, info || 0x01), T(i) = HMAC(PRK, T(i-1) || info || i),
+// OKM = first `olen` bytes of the T blocks. `info` is at most 463 bytes.
+fn hkdf_expand_sha384(prk: u8[48], info: u8[ilen], ilen: i64, okm: u8[olen], olen: i64) {
+    let mut n = olen / 48
+    if olen % 48 > 0 { n = n + 1 }
+
+    let prev_t: u8[48]
+    let mut c = 1
+    let mut okm_written = 0
+
+    for c <= n {
+        let input_buf: u8[512]
+        let mut input_len = 0
+
+        if c > 1 {
+            for j in 0..48 { input_buf[j] = prev_t[j] }
+            input_len = 48
+        }
+        for j in 0..ilen {
+            input_buf[(input_len + j) & 511] = info[j]
+        }
+        input_len = input_len + ilen
+
+        input_buf[input_len & 511] = c
+        input_len = input_len + 1
+
+        hmac_sha384(prk, 48, input_buf, input_len, prev_t)
+
+        for j in 0..48 {
+            let at = okm_written + j
+            if at >= 0 && at < olen { okm[at] = prev_t[j] }
+        }
+        okm_written = okm_written + 48
+
+        c = c + 1
+    }
+}

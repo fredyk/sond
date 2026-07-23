@@ -1,0 +1,107 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// lib/any/tls/sesscore.snd: the session record shared by the two client handshakes. A session
+// is a heap record; both the TLS 1.3 handshake (session.snd) and the TLS 1.2 one (tls12.snd)
+// fill the same fields, and tls_write/tls_read (session.snd) drive both record layers through
+// the mode field. The layout lives here so neither handshake file needs to include the other.
+//
+// The 1.2 AES-GCM sessions keep the write keys in the same fields: a 16-byte key in ckey and
+// its 4-byte salt in civ (zero-padded to 12), the server's in skey/siv.
+
+include "x86_64/linux/heap.snd"
+include "x86_64/linux/unix-socket.snd"
+include "any/tls/wire.snd"
+
+let TLS_SESS_TLS13 = 0
+
+let TLS_SESS_REC_BYTES = 20000      // one record off the wire, header included
+let TLS_SESS_PLAIN_BYTES = 16640    // the decrypted record, kept across calls
+let TLS_SESS_SEAL_BYTES = 16640     // what tls_write hands to the socket
+
+// The most the decrypted server flight may pile up while the client waits for the next
+// handshake message: the flight buffer's own size. Typical server flights (at most 4
+// certificates, about 3.4 KB of DER) stay under 5 KB, so the cap is not there to be tight: it
+// is there so a peer that never stops sending hits a wall instead of writing past the buffer.
+let FLIGHT_CAP = 30000
+
+// sock: the connected descriptor. cseq/sseq: the client and server application sequence
+// numbers. alert: the last alert the peer sent, (level << 8) | description, or -1 if none.
+// owed/owed_at: plaintext of the last record the caller's buffer could not hold, and where it
+// starts in `plain`. mode: 0 = TLS 1.3 (the suite decides the AEAD), else the TLS12_AEAD_*
+// algorithm. suite: the negotiated suite (the 1.3 suite id, or the 1.2 one).
+struct TlsSession {
+    sock: fd,
+    cseq: i64,
+    sseq: i64,
+    ckey: u8[],
+    civ: u8[],
+    skey: u8[],
+    siv: u8[],
+    alert: i64,
+    owed: i64,
+    owed_at: i64,
+    mode: i64,
+    suite: i64,
+    rec: u8[],
+    plain: u8[],
+    seal: u8[]
+}
+
+// The "no session" handle, `tls_sess_none()`, is in sess-none.snd.
+include "any/tls/sess-none.snd"
+
+// 1 when `s` is a real session, 0 for the "no session" handle.
+fn tls_sess_ok(s: TlsSession) -> i64 {
+    let z: *TlsSession = tls_sess_none()
+    if s == z { return 0 }
+    1
+}
+
+// A fresh session over `f`, every buffer allocated once here (this arena has no free, so a
+// tunnel that read a million records used to burn twenty gigabytes to hold one).
+fn tls_sess_new(f: fd, mode: i64, suite: i64) -> *TlsSession {
+    let s: *TlsSession = heap_alloc(256) as *TlsSession
+    s.sock = f
+    s.cseq = 0
+    s.sseq = 0
+    let ck: u8[] = heap_alloc(32)
+    let ci: u8[] = heap_alloc(12)
+    let sk: u8[] = heap_alloc(32)
+    let si: u8[] = heap_alloc(12)
+    s.ckey = ck
+    s.civ = ci
+    s.skey = sk
+    s.siv = si
+    s.alert = 0 - 1
+    s.owed = 0
+    s.owed_at = 0
+    s.mode = mode
+    s.suite = suite
+    let r: u8[] = heap_alloc(TLS_SESS_REC_BYTES)
+    let p: u8[] = heap_alloc(TLS_SESS_PLAIN_BYTES)
+    let q: u8[] = heap_alloc(TLS_SESS_SEAL_BYTES)
+    s.rec = r
+    s.plain = p
+    s.seal = q
+    s
+}
+
+fn tls_sess_fd(s: TlsSession) -> fd { s.sock }
+fn tls_sess_ckey(s: TlsSession) -> u8[] { s.ckey }
+fn tls_sess_civ(s: TlsSession) -> u8[] { s.civ }
+fn tls_sess_skey(s: TlsSession) -> u8[] { s.skey }
+fn tls_sess_siv(s: TlsSession) -> u8[] { s.siv }
+fn tls_sess_rec(s: TlsSession) -> u8[] { s.rec }
+fn tls_sess_plain(s: TlsSession) -> u8[] { s.plain }
+fn tls_sess_seal(s: TlsSession) -> u8[] { s.seal }
+fn tls_sess_mode(s: TlsSession) -> i64 { s.mode }
+fn tls_sess_suite(s: TlsSession) -> i64 { s.suite }
+
+// The last alert the peer sent on this session, as (level << 8) | description, or -1 if none.
+//
+// `tls_read` returns 0 both when the data ends and when the peer sends an alert, because from
+// the reader's side there is nothing more to read either way. But the two mean opposite things:
+// a close_notify is the peer finishing politely, and a fatal alert is the peer REFUSING, and a
+// caller that cannot tell them apart reports a network problem when it was rejected.
+fn tls_sess_alert(s: TlsSession) -> i64 { s.alert }

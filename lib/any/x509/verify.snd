@@ -1,0 +1,504 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// lib/any/x509/verify.snd: verify that a certificate was signed by a given issuer. This
+// is the bridge from the X.509 structure walk to the signature verifiers: it hashes the
+// tbsCertificate, reads the issuer's public key from its SubjectPublicKeyInfo, and checks
+// the signature with the algorithm named in signatureAlgorithm. Supported now:
+//   ecdsa-with-SHA256 (P-256 or P-384 key)   OID 1.2.840.10045.4.3.2
+//   ecdsa-with-SHA384 (P-384 key)            OID 1.2.840.10045.4.3.3
+//   sha1WithRSAEncryption                    OID 1.2.840.113549.1.1.5
+//   RSASSA-PSS (params: hash, MGF1, salt)    OID 1.2.840.113549.1.1.10
+//   sha256WithRSAEncryption                  OID 1.2.840.113549.1.1.11
+//   sha384WithRSAEncryption                  OID 1.2.840.113549.1.1.12
+//   sha512WithRSAEncryption                  OID 1.2.840.113549.1.1.13
+// RSA verification is generic in the modulus (2048..4096 bits, any odd exponent >= 3)
+// through crypto/rsa/rsa.snd. ECDSA matches the curve named in the issuer's SPKI, not
+// the signature's hash: real roots pair a P-384 key with ecdsa-with-SHA256, and the
+// digest is then left-aligned (SEC 1 4.1.4) into the curve's field size.
+
+include "any/asn1/der.snd"
+include "any/x509/cert.snd"
+include "any/x509/tbs.snd"
+include "any/crypto/ec/p256.snd"
+include "any/crypto/ec/p384.snd"
+include "any/crypto/rsa/rsa.snd"
+include "any/crypto/hash/sha1.snd"
+include "any/crypto/hash/sha256.snd"
+include "any/crypto/hash/sha512.snd"
+
+// The `len` bytes of `buf` from `start`, clamped to the buffer: a certificate that lies about a
+// length gets a shorter slice (and fails its signature), never a read past what was presented.
+fn x509_sub(buf: u8[], start: i64, len: i64) -> u8[] {
+    let lo = if start < 0 { 0 } else if start > buf.len { buf.len } else { start }
+    let n = if len < 0 { 0 } else if len > buf.len - lo { buf.len - lo } else { len }
+    buf[lo:lo + n]
+}
+
+// The signed bytes, from the span `x509_tbs_span` reported.
+fn x509_tbs_bytes(cert: u8[], tbs: i64[2]) -> u8[] {
+    x509_sub(cert, tbs[0], tbs[1])
+}
+
+// Normalizes the DER INTEGER at `intpos` into `flen` big-endian bytes in `out`: drops a
+// leading 0x00 sign octet and left-pads a shorter value with zeros.
+fn der_int_to_fixed(buf: u8[], intpos: i64, out: u8[], flen: i64) {
+    let t: i64[3]
+    der_tlv(buf, intpos, t)
+    let mut cs = t[1]
+    let mut cl = t[2]
+    if cl > flen {
+        if der_byte(buf, cs) == 0 {
+            cs = cs + 1
+            cl = cl - 1
+        }
+    }
+    // Too long for the field (or a nonsense length): the peer chose it, so write no value at all.
+    if cl > flen || cl < 0 { cl = 0 }
+    let pad = flen - cl
+    let mut i = 0
+    for i < pad {
+        if i < out.len { out[i] = 0 }
+        i = i + 1
+    }
+    i = 0
+    for i < cl {
+        if pad + i >= 0 && pad + i < out.len { out[pad + i] = der_byte(buf, cs + i) }
+        i = i + 1
+    }
+}
+
+// The signatureAlgorithm OID position of a certificate (its second top-level child).
+
+// Reads the ECDSA signature (r, s) from a certificate's signatureValue, which wraps a DER
+// SEQUENCE { r INTEGER, s INTEGER }, left-aligned into `flen` bytes each.
+
+// Reads the issuer's EC public key (X, Y, `flen` bytes each) from its SPKI, whose key is
+// an uncompressed point 0x04 || X || Y.
+fn x509_ec_pubkey(issuer: u8[], issuerpos: i64, qx: u8[], qy: u8[], flen: i64) {
+    let spki: i64[1]
+    x509_tbs_spki(issuer, issuerpos, spki)
+    let key: i64[2]
+    x509_spki_key(issuer, spki[0], key)
+    let mut i = 0
+    for i < flen {
+        if i < qx.len { qx[i] = der_byte(issuer, key[0] + 1 + i) }
+        i = i + 1
+    }
+    i = 0
+    for i < flen {
+        if i < qy.len { qy[i] = der_byte(issuer, key[0] + 1 + flen + i) }
+        i = i + 1
+    }
+}
+
+// The P-256 and P-384 shapes of the reader above. The TLS CertificateVerify path
+// (any/tls/auth.snd) reads the leaf's own key through them, so they stay part of this
+// module's surface.
+fn x509_p256_pubkey(issuer: u8[], issuerpos: i64, qx: u8[], qy: u8[]) {
+    x509_ec_pubkey(issuer, issuerpos, qx, qy, 32)
+}
+
+fn x509_p384_pubkey(issuer: u8[], issuerpos: i64, qx: u8[], qy: u8[]) {
+    x509_ec_pubkey(issuer, issuerpos, qx, qy, 48)
+}
+
+// The named curve of the issuer's EC key, from its SPKI algorithm parameters: 32 for
+// P-256 (1.2.840.10045.3.1.7), 48 for P-384 (1.3.132.0.34), 0 for any other key.
+fn x509_key_ec_field(issuer: u8[], issuerpos: i64) -> i64 {
+    let spki: i64[1]
+    x509_tbs_spki(issuer, issuerpos, spki)
+    let oidp: i64[1]
+    x509_spki_alg_oid(issuer, spki[0], oidp)
+    // ecPublicKey: OID 1.2.840.10045.2.1
+    let ecpub: u8[7]
+    ecpub[0] = 0x2a
+    ecpub[1] = 0x86
+    ecpub[2] = 0x48
+    ecpub[3] = 0xce
+    ecpub[4] = 0x3d
+    ecpub[5] = 0x02
+    ecpub[6] = 0x01
+    if der_oid_eq(issuer, oidp[0], ecpub, 7) != 1 { return 0 }
+    let t: i64[3]
+    let param = der_tlv(issuer, oidp[0], t)          // the namedCurve OID, next sibling
+    // P-256: OID 1.2.840.10045.3.1.7
+    let p256: u8[8]
+    p256[0] = 0x2a
+    p256[1] = 0x86
+    p256[2] = 0x48
+    p256[3] = 0xce
+    p256[4] = 0x3d
+    p256[5] = 0x03
+    p256[6] = 0x01
+    p256[7] = 0x07
+    if der_oid_eq(issuer, param, p256, 8) == 1 { return 32 }
+    // P-384: OID 1.3.132.0.34
+    let p384: u8[5]
+    p384[0] = 0x2b
+    p384[1] = 0x81
+    p384[2] = 0x04
+    p384[3] = 0x00
+    p384[4] = 0x22
+    if der_oid_eq(issuer, param, p384, 5) == 1 { return 48 }
+    0
+}
+
+// 1 when the issuer's SPKI names rsaEncryption (OID 1.2.840.113549.1.1.1). Dispatching on
+// the KEY keeps a modulus reader from ever parsing the bytes of an EC point.
+fn x509_key_is_rsa(issuer: u8[], issuerpos: i64) -> i64 {
+    let spki: i64[1]
+    x509_tbs_spki(issuer, issuerpos, spki)
+    let oidp: i64[1]
+    x509_spki_alg_oid(issuer, spki[0], oidp)
+    let rsakey: u8[9]
+    rsakey[0] = 0x2a
+    rsakey[1] = 0x86
+    rsakey[2] = 0x48
+    rsakey[3] = 0x86
+    rsakey[4] = 0xf7
+    rsakey[5] = 0x0d
+    rsakey[6] = 0x01
+    rsakey[7] = 0x01
+    rsakey[8] = 0x01
+    der_oid_eq(issuer, oidp[0], rsakey, 9)
+}
+
+// The issuer's RSA modulus size in bytes (excluding a leading 0x00 sign octet): 256 for a
+// 2048-bit key, 384 for a 3072-bit key, 512 for a 4096-bit key.
+fn x509_rsa_modbytes(issuer: u8[], issuerpos: i64) -> i64 {
+    let spki: i64[1]
+    x509_tbs_spki(issuer, issuerpos, spki)
+    let key: i64[2]
+    x509_spki_key(issuer, spki[0], key)
+    let npos = der_enter(issuer, key[0])
+    let t: i64[3]
+    der_tlv(issuer, npos, t)                          // the modulus INTEGER
+    let mut len = t[2]
+    if der_byte(issuer, t[1]) == 0 { len = len - 1 }    // strip the DER sign octet
+    len
+}
+
+// Reads the issuer's RSA modulus into `n_out` as `nlen` big-endian bytes and returns the
+// public exponent. The SPKI key is a DER SEQUENCE { modulus, publicExponent }.
+fn x509_rsa_pubkey_len(issuer: u8[], issuerpos: i64, n_out: u8[512], nlen: i64) -> i64 {
+    let spki: i64[1]
+    x509_tbs_spki(issuer, issuerpos, spki)
+    let key: i64[2]
+    x509_spki_key(issuer, spki[0], key)
+    let npos = der_enter(issuer, key[0])
+    der_int_to_fixed(issuer, npos, n_out, nlen)
+    let t: i64[3]
+    let epos = der_tlv(issuer, npos, t)
+    der_tlv(issuer, epos, t)
+    let mut e = 0
+    let mut i = 0
+    for i < t[2] {
+        e = (e << 8) | der_byte(issuer, t[1] + i)
+        i = i + 1
+    }
+    e
+}
+
+// Loads the issuer's RSA key into `n_out` (a buffer of at least 512 bytes), writing the
+// modulus length and exponent into `out`. Returns 0 for a non-RSA key or one outside the
+// 2048..4096-bit range the RSA verifier accepts. The modulus buffer is always written
+// against the size `x509_rsa_modbytes` reports: a 384-byte modulus into a 256-byte view
+// would be a memory fault, not a failed verification.
+fn x509_rsa_load(issuer: u8[], issuerpos: i64, n_out: u8[512], out: i64[2]) -> i64 {
+    if x509_key_is_rsa(issuer, issuerpos) != 1 { return 0 }
+    let modlen = x509_rsa_modbytes(issuer, issuerpos)
+    if modlen < 256 || modlen > 512 { return 0 }
+    out[0] = modlen
+    out[1] = x509_rsa_pubkey_len(issuer, issuerpos, n_out, modlen)
+    1
+}
+
+// Verifies an RSA PKCS#1 v1.5 signature with SHA-1: the digest rsa.snd does not carry
+// (its PKCS#1 check covers SHA-256/384/512). The public-key part is rsa.snd's, generic
+// in the modulus; only the EMSA-PKCS1-v1_5 comparison is done here, with SHA-1's
+// DigestInfo prefix (30 21 30 09 06 05 2b 0e 03 02 1a 05 00 04 14, RFC 8017 section 9.2
+// note 1).
+fn x509_rsa_pkcs1v15_sha1_verify(n: u8[nlen], nlen: i64, e: i64, sig: u8[siglen], siglen: i64, hash20: u8[20]) -> i64 {
+    let em: u8[512]
+    if rsag_public(n, nlen, e, sig, siglen, em) != 1 { return 0 }
+    let hl = 20
+    let ps = nlen - 3 - 15 - hl
+    if em[0] != 0 || em[1] != 1 { return 0 }
+    for i in 0..ps {
+        if em[(2 + i) & 511] != 0xFF { return 0 }
+    }
+    if em[(2 + ps) & 511] != 0 { return 0 }
+    let d = 3 + ps
+    // DigestInfo: SEQUENCE(0x21) { SEQUENCE(0x09) { OID 1.3.14.3.2.26, NULL }, OCTET(0x14) }
+    let di: u8[15] = {0x30, 0x21, 0x30, 0x09, 0x06, 0x05, 0x2b, 0x0e, 0x03, 0x02, 0x1a, 0x05, 0x00, 0x04, 0x14}
+    for i in 0..15 {
+        if em[(d + i) & 511] != di[i] { return 0 }
+    }
+    for i in 0..hl {
+        if em[(d + 15 + i) & 511] != hash20[i] { return 0 }
+    }
+    1
+}
+
+// Parses an RSASSA-PSS signatureAlgorithm's parameters (RFC 4055 section 3, the sibling
+// SEQUENCE after the OID at `oidpos`) and writes the RSA hash selector into `out[0]`
+// and the salt length into `out[1]` (-1 when the parameters omit it). Returns 1 only
+// for the forms this verifier can check: hash SHA-256/384/512, mask MGF1 with the same
+// hash, trailer field 1 (present or defaulted). Anything else returns 0.
+fn x509_pss_params(cert: u8[], oidpos: i64, out: i64[2]) -> i64 {
+    let t: i64[3]
+    let seq = der_tlv(cert, oidpos, t)                // the parameters TLV, after the OID
+    if der_tag(cert, seq) != DER_SEQUENCE { return 0 }
+    let st: i64[3]
+    der_tlv(cert, seq, st)
+    let end = st[1] + st[2]
+    let mut alg = 0
+    let mut saltlen = 0 - 1
+    let mut p = st[1]
+    for p < end {
+        let tag = der_tag(cert, p)
+        let cstart = der_enter(cert, p)
+        if tag == 0xa0 {
+            // hashAlgorithm [0] EXPLICIT AlgorithmIdentifier: SEQUENCE { OID }
+            let algid = der_enter(cert, p)
+            let oid = der_enter(cert, algid)
+            let h = x509_pss_hash_selector(cert, oid)
+            if h == 0 { return 0 }
+            alg = h
+        }
+        if tag == 0xa1 {
+            // maskGenAlgorithm [1] EXPLICIT: SEQUENCE { OID mgf1, AlgorithmIdentifier
+            // naming the mask's hash, which RFC 4055 section 3 pairs with the signature hash }
+            let algid = der_enter(cert, p)
+            let oid = der_enter(cert, algid)
+            let mgf1: u8[9]
+            mgf1[0] = 0x2a
+            mgf1[1] = 0x86
+            mgf1[2] = 0x48
+            mgf1[3] = 0x86
+            mgf1[4] = 0xf7
+            mgf1[5] = 0x0d
+            mgf1[6] = 0x01
+            mgf1[7] = 0x01
+            mgf1[8] = 0x08
+            if der_oid_eq(cert, oid, mgf1, 9) != 1 { return 0 }
+            let t2: i64[3]
+            let inner = der_tlv(cert, oid, t2)        // MGF1's hash AlgorithmIdentifier
+            if der_tag(cert, inner) != DER_SEQUENCE { return 0 }
+            let hoid = der_enter(cert, inner)
+            if x509_pss_hash_selector(cert, hoid) != alg { return 0 }
+        }
+        if tag == 0xa2 {
+            // saltLength [2] EXPLICIT INTEGER (one byte for every length this accepts)
+            let t2: i64[3]
+            let intp = der_enter(cert, p)
+            der_tlv(cert, intp, t2)
+            if t2[0] != DER_INTEGER || t2[2] != 1 { return 0 }
+            saltlen = der_byte(cert, t2[1])
+        }
+        if tag == 0xa3 {
+            // trailerField [3] EXPLICIT INTEGER: only 1 makes an RSASSA-PSS signature
+            let t2: i64[3]
+            let intp = der_enter(cert, p)
+            der_tlv(cert, intp, t2)
+            if t2[0] != DER_INTEGER || t2[2] != 1 { return 0 }
+            if der_byte(cert, t2[1]) != 1 { return 0 }
+        }
+        p = der_tlv(cert, p, t)
+    }
+    if alg == 0 { return 0 }
+    out[0] = alg
+    out[1] = saltlen
+    1
+}
+
+// The RSA hash selector (RSA_SHA256/384/512) for the digest OID at `pos`, or 0.
+fn x509_pss_hash_selector(cert: u8[], pos: i64) -> i64 {
+    // SHA-256: 2.16.840.1.101.3.4.2.1, SHA-384: ...2.2, SHA-512: ...2.3
+    let h: u8[9]
+    h[0] = 0x60
+    h[1] = 0x86
+    h[2] = 0x48
+    h[3] = 0x01
+    h[4] = 0x65
+    h[5] = 0x03
+    h[6] = 0x04
+    h[7] = 0x02
+    h[8] = 0x01
+    if der_oid_eq(cert, pos, h, 9) == 1 { return RSA_SHA256 }
+    h[8] = 0x02
+    if der_oid_eq(cert, pos, h, 9) == 1 { return RSA_SHA384 }
+    h[8] = 0x03
+    if der_oid_eq(cert, pos, h, 9) == 1 { return RSA_SHA512 }
+    0
+}
+
+// 1 when the OID at `pos` starts with the `plen` bytes of `prefix` (a whole-OID compare
+// would refuse every sibling algorithm; the RSA family differs only in the last arc).
+fn x509_oid_has_prefix(buf: u8[], pos: i64, prefix: u8[], plen: i64) -> i64 {
+    let out: i64[3]
+    der_tlv(buf, pos, out)
+    if out[0] != DER_OID { return 0 }
+    if out[2] < plen { return 0 }
+    let mut i = 0
+    for i < plen {
+        if der_byte(buf, out[1] + i) != der_byte(prefix, i) { return 0 }
+        i = i + 1
+    }
+    1
+}
+
+// Verifies that `cert` (at certpos) is signed by `issuer` (at issuerpos). Returns 1 if the
+// signature is valid, 0 otherwise (including an unsupported signature algorithm, an
+// unsupported key, or a parameter combination the verifier does not carry).
+fn x509_verify(cert: u8[], certpos: i64, issuer: u8[], issuerpos: i64) -> i64 {
+    let oidp: i64[1]
+    let x509_sigalg_oid = fn(cert: u8[], certpos: i64, out: i64[1]) {
+        let parts: i64[3]
+        x509_cert_parts(cert, certpos, parts)
+        out[0] = der_enter(cert, parts[1])
+    }
+    x509_sigalg_oid(cert, certpos, oidp)
+    let tbs: i64[2]
+    x509_tbs_span(cert, certpos, tbs)
+
+    // ecdsa-with-SHA256: OID 1.2.840.10045.4.3.2
+    let ec256: u8[8]
+    ec256[0] = 0x2a
+    ec256[1] = 0x86
+    ec256[2] = 0x48
+    ec256[3] = 0xce
+    ec256[4] = 0x3d
+    ec256[5] = 0x04
+    ec256[6] = 0x03
+    ec256[7] = 0x02
+    if der_oid_eq(cert, oidp[0], ec256, 8) == 1 {
+        let flen = x509_key_ec_field(issuer, issuerpos)
+        if flen == 0 { return 0 }
+        let h: u8[64]
+        let body = x509_tbs_bytes(cert, tbs)
+        sha256_hash(body, body.len, h[0:32])
+        return x509_ecdsa_verify_at(cert, certpos, issuer, issuerpos, flen, h, 32)
+    }
+
+    // ecdsa-with-SHA384: OID 1.2.840.10045.4.3.3 (P-384 issuer key, r/s and hash 48 bytes)
+    let ec384: u8[8]
+    ec384[0] = 0x2a
+    ec384[1] = 0x86
+    ec384[2] = 0x48
+    ec384[3] = 0xce
+    ec384[4] = 0x3d
+    ec384[5] = 0x04
+    ec384[6] = 0x03
+    ec384[7] = 0x03
+    if der_oid_eq(cert, oidp[0], ec384, 8) == 1 {
+        let flen = x509_key_ec_field(issuer, issuerpos)
+        if flen == 0 { return 0 }
+        let h: u8[64]
+        let body = x509_tbs_bytes(cert, tbs)
+        sha384_hash(body, body.len, h[0:48])
+        return x509_ecdsa_verify_at(cert, certpos, issuer, issuerpos, flen, h, 48)
+    }
+
+    // The RSA signature algorithms share one key load and differ in the digest and the
+    // EMSA-PKCS1-v1_5 comparison. OIDs 1.2.840.113549.1.1.<n>: n 5 sha1, 10 PSS,
+    // 11 sha256, 12 sha384, 13 sha512. The prefix 2a 86 48 86 f7 0d 01 01 is common;
+    // der_oid_eq compares whole OIDs, so each full 9-byte OID is matched.
+    let rsoid: u8[9]
+    rsoid[0] = 0x2a
+    rsoid[1] = 0x86
+    rsoid[2] = 0x48
+    rsoid[3] = 0x86
+    rsoid[4] = 0xf7
+    rsoid[5] = 0x0d
+    rsoid[6] = 0x01
+    rsoid[7] = 0x01
+    rsoid[8] = 0x00
+    if x509_oid_has_prefix(cert, oidp[0], rsoid, 8) == 1 {
+        let t: i64[3]
+        der_tlv(cert, oidp[0], t)
+        if t[2] != 9 { return 0 }
+        let last = der_byte(cert, t[1] + 8)              // the final arc of the RSA OID
+        if last == 5 {
+            // sha1WithRSAEncryption: seven roots in the trust store sign themselves with it
+            let n: u8[512]
+            let ke: i64[2]
+            if x509_rsa_load(issuer, issuerpos, n, ke) != 1 { return 0 }
+            let sig: i64[2]
+            x509_signature(cert, certpos, sig)
+            let h: u8[20]
+            let body = x509_tbs_bytes(cert, tbs)
+            sha1_hash(body, body.len, h)
+            let modulus: u8[] = n
+            return x509_rsa_pkcs1v15_sha1_verify(modulus[0:ke[0]], ke[0], ke[1], x509_sub(cert, sig[0], sig[1]), x509_sub(cert, sig[0], sig[1]).len, h)
+        }
+        if last == 11 || last == 12 || last == 13 {
+            // sha256WithRSAEncryption / sha384WithRSAEncryption / sha512WithRSAEncryption
+            let n: u8[512]
+            let ke: i64[2]
+            if x509_rsa_load(issuer, issuerpos, n, ke) != 1 { return 0 }
+            let sig: i64[2]
+            x509_signature(cert, certpos, sig)
+            let alg = if last == 11 { RSA_SHA256 } else if last == 12 { RSA_SHA384 } else { RSA_SHA512 }
+            let h: u8[64]
+            let body = x509_tbs_bytes(cert, tbs)
+            rsa_hash(alg, body, body.len, h)
+            let modulus: u8[] = n
+            return rsa_verify_pkcs1v15(modulus[0:ke[0]], ke[0], ke[1], x509_sub(cert, sig[0], sig[1]), x509_sub(cert, sig[0], sig[1]).len, h, alg)
+        }
+        if last == 10 {
+            // RSASSA-PSS: parameters are mandatory and decide hash, MGF1 and salt
+            let n: u8[512]
+            let ke: i64[2]
+            if x509_rsa_load(issuer, issuerpos, n, ke) != 1 { return 0 }
+            let sig: i64[2]
+            x509_signature(cert, certpos, sig)
+            let pp: i64[2]
+            if x509_pss_params(cert, oidp[0], pp) != 1 { return 0 }
+            let alg = pp[0]
+            if pp[1] != rsa_hash_len(alg) { return 0 }
+            let h: u8[64]
+            let body = x509_tbs_bytes(cert, tbs)
+            rsa_hash(alg, body, body.len, h)
+            let modulus: u8[] = n
+            return rsa_verify_pss(modulus[0:ke[0]], ke[0], ke[1], x509_sub(cert, sig[0], sig[1]), x509_sub(cert, sig[0], sig[1]).len, h, alg)
+        }
+        return 0
+    }
+    0
+}
+
+// The ECDSA check shared by the ecdsa-with-SHA256 and ecdsa-with-SHA384 branches: the
+// curve comes from the issuer's SPKI (`flen` is its field size), the digest is
+// `hlen` bytes, and both are aligned into the field: SEC 1 section 4.1.4 takes the
+// leftmost min(hash, field) bits for e, and r/s are read at field width (a DER integer
+// shorter than the field is left-padded, per the signature's own encoding).
+fn x509_ecdsa_verify_at(cert: u8[], certpos: i64, issuer: u8[], issuerpos: i64,
+                        flen: i64, h: u8[64], hlen: i64) -> i64 {
+    let e: u8[48]
+    for i in 0..48 { e[i] = 0 }
+    // leftmost min(hlen, flen) bytes of the digest, right-aligned in the field
+    let take = if hlen < flen { hlen } else { flen }
+    for i in 0..take {
+        let at = flen - take + i
+        if at >= 0 && at < 48 { e[at] = h[i & 63] }
+    }
+    let r: u8[48]
+    let s: u8[48]
+    let x509_ecdsa_rs = fn(cert: u8[], certpos: i64, r_out: u8[], s_out: u8[], flen: i64) {
+        let sig: i64[2]
+        x509_signature(cert, certpos, sig)
+        let rpos = der_enter(cert, sig[0])
+        der_int_to_fixed(cert, rpos, r_out, flen)
+        let t: i64[3]
+        let spos = der_tlv(cert, rpos, t)
+        der_int_to_fixed(cert, spos, s_out, flen)
+    }
+    x509_ecdsa_rs(cert, certpos, r, s, flen)
+    let qx: u8[48]
+    let qy: u8[48]
+    x509_ec_pubkey(issuer, issuerpos, qx, qy, flen)
+    if flen == 32 { return ecdsa_verify(qx[0:32], qy[0:32], e[0:32], r[0:32], s[0:32]) }
+    ecdsa_verify_p384(qx, qy, e, r, s)
+}

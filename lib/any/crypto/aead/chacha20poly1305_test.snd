@@ -1,0 +1,94 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Tests for lib/any/crypto/aead/chacha20poly1305.snd, against the RFC 8439 §2.8.2 AEAD vector.
+//
+// The vectors are the RFC's own, not this implementation's output. A vector taken from the code
+// it checks proves that the code agrees with itself, which is not a property anybody needs.
+
+include "any/crypto/aead/chacha20poly1305.snd"
+include "x86_64/linux/bytes.snd"
+include "x86_64/linux/testing.snd"
+
+let PT_TEXT: string = "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it."
+let CT_HEX: string = "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b6116"
+let TAG_HEX: string = "1ae10b594f09e26a7e902ecbd0600691"
+
+let mut key: u8[32]      // 32 bytes
+let mut nonce: u8[12]    // 12 bytes
+let mut aad: u8[12]      // 12 bytes
+let mut ct: u8[120]      // 114 bytes
+let mut back: u8[120]
+let mut tag: u8[16]      // 16 bytes
+
+fn hexval(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    c - 55
+}
+
+// 1 if the `n` bytes at `buf` are the ones `hexstr` spells out.
+fn eq_hex(buf: u8[n], n: i64, hexstr: string) -> i64 {
+    let h = bytes_from_str(hexstr)
+    for i in 0..n {
+        let hi = hexval(bytes_get(h, i * 2))
+        let lo = hexval(bytes_get(h, i * 2 + 1))
+        if buf[i] != (hi * 16 + lo) { return 0 }
+    }
+    1
+}
+
+// key = 80 81 .. 9f, nonce = 07 00 00 00 40 41 .. 47, aad = 50 51 52 53 c0 c1 .. c7.
+fn setup() {
+    for i in 0..32 { key[i] = 0x80 + i }
+    for i in 0..12 { nonce[i] = 0 }
+    nonce[0] = 0x07
+    for i in 0..8 { nonce[4 + i] = 0x40 + i }
+    aad[0] = 0x50
+    aad[1] = 0x51
+    aad[2] = 0x52
+    aad[3] = 0x53
+    for i in 0..8 { aad[4 + i] = 0xc0 + i }
+}
+
+test "the RFC 8439 vector seals to the ciphertext and tag the RFC prints" {
+    setup()
+    aead_seal(key, nonce, aad, 12, bytes_data(bytes_from_str(PT_TEXT)), 114, ct, tag)
+    assert_eq(eq_hex(ct, 114, CT_HEX), 1)
+    assert_eq(eq_hex(tag, 16, TAG_HEX), 1)
+}
+
+test "what was sealed opens back to the same plaintext" {
+    setup()
+    aead_seal(key, nonce, aad, 12, bytes_data(bytes_from_str(PT_TEXT)), 114, ct, tag)
+    assert_eq(aead_open(key, nonce, aad, 12, ct, 114, tag, back), 0)
+    for i in 0..114 {
+        assert_eq(back[i], bytes_get(bytes_from_str(PT_TEXT), i))
+    }
+}
+
+test "a tag with one bit flipped is refused" {
+    // The whole point of the AEAD: a forged or damaged message must not open. One bit is the
+    // smallest change an attacker can make, and the smallest one an implementation can miss.
+    setup()
+    aead_seal(key, nonce, aad, 12, bytes_data(bytes_from_str(PT_TEXT)), 114, ct, tag)
+    tag[0] = tag[0] ^ 1
+    assert(aead_open(key, nonce, aad, 12, ct, 114, tag, back) != 0)
+}
+
+test "a ciphertext with one bit flipped is refused" {
+    setup()
+    aead_seal(key, nonce, aad, 12, bytes_data(bytes_from_str(PT_TEXT)), 114, ct, tag)
+    ct[50] = ct[50] ^ 1
+    assert(aead_open(key, nonce, aad, 12, ct, 114, tag, back) != 0)
+}
+
+test "associated data that changed is refused, though it is not encrypted" {
+    // The AAD travels in the clear and is NOT part of the ciphertext, so the only thing binding
+    // it to the message is the tag. If a changed AAD still opened, a header could be rewritten
+    // in flight (the length, the type, the sequence) while the body stayed valid.
+    setup()
+    aead_seal(key, nonce, aad, 12, bytes_data(bytes_from_str(PT_TEXT)), 114, ct, tag)
+    aad[0] = aad[0] ^ 1
+    assert(aead_open(key, nonce, aad, 12, ct, 114, tag, back) != 0)
+}

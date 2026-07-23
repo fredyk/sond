@@ -1,0 +1,171 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// lib/any/tls/record.snd: the TLS 1.3 record layer (RFC 8446 §5), over the AEAD of the
+// negotiated cipher suite: ChaCha20-Poly1305 for TLS_CHACHA20_POLY1305_SHA256 (0x1303),
+// AES-128-GCM for TLS_AES_128_GCM_SHA256 (0x1301) or AES-256-GCM for
+// TLS_AES_256_GCM_SHA384 (0x1302). tls_seal_suite / tls_open_suite take the suite; tls_seal /
+// tls_open are the ChaCha20-Poly1305 ones, as they always were.
+//
+// A protected record is a TLSCiphertext (§5.2):
+//   opaque_type = application_data(23) | legacy_record_version = 0x0303 | uint16 length
+//   | encrypted_record
+// where encrypted_record = AEAD-Seal(key, nonce, header, inner), and the inner
+// plaintext (TLSInnerPlaintext, §5.4) is `content || real_content_type` (this v1
+// adds no zero padding). The 5-byte record header is the AEAD associated data, and
+// its length field is len(inner) + 16 (the Poly1305 tag).
+//
+// The nonce (§5.3) is the 12-byte write IV with the 64-bit record sequence number
+// XORed into its low 8 bytes, right-aligned and big-endian. The caller owns the IV
+// and the sequence counter (one pair per key/direction) and passes seq per record.
+
+include "any/crypto/aead/chacha20poly1305.snd"
+include "any/crypto/aead/aesgcm.snd"
+include "any/tls/wire.snd"
+
+let TLS_AES_128_GCM_SHA256 = 0x1301
+let TLS_AES_256_GCM_SHA384 = 0x1302
+let TLS_CHACHA20_POLY1305_SHA256 = 0x1303
+
+// The AEAD key length of a cipher suite this layer implements, or 0 for any other suite: the
+// one test a handshake makes before it trusts a ServerHello's choice.
+fn tls_suite_key_len(suite: i64) -> i64 {
+    if suite == TLS_AES_128_GCM_SHA256 { return 16 }
+    if suite == TLS_AES_256_GCM_SHA384 { return 32 }
+    if suite == TLS_CHACHA20_POLY1305_SHA256 { return 32 }
+    0
+}
+
+// TLSInnerPlaintext scratch, reused per record; sized for a full 2^14-byte record. It is a
+// module global, shared by tls_seal_suite and tls_open_suite, so those two are not reentrant:
+// a process may keep one TLS session active at a time (record operations must not interleave).
+// Concurrent sessions in one process are not supported; this client opens one connection per
+// process. Keeping it global avoids a 16 KiB stack frame on every record.
+let mut tls_inner: u8[16640]
+
+// The largest inner plaintext (content + type + padding) one record carries: 2^14 + 1 bytes
+// (RFC 8446 section 5.4). It fits the AEAD one-call scratch.
+let TLS_INNER_MAX = 16385
+
+// The most CONTENT one record can carry: the inner plaintext is the content plus the one byte
+// that says what type it is. Anyone splitting a payload into records has to split on THIS
+// number, `tls_seal` refuses anything above it, and not on a 2^14 written out by hand
+// somewhere else, which is a number that stops describing this file the moment it moves.
+let TLS_CONTENT_MAX = 16384
+
+// Writes the 12-byte per-record nonce into `out`: iv, with `seq` XORed big-endian
+// into the last 8 bytes (the first 4 bytes are the iv unchanged).
+fn tls_nonce(iv: u8[], seq: i64, out: u8[12]) {
+    let mut i = 0
+    for i < 4 { out[i] = tls_byte(iv, i); i = i + 1 }
+    let mut j = 0
+    for j < 8 {
+        let sb = (seq >>> (8 * (7 - j))) & 0xff
+        out[4 + j] = tls_byte(iv, 4 + j) ^ sb
+        j = j + 1
+    }
+}
+
+// Seals `content` (n bytes) of TLS content type `ctype` into a full TLSCiphertext record in
+// `out` under cipher suite `suite`. key = tls_suite_key_len(suite) bytes, iv=12B, seq=this
+// record's sequence number. Returns the total record length written (5 + n + 1 + 16), or -1
+// if `n` exceeds the per-record cap, the suite is not one this layer implements or the record
+// does not fit `out`.
+fn tls_seal_suite(suite: i64, key: u8[], iv: u8[], seq: i64, ctype: i64, content: u8[], n: i64, out: u8[]) -> i64 {
+    if tls_suite_key_len(suite) == 0 { return 0 - 1 }
+    if n < 0 || n > TLS_CONTENT_MAX { return 0 - 1 }
+    // inner (TLSInnerPlaintext) = content || real content type; no zero padding in v1.
+    let ilen = n + 1
+    let clen = ilen + 16                   // encrypted_record = ciphertext + 16-byte tag
+    if 5 + clen > out.len { return 0 - 1 }
+    tls_copy(tls_inner[0:16640], 0, content, 0, n)
+    tls_set(tls_inner[0:16640], n, ctype)
+    // 5-byte record header, also the AEAD associated data.
+    let mut head: u8[5]
+    head[0] = 23                           // opaque_type = application_data
+    head[1] = 0x03                         // legacy_record_version = 0x0303
+    head[2] = 0x03
+    head[3] = (clen >> 8) & 0xff
+    head[4] = clen & 0xff
+    tls_copy(out, 0, head[0:5], 0, 5)
+    let mut nonce: u8[12]
+    tls_nonce(iv, seq, nonce)
+    let ct: u8[] = out[5:5 + ilen]
+    let mut tag: u8[16]
+    // ct -> out+5, tag -> out+5+ilen; the header is the aad.
+    if suite == TLS_AES_128_GCM_SHA256 {
+        let mut k: u8[16]
+        tls_copy(k[0:16], 0, key, 0, 16)
+        aes128gcm_seal(k, nonce, head, 5, tls_inner, ilen, ct, tag)
+    } else {
+        let mut k: u8[32]
+        tls_copy(k[0:32], 0, key, 0, 32)
+        if suite == TLS_AES_256_GCM_SHA384 {
+            aes256gcm_seal(k, nonce, head, 5, tls_inner, ilen, ct, tag)
+        } else {
+            aead_seal(k, nonce, head, 5, tls_inner, ilen, ct, tag)
+        }
+    }
+    tls_copy(out, 5 + ilen, tag[0:16], 0, 16)
+    5 + clen
+}
+
+// tls_seal_suite under TLS_CHACHA20_POLY1305_SHA256 (32-byte key).
+fn tls_seal(key: u8[], iv: u8[], seq: i64, ctype: i64, content: u8[], n: i64, out: u8[]) -> i64 {
+    tls_seal_suite(TLS_CHACHA20_POLY1305_SHA256, key, iv, seq, ctype, content, n, out)
+}
+
+// Opens the TLSCiphertext record in `rec` (reclen bytes) with key/iv/seq under cipher suite
+// `suite`, writing the recovered content into `out`. Returns (content_type << 32) |
+// plaintext_len on success, or -1 if the record is malformed, the AEAD tag check fails, the
+// content does not fit `out` or the suite is not one this layer implements.
+fn tls_open_suite(suite: i64, key: u8[], iv: u8[], seq: i64, rec: u8[], reclen: i64, out: u8[]) -> i64 {
+    if tls_suite_key_len(suite) == 0 { return 0 - 1 }
+    if reclen < 5 + 1 + 16 || reclen > rec.len { return 0 - 1 } // header + one inner byte + tag
+    let hi: i64 = tls_byte(rec, 3)
+    let lo: i64 = tls_byte(rec, 4)
+    let clen = (hi << 8) | lo
+    if 5 + clen != reclen { return 0 - 1 }         // declared length must match the frame
+    let ilen = clen - 16                           // >= 1 here: reclen >= 22 and 5+clen == reclen
+    if ilen > TLS_INNER_MAX { return 0 - 1 }        // guards the fixed-size inner scratch below
+    let mut nonce: u8[12]
+    tls_nonce(iv, seq, nonce)
+    let mut head: u8[5]
+    tls_copy(head[0:5], 0, rec, 0, 5)
+    let ct: u8[] = rec[5:5 + ilen]
+    let mut tag: u8[16]
+    tls_copy(tag[0:16], 0, rec, 5 + ilen, 16)
+    let mut bad = 0
+    if suite == TLS_AES_128_GCM_SHA256 {
+        let mut k: u8[16]
+        tls_copy(k[0:16], 0, key, 0, 16)
+        bad = aes128gcm_open(k, nonce, head, 5, ct, ilen, tag, tls_inner)
+    } else {
+        let mut k: u8[32]
+        tls_copy(k[0:32], 0, key, 0, 32)
+        if suite == TLS_AES_256_GCM_SHA384 {
+            bad = aes256gcm_open(k, nonce, head, 5, ct, ilen, tag, tls_inner)
+        } else {
+            bad = aead_open(k, nonce, head, 5, ct, ilen, tag, tls_inner)
+        }
+    }
+    if bad != 0 { return 0 - 1 }
+    // TLSInnerPlaintext = content || content_type || zeros*; the content type is the
+    // last non-zero octet (RFC 8446 §5.2). Scan back over any zero padding.
+    let mut p = ilen - 1
+    for p >= 0 {
+        if tls_byte(tls_inner[0:16640], p) != 0 { break }
+        p = p - 1
+    }
+    if p < 0 { return 0 - 1 }                       // all zeros: no content type present
+    let ctype: i64 = tls_byte(tls_inner[0:16640], p)
+    let plen = p                                     // content occupies inner[0..p]
+    if plen > out.len { return 0 - 1 }
+    tls_copy(out, 0, tls_inner[0:16640], 0, plen)
+    (ctype << 32) | plen
+}
+
+// tls_open_suite under TLS_CHACHA20_POLY1305_SHA256 (32-byte key).
+fn tls_open(key: u8[], iv: u8[], seq: i64, rec: u8[], reclen: i64, out: u8[]) -> i64 {
+    tls_open_suite(TLS_CHACHA20_POLY1305_SHA256, key, iv, seq, rec, reclen, out)
+}

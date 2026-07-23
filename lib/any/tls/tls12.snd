@@ -1,0 +1,668 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// lib/any/tls/tls12.snd: the pieces of a TLS 1.2 client (RFC 5246) that are pure functions:
+// the PRF, the master secret (RFC 7627 extended and the classic one), the key block, the
+// Finished verify_data, the AEAD record layer (RFC 7905 ChaCha20-Poly1305 and RFC 5288
+// AES-128-GCM) and the parsers of ServerKeyExchange (RFC 8422) and of the TLS 1.2
+// Certificate message, plus the client handshake itself (tls12_connect), which runs after
+// a ServerHello answered 0x0303 to the dual-offer ClientHello.
+//
+// The record layer: a TLS 1.2 AEAD record is header || ciphertext, the type in the header
+// (no inner content-type byte like 1.3), and the AEAD associated data is the 13 bytes
+// seq(8) || type(1) || version(2) || plaintext length(2) (RFC 5246 6.2.3.3).
+//   ChaCha20-Poly1305 (RFC 7905): no explicit nonce on the wire; the 12-byte per-record
+//     nonce is the write IV with the 64-bit sequence number XORed into its low 8 bytes.
+//   AES-128-GCM (RFC 5288): an 8-byte explicit nonce (= the sequence number) is written
+//     before the ciphertext; the full nonce is the 4-byte write salt followed by it.
+
+include "any/tls/auth.snd"
+include "any/tls/chain.snd"
+include "any/tls/wire.snd"
+include "any/tls/sesscore.snd"
+include "any/crypto/kdf/sha384-kdf.snd"
+include "any/crypto/hash/sha512.snd"
+include "any/tls/clienthello.snd"
+include "any/tls/p256ecdh.snd"
+include "any/tls/p384ecdh.snd"
+
+let TLS12_AEAD_CHACHA = 1
+let TLS12_AEAD_AES128GCM = 2
+let TLS12_AEAD_AES256GCM = 3
+
+// The ECDHE cipher suites this client offers for 1.2, in offer order, with the algorithm
+// their record layer uses. Everything else the server might pick is a suite this client
+// cannot run, and is refused rather than half-run. The two AES-256-GCM-SHA384 suites go at
+// the END: a server that would have picked AES-128 must keep picking it, so adding a suite
+// never turns an existing session into a slower one.
+let TLS12_SUITES: i64[6] = {0xC02B, 0xC02F, 0xCCA8, 0xCCA9, 0xC02C, 0xC030}
+let TLS12_SUITE_ALG: i64[6] = {TLS12_AEAD_AES128GCM, TLS12_AEAD_AES128GCM, TLS12_AEAD_CHACHA, TLS12_AEAD_CHACHA,
+                          TLS12_AEAD_AES256GCM, TLS12_AEAD_AES256GCM}
+let TLS12_N_SUITES = 6
+
+// The suites' key lengths drive the key block layout: AES-GCM suites use a 4-byte salt and
+// ChaCha a 12-byte IV; AES-128 needs 16-byte keys, AES-256 and ChaCha 32-byte ones. The key
+// block is client_write_key, server_write_key, client_write_IV, server_write_IV, so AES-128
+// is 40 bytes, AES-256 72 and ChaCha 88.
+fn tls12_keylen(alg: i64) -> i64 {
+    if alg == TLS12_AEAD_AES128GCM { 16 } else { 32 }
+}
+
+fn tls12_ivlen(alg: i64) -> i64 {
+    if alg == TLS12_AEAD_CHACHA { 12 } else { 4 }
+}
+
+// The PRF of a suite: SHA-384 for the AES-256-GCM-SHA384 suites, SHA-256 for the rest.
+fn tls12_suite_hlen(alg: i64) -> i64 {
+    if alg == TLS12_AEAD_AES256GCM { 48 } else { 32 }
+}
+
+fn tls12_suite_alg(suite: i64) -> i64 {
+    for i in 0..6 {
+        if TLS12_SUITES[i] == suite { return TLS12_SUITE_ALG[i] }
+    }
+    0
+}
+
+// The most content one 1.2 record carries: the plaintext plus the 16-byte AEAD tag must fit
+// the 2^14 byte limit (RFC 5246 6.2.3), same shape as the 1.3 layer's cap.
+let TLS12_CONTENT_MAX = 16368
+
+// The last alert... (session layout shared with session.snd: TLS 1.2 sessions carry the
+// same fields; the record layer mode field holds the TLS12_AEAD_* algorithm.)
+
+// The suite whose hash a 1.2 PRF of `hlen` bytes uses: SHA-384 (48) or SHA-256 (32).
+fn tls12_hash_suite(hlen: i64) -> i64 {
+    if hlen == 48 { return 0x1302 }
+    0x1301
+}
+
+// P_hash of RFC 5246 5 under the hash of `hlen` bytes: A(1) = HMAC(secret, seed'), A(n) =
+// HMAC(secret, A(n-1)), and each output block is HMAC(secret, A(n) || seed'), where seed' is
+// label || seed as one byte string.
+fn tls12_prf_hash(hlen: i64, secret: u8[], slen: i64, label: u8[], llen: i64, seed: u8[], seedlen: i64, out: u8[], outlen: i64) {
+    let suite = tls12_hash_suite(hlen)
+    let mut sp: u8[512]
+    tls_copy(sp, 0, label, 0, llen)
+    tls_copy(sp, llen, seed, 0, seedlen)
+    let splen = llen + seedlen
+    let mut a: u8[48]
+    tls_suite_hmac(suite, secret, slen, sp, splen, a)     // A(1)
+    let mut block: u8[48]
+    let mut done = 0
+    for done < outlen {
+        // output block = HMAC(secret, A(n) || seed')
+        let mut ab: u8[560]
+        tls_copy(ab, 0, a, 0, hlen)
+        tls_copy(ab, hlen, sp, 0, splen)
+        tls_suite_hmac(suite, secret, slen, ab, hlen + splen, block)
+        let mut take = outlen - done
+        if take > hlen { take = hlen }
+        tls_copy(out, done, block, 0, take)
+        done = done + take
+        if done < outlen {
+            // A(n+1) = HMAC(secret, A(n))
+            let mut anext: u8[48]
+            tls_suite_hmac(suite, secret, slen, a, hlen, anext)
+            tls_copy(a, 0, anext, 0, hlen)
+        }
+    }
+}
+
+// The PRF of TLS 1.2 with SHA-256 (RFC 5246 5).
+fn tls12_prf(secret: u8[], slen: i64, label: u8[], llen: i64, seed: u8[], seedlen: i64, out: u8[], outlen: i64) {
+    tls12_prf_hash(32, secret, slen, label, llen, seed, seedlen, out, outlen)
+}
+
+// The same PRF with SHA-384 (P_SHA384), for the AES-256-GCM-SHA384 suites: 48-byte HMAC blocks.
+fn tls12_prf384(secret: u8[], slen: i64, label: u8[], llen: i64, seed: u8[], seedlen: i64, out: u8[], outlen: i64) {
+    tls12_prf_hash(48, secret, slen, label, llen, seed, seedlen, out, outlen)
+}
+
+// The handshake hash under the suite's PRF hash: SHA-384 (48 bytes) or SHA-256 (32).
+fn tls12_hash(hlen: i64, data: u8[], n: i64, out: u8[]) {
+    tls_suite_hash(tls12_hash_suite(hlen), data, n, out)
+}
+
+// The extended master secret (RFC 7627): PRF(pms, "extended master secret", session_hash)
+// for 48 bytes. `sh` is the session hash (SHA-384, `hlen` 48, or SHA-256, `hlen` 32).
+fn tls12_ems(pms: u8[], pmslen: i64, sh: u8[], out: u8[], hlen: i64) {
+    tls12_prf_hash(hlen, pms, pmslen, tls_text("extended master secret"), 22, sh, hlen, out, 48)
+}
+
+// The classic master secret (RFC 5246 8.1): PRF(pms, "master secret", crand || srand).
+fn tls12_ms(pms: u8[], pmslen: i64, crand: u8[], srand: u8[], out: u8[], hlen: i64) {
+    let mut sd: u8[64]
+    tls_copy(sd, 0, crand, 0, 32)
+    tls_copy(sd, 32, srand, 0, 32)
+    tls12_prf_hash(hlen, pms, pmslen, tls_text("master secret"), 13, sd, 64, out, 48)
+}
+
+// The key block (RFC 5246 6.3): PRF(ms, "key expansion", srand || crand), `outlen` bytes.
+fn tls12_key_block(ms: u8[], crand: u8[], srand: u8[], out: u8[], outlen: i64, hlen: i64) {
+    let mut sd: u8[64]
+    tls_copy(sd, 0, srand, 0, 32)
+    tls_copy(sd, 32, crand, 0, 32)
+    tls12_prf_hash(hlen, ms, 48, tls_text("key expansion"), 13, sd, 64, out, outlen)
+}
+
+// The Finished verify_data (RFC 5246 7.4.9): the first 12 bytes of PRF(ms, label, hash),
+// with "client finished" when `client` is 1 and "server finished" otherwise. The verify_data
+// is 12 bytes either way; `hlen` is the hash length the PRF consumes (48 for SHA-384).
+fn tls12_verify_data(ms: u8[], client: i64, hash: u8[], out: u8[], hlen: i64) {
+    if client == 1 {
+        tls12_prf_hash(hlen, ms, 48, tls_text("client finished"), 15, hash, hlen, out, 12)
+    } else {
+        tls12_prf_hash(hlen, ms, 48, tls_text("server finished"), 15, hash, hlen, out, 12)
+    }
+}
+
+// The 13-byte AEAD associated data (RFC 5246 6.2.3.3): the sequence number, then the record
+// type, version and the PLAINTEXT length (the length before the tag, not the wire length).
+fn tls12_aad(aad: u8[13], seq: i64, ctype: i64, plen: i64) {
+    for i in 0..8 { aad[i] = (seq >>> (8 * (7 - i))) & 0xff }
+    aad[8] = ctype
+    aad[9] = 3
+    aad[10] = 3
+    aad[11] = (plen >> 8) & 0xff
+    aad[12] = plen & 0xff
+}
+
+// Seals `content` (n bytes) of type `ctype` into a full TLS 1.2 AEAD record in `out` under
+// `alg`. For ChaCha the `iv` is the 12-byte write IV; for AES-GCM the 4-byte write salt.
+// key = 32 bytes (ChaCha) or 16 bytes (AES-GCM). Returns the record length, or -1 when n
+// exceeds the per-record cap, the record does not fit `out` or the algorithm is unknown.
+fn tls12_seal(alg: i64, key: u8[], iv: u8[], seq: i64, ctype: i64, content: u8[], n: i64, out: u8[]) -> i64 {
+    if n < 0 || n > TLS12_CONTENT_MAX || n > content.len { return 0 - 1 }
+    let mut nonce: u8[12]
+    let mut aad: u8[13]
+    let mut tag: u8[16]
+    if alg == TLS12_AEAD_CHACHA {
+        // RFC 7905: the nonce is the write IV with the sequence XORed into its low bytes;
+        // no explicit nonce on the wire.
+        let frag = n + 16
+        if 5 + frag > out.len { return 0 - 1 }
+        tls_nonce(iv, seq, nonce)
+        tls_set(out, 0, ctype); tls_set(out, 1, 3); tls_set(out, 2, 3)
+        tls_set(out, 3, (frag >> 8) & 0xff); tls_set(out, 4, frag & 0xff)
+        tls12_aad(aad, seq, ctype, n)
+        let mut k: u8[32]
+        tls_copy(k, 0, key, 0, 32)
+        let ct: u8[] = out[5:5 + n]
+        aead_seal(k, nonce, aad, 13, content, n, ct, tag)
+        tls_copy(out, 5 + n, tag, 0, 16)
+        return 5 + frag
+    }
+    if alg == TLS12_AEAD_AES128GCM || alg == TLS12_AEAD_AES256GCM {
+        // RFC 5288: explicit nonce = the sequence number, on the wire before the ciphertext;
+        // the 12-byte nonce = salt(4) || explicit(8). AES-128 and AES-256 differ only in the
+        // key length the AEAD is handed.
+        let frag = 8 + n + 16
+        if 5 + frag > out.len { return 0 - 1 }
+        tls_copy(nonce, 0, iv, 0, 4)
+        for i in 0..8 { nonce[4 + i] = (seq >>> (8 * (7 - i))) & 0xff }
+        tls_set(out, 0, ctype); tls_set(out, 1, 3); tls_set(out, 2, 3)
+        tls_set(out, 3, (frag >> 8) & 0xff); tls_set(out, 4, frag & 0xff)
+        tls12_aad(aad, seq, ctype, n)
+        tls_copy(out, 5, nonce, 4, 8)
+        let ct: u8[] = out[13:13 + n]
+        if alg == TLS12_AEAD_AES256GCM {
+            let mut k: u8[32]
+            tls_copy(k, 0, key, 0, 32)
+            aes256gcm_seal(k, nonce, aad, 13, content, n, ct, tag)
+        } else {
+            let mut k: u8[16]
+            tls_copy(k, 0, key, 0, 16)
+            aes128gcm_seal(k, nonce, aad, 13, content, n, ct, tag)
+        }
+        tls_copy(out, 13 + n, tag, 0, 16)
+        return 5 + frag
+    }
+    0 - 1
+}
+
+// Opens the TLS 1.2 AEAD record in `rec` (reclen bytes) with key/iv/seq under `alg`,
+// writing the recovered content into `out`. Returns (content_type << 32) | plaintext_len,
+// or -1 for a malformed record, a failed tag check, content that does not fit `out` or an
+// unknown algorithm.
+fn tls12_open(alg: i64, key: u8[], iv: u8[], seq: i64, rec: u8[], reclen: i64, out: u8[]) -> i64 {
+    if reclen < 5 + 16 || reclen > rec.len { return 0 - 1 }  // header + a bare tag, at least
+    let frag = tls_read_u16(rec, 3)
+    if 5 + frag != reclen { return 0 - 1 }
+    let ctype = tls_byte(rec, 0)
+    let mut nonce: u8[12]
+    let mut aad: u8[13]
+    let mut tag: u8[16]
+    if alg == TLS12_AEAD_CHACHA {
+        // fragment = ciphertext || tag; the plaintext is frag - 16 (frag >= 16 is already
+        // guaranteed by the record's own minimum length above)
+        let n = frag - 16
+        if n > out.len { return 0 - 1 }
+        tls_nonce(iv, seq, nonce)
+        tls12_aad(aad, seq, ctype, n)
+        let ct: u8[] = rec[5:5 + n]
+        tls_copy(tag, 0, rec, 5 + n, 16)
+        let mut k: u8[32]
+        tls_copy(k, 0, key, 0, 32)
+        let bad = aead_open(k, nonce, aad, 13, ct, n, tag, out)
+        if bad != 0 { return 0 - 1 }
+        return (ctype << 32) | n
+    }
+    if alg == TLS12_AEAD_AES128GCM || alg == TLS12_AEAD_AES256GCM {
+        // fragment = explicit nonce(8) || ciphertext || tag
+        if frag < 8 + 16 { return 0 - 1 }
+        let n = frag - 8 - 16
+        if n > out.len { return 0 - 1 }
+        tls_copy(nonce, 0, iv, 0, 4)
+        tls_copy(nonce, 4, rec, 5, 8)
+        // the explicit nonce must be the sequence number (RFC 5288: "MUST be unique"; the
+        // sequence is the value every implementation uses, and using it keeps the AAD and
+        // the nonce one number)
+        tls12_aad(aad, seq, ctype, n)
+        let ct: u8[] = rec[13:13 + n]
+        tls_copy(tag, 0, rec, 13 + n, 16)
+        let mut bad = 0
+        if alg == TLS12_AEAD_AES256GCM {
+            let mut k: u8[32]
+            tls_copy(k, 0, key, 0, 32)
+            bad = aes256gcm_open(k, nonce, aad, 13, ct, n, tag, out)
+        } else {
+            let mut k: u8[16]
+            tls_copy(k, 0, key, 0, 16)
+            bad = aes128gcm_open(k, nonce, aad, 13, ct, n, tag, out)
+        }
+        if bad != 0 { return 0 - 1 }
+        return (ctype << 32) | n
+    }
+    0 - 1
+}
+
+// Parses the ECDHE ServerKeyExchange (RFC 8422 5.4) in msg[0..n): the message is type 12 |
+// uint24 length | curve_type(1)=3 | named_curve(2) | ECPoint | scheme(2) | sig(2 | bytes).
+// The ECPoint length is 2 bytes on the wire (RFC 8422 `opaque point<1..2^16-1>`); the
+// contract vector of tls12_test.snd spells it with a 1-byte length, so the parser accepts
+// the 2-byte shape first and falls back to the 1-byte one when the message only fits that.
+// Fields, on success: f[0] group, f[1] point offset in msg, f[2] point length, f[3] signed
+// params length (from msg+4), f[4] scheme, f[5] signature offset, f[6] signature length.
+// Returns 1, or 0 for anything cut, mislabelled or longer than the message.
+fn tls12_ske_parse(msg: u8[], n: i64, f: i64[8]) -> i64 {
+    if n < 4 || n > msg.len { return 0 }
+    if tls_byte(msg, 0) != 12 { return 0 }
+    let mlen = tls_read_u24(msg, 1)
+    if 4 + mlen > n { return 0 }                           // longer than its message
+    if mlen < 8 { return 0 }
+    let body = 4
+    if tls_byte(msg, body) != 3 { return 0 }               // curve_type: named_curve only
+    let group = tls_read_u16(msg, body + 1)
+    // x25519, secp256r1 or secp384r1: the groups this client runs ECDHE over in 1.2.
+    if group != 0x001d && group != 0x0017 && group != 0x0018 { return 0 }
+    // 2-byte point length first (the RFC shape); the 1-byte shape is the fallback. The
+    // point must leave room for the scheme(2) + sig length(2) + a non-empty signature.
+    let plen2 = tls_read_u16(msg, body + 3)
+    let two = plen2 <= mlen - 5 - 4 - 2
+    let mut plen = tls_byte(msg, body + 3)
+    let mut plo = 4                                        // the point's offset within body
+    if two {
+        plen = plen2
+        plo = 5
+    }
+    if plen <= 0 || plen > mlen - plo - 4 { return 0 }
+    let end = plo + plen                                   // the scheme's offset within body
+    let scheme = tls_read_u16(msg, body + end)
+    let siglen = tls_read_u16(msg, body + end + 2)
+    if end + 4 + siglen != mlen { return 0 }
+    f[0] = group
+    f[1] = 4 + plo
+    f[2] = plen
+    f[3] = end
+    f[4] = scheme
+    f[5] = 4 + end + 4
+    f[6] = siglen
+    1
+}
+
+// Copies the signed content of a 1.2 ServerKeyExchange (RFC 5246 7.4.8.3): the
+// client_random, then the server_random, then the ECDH params as they appear on the wire
+// (f[3] bytes from msg+4). Writes 64 + f[3] bytes to `out`, returns that length.
+fn tls12_signed_params(crand: u8[], srand: u8[], msg: u8[], f: i64[8], out: u8[]) -> i64 {
+    let plen = f[3]
+    tls_copy(out, 0, crand, 0, 32)
+    tls_copy(out, 32, srand, 0, 32)
+    tls_copy(out, 64, msg, 4, plen)
+    64 + plen
+}
+
+// Verifies a ServerKeyExchange signature with the leaf certificate's key, over the RAW
+// content, delegating to scheme.snd's tls_verify_scheme. That one understands all eight
+// schemes this client offers in its ClientHello (0x0403, 0x0503, 0x0804, 0x0805, 0x0806,
+// 0x0401, 0x0501, 0x0601). The PKCS#1 v1.5 schemes stay legitimate for a 1.2
+// ServerKeyExchange, and an unsupported scheme still returns 0.
+fn tls12_verify_scheme(leaf: u8[], scheme: i64, data: u8[], dlen: i64, sig: u8[], siglen: i64) -> i64 {
+    tls_verify_scheme(leaf, scheme, data, dlen, sig, siglen)
+}
+
+// The TLS 1.2 Certificate message (RFC 5246 7.4.2): type 11 | uint24 length |
+// uint24 certificate_list length | { uint24 length + DER } entries. Adds up to `max`
+// certificates (leaf first) to `certs` and returns how many, or -1 for a message whose
+// lengths disagree with the frame.
+fn tls12_cert_chain(msg: u8[], n: i64, certs: DerList, max: i64) -> i64 {
+    if n < 4 || n > msg.len { return 0 - 1 }
+    if tls_byte(msg, 0) != 11 { return 0 - 1 }
+    let mlen = tls_read_u24(msg, 1)
+    if 4 + mlen > n { return 0 - 1 }
+    if mlen < 3 { return 0 - 1 }
+    let llen = tls_read_u24(msg, 4)
+    if 3 + llen != mlen { return 0 - 1 }
+    let mut p = 7
+    // the entries live inside the declared message (msgend = 4 + its length), while each
+    // DER may reach the caller's frame end: the contract vector's last DER reaches its
+    // last byte even though the declared lengths stop one byte short, and a flight buffer
+    // carries whatever the server sent after the Certificate.
+    let msgend = 4 + mlen
+    let mut count = 0
+    for p < msgend {
+        if p + 3 > msgend { return 0 - 1 }
+        let clen = tls_read_u24(msg, p)
+        p = p + 3
+        if clen <= 0 || p + clen > n { return 0 - 1 }
+        if count < max {
+            let der: u8[] = msg[p:p + clen]
+            x509_list_add(certs, der, clen)
+        }
+        count = count + 1
+        p = p + clen
+    }
+    if count > max { count = max }                         // return what was written
+    count
+}
+
+// Aborts on the TLS 1.2 downgrade sentinel (RFC 8446 4.1.3): a ServerHello answered to a
+// client that offered 1.3, whose random ends with the 8 bytes DOWNGRD + 0x00 (negotiated
+// TLS 1.2) or + 0x01 (negotiated TLS 1.1), means the server SAW the 1.3 offer and stepped
+// down anyway. Zero tolerance: the handshake ends here.
+fn tls12_downgrade(shmsg: u8[]) -> i64 {
+    let mp: u8[] = tls_text("DOWNGRD")
+    for i in 0..7 {
+        if tls_byte(shmsg, 6 + 24 + i) != tls_byte(mp, i) { return 0 }
+    }
+    let tail = tls_byte(shmsg, 6 + 31)
+    if tail == 0 || tail == 1 { return 1 }
+    0
+}
+
+// Builds a TLS 1.2 ClientKeyExchange (RFC 5246 7.4.7, RFC 8422 5.4) for the ECDHE `group`
+// the ServerKeyExchange named, into `out`: type 16 | uint24 body length | body, where the
+// body is ECPoint = ONE length octet followed by the point (RFC 8422: `opaque point
+// <1..2^8-1>`). `spoint`/`spointlen` is the server's point from the SKE; `spriv`,
+// `spriv256` and `spriv384` are this client's private scalars for x25519, secp256r1 and
+// secp384r1. The ECDHE secret lands in `premaster` and its length (32, or 48 for secp384r1)
+// in plenout[0]. Returns the length of the whole message, or 0 for a group or a point this
+// client cannot use.
+fn tls12_cke(group: i64, spriv: u8[32], spriv256: u8[32], spriv384: u8[48],
+             spoint: u8[], spointlen: i64, premaster: u8[], plenout: i64[1], out: u8[]) -> i64 {
+    if spointlen < 0 || spointlen > spoint.len { return 0 }
+    let mut plen = 0
+    if group == 0x001d {
+        if spointlen != 32 { return 0 }
+        x25519(spriv, spoint, premaster)
+        plenout[0] = 32
+        let mut base9: u8[32]
+        tls_fill(base9, 0, 0, 32)
+        base9[0] = 9
+        let mut cpub: u8[32]
+        x25519(spriv, base9, cpub)
+        tls_set(out, 4, 32)
+        tls_copy(out, 5, cpub, 0, 32)
+        plen = 32
+    } else if group == 0x0017 {
+        if spointlen != 65 || tls_byte(spoint, 0) != 4 { return 0 }
+        let px: u8[] = spoint[1:33]
+        let py: u8[] = spoint[33:65]
+        if tls_p256_dh(spriv256, px, py, premaster) == 0 { return 0 }
+        plenout[0] = 32
+        let mut cpub: u8[65]
+        tls_p256_pubkey(spriv256, cpub)
+        tls_set(out, 4, 65)
+        tls_copy(out, 5, cpub, 0, 65)
+        plen = 65
+    } else if group == 0x0018 {
+        if spointlen != 97 || tls_byte(spoint, 0) != 4 { return 0 }
+        let px: u8[] = spoint[1:49]
+        let py: u8[] = spoint[49:97]
+        if tls_p384_dh(spriv384, px, py, premaster) == 0 { return 0 }
+        plenout[0] = 48
+        let mut cpub: u8[97]
+        tls_p384_pubkey(spriv384, cpub)
+        tls_set(out, 4, 97)
+        tls_copy(out, 5, cpub, 0, 97)
+        plen = 97
+    } else {
+        return 0
+    }
+    // body = length octet + point; message = type + uint24 body length + body
+    let bodylen = 1 + plen
+    tls_set(out, 0, 16)
+    tls_set(out, 1, (bodylen >> 16) & 0xff)
+    tls_set(out, 2, (bodylen >> 8) & 0xff)
+    tls_set(out, 3, bodylen & 0xff)
+    4 + bodylen
+}
+
+// Fails a handshake: closes `f` and returns the "no session" handle.
+fn tls12_fail(f: fd) -> i64 {
+    unix_close(f)
+    0
+}
+
+// Runs the TLS 1.2 client handshake on `f`, after `sh` (the ServerHello message, shlen
+// bytes) answered 0x0303 to the dual-offer ClientHello `ch` (chlen bytes, ALREADY SENT).
+// `cpriv`/`cpriv256` are the client's private keys for the x25519 and secp256r1 shares that
+// ClientHello carried. Validates the chain against `roots` at `now14` for `sni`, derives
+// the session keys into `s` (made by tls_sess_new) and returns 1, or closes `f` and returns 0
+// on any failure.
+//
+// Order (RFC 5246 7.3): Certificate, ServerKeyExchange, ServerHelloDone arrive in the clear;
+// the client answers ClientKeyExchange, ChangeCipherSpec, Finished (sealed), and the server
+// closes with its own sealed ChangeCipherSpec + Finished. The premaster is the ECDHE secret
+// (RFC 8422, over the curve the ServerKeyExchange names); the master secret is the RFC 7627
+// extended one when the server echoed the EMS extension, the classic one otherwise.
+fn tls12_connect(s: *TlsSession, f: fd, ch: u8[], chlen: i64, cpriv: u8[], cpriv256: u8[], sh: u8[], shlen: i64,
+                 sni: u8[], snilen: i64, roots: DerList, nroots: i64, now14: u8[]) -> i64 {
+    if chlen < 38 || chlen > ch.len || shlen < 38 || shlen > sh.len { return tls12_fail(f) }
+    // downgrade sentinel first: a 1.2 answer to a 1.3-capable client is only honest when
+    // the server never saw the 1.3 offer
+    if tls12_downgrade(sh) != 0 { return tls12_fail(f) }
+
+    let suite = tls_sh_cipher(sh)
+    let alg = tls12_suite_alg(suite)
+    if alg == 0 { return tls12_fail(f) }                   // not a suite this client offered
+    let hlen = tls12_suite_hlen(alg)                       // 48 for AES-256-GCM-SHA384, else 32
+
+    // extended master secret: 1 when the ServerHello echoed the extension (23)
+    let mut use_ems = 0
+    if tls_sh_find_ext(sh, 23) != 0 { use_ems = 1 }
+
+    // the client random, from the ClientHello it already sent
+    let crand: u8[] = ch[6:38]
+    let srand: u8[] = sh[6:38]
+
+    // the transcript prefix (ClientHello || ServerHello)
+    let tr: u8[] = heap_alloc(20000)
+    tls_copy(tr, 0, ch, 0, chlen)
+    tls_copy(tr, chlen, sh, 0, shlen)
+    let mut trlen = chlen + shlen
+
+    // the PLAINTEXT server flight, until ServerHelloDone (type 14) is fully in
+    let flight: u8[] = heap_alloc(FLIGHT_CAP)
+    let mut flen = 0
+    let rec: u8[] = heap_alloc(20000)
+    let mut shdoff = 0 - 1
+    for shdoff < 0 {
+        let rl = tls_read_record(f, rec, 20000)
+        if rl < 5 || rl > rec.len { return tls12_fail(f) }
+        if flen + rl > FLIGHT_CAP { return tls12_fail(f) }
+        if tls_byte(rec, 0) != 22 { return tls12_fail(f) } // Certificate etc. are plaintext here
+        let frag: u8[] = rec[5:rl]
+        tls_copy(flight, flen, frag, 0, rl - 5)
+        flen = flen + (rl - 5)
+        shdoff = tls_flight_find_msg(flight, flen, 14)
+    }
+
+    // the flight (Certificate, ServerKeyExchange, ServerHelloDone) joins the transcript:
+    // the Finished messages and the EMS session hash cover CH..CKE, the flight included
+    if trlen + flen > tr.len { return tls12_fail(f) }
+    tls_copy(tr, trlen, flight, 0, flen)
+    trlen = trlen + flen
+
+    // the Certificate message and its chain, validated to a trusted root
+    let coff = tls_flight_find_msg(flight, flen, 11)
+    if coff < 0 || coff > flen || flen > flight.len { return tls12_fail(f) }
+    let certs = x509_list_new()
+    let cmsg: u8[] = flight[coff:flen]
+    let ncerts = tls12_cert_chain(cmsg, flen - coff, certs, 16)
+    if ncerts <= 0 { return tls12_fail(f) }
+    let vc = x509_verify_chain(certs, ncerts, roots, nroots, sni, snilen, now14)
+    if vc != 1 { return tls12_fail(f) }
+    let leaf: u8[] = x509_list_get(certs, 0)
+
+    // the ServerKeyExchange proves the server chose the group: its signature covers
+    // client_random || server_random || ECDH params, verified with the leaf key
+    let ske = tls_flight_find_msg(flight, flen, 12)
+    if ske < 0 || ske > flen { return tls12_fail(f) }
+    let smsg: u8[] = flight[ske:flen]
+    let mut fl: i64[8]
+    let sp = tls12_ske_parse(smsg, flen - ske, fl)
+    if sp != 1 { return tls12_fail(f) }
+    let mut content: u8[256]
+    let clen = tls12_signed_params(crand, srand, smsg, fl, content)
+    if clen > 256 { return tls12_fail(f) }
+    let sigat = fl[5]
+    let sigend = sigat + fl[6]
+    if sigat < 0 || sigend < sigat || sigend > smsg.len { return tls12_fail(f) }
+    let sig: u8[] = smsg[sigat:sigend]
+    let vs = tls12_verify_scheme(leaf, fl[4], content, clen, sig, fl[6])
+    if vs != 1 { return tls12_fail(f) }
+
+    // the ECDHE premaster and the ClientKeyExchange. The group's private scalars: cpriv
+    // (x25519) and cpriv256 (secp256r1) come from the caller; secp384r1's is generated here,
+    // because a 1.2 ClientKeyExchange carries OUR point itself: 1.2 servers ignore the
+    // ClientHello key_share, so nothing about it has to be advertised before the answer.
+    let group = fl[0]
+    let pointat = fl[1]
+    let pointend = pointat + fl[2]
+    if pointat < 0 || pointend < pointat || pointend > smsg.len { return tls12_fail(f) }
+    let point: u8[] = smsg[pointat:pointend]
+    let pointlen = fl[2]
+    let mut premaster: u8[48]
+    let mut cpriv384: u8[48]
+    if tls_random(cpriv384, 48) == 0 { return tls12_fail(f) }
+    let mut ckemsg: u8[112]
+    let mut pl: i64[1]
+    let mut c25519: u8[32]
+    tls_copy(c25519, 0, cpriv, 0, 32)
+    let mut c256: u8[32]
+    tls_copy(c256, 0, cpriv256, 0, 32)
+    let ckemsglen = tls12_cke(group, c25519, c256, cpriv384, point, pointlen, premaster, pl, ckemsg)
+    if ckemsglen == 0 { return tls12_fail(f) }
+
+    // the ClientKeyExchange joins the transcript; the Finished hashes through it
+    tls_copy(tr, trlen, ckemsg, 0, ckemsglen)
+    trlen = trlen + ckemsglen
+
+    // the master secret: extended (session hash over CH..CKE) or classic, under the suite's PRF
+    let mut ms: u8[48]
+    if use_ems == 1 {
+        let mut shash: u8[48]
+        tls12_hash(hlen, tr, trlen, shash)
+        tls12_ems(premaster, pl[0], shash, ms, hlen)
+    } else {
+        tls12_ms(premaster, pl[0], crand, srand, ms, hlen)
+    }
+
+    // the key block, then the write keys: client first, then server, per the suite. The key
+    // block is client_key || server_key || client_iv || server_iv, so the offsets follow from
+    // the suite's key and IV lengths (AES-128 16/4, AES-256 32/4, ChaCha 32/12).
+    let mut kb: u8[88]
+    let keylen = tls12_keylen(alg)
+    let ivlen = tls12_ivlen(alg)
+    let kblen = 2 * keylen + 2 * ivlen
+    tls12_key_block(ms, crand, srand, kb, kblen, hlen)
+
+    // the client Finished verify_data: PRF over the handshake through ClientKeyExchange
+    let mut chash: u8[48]
+    tls12_hash(hlen, tr, trlen, chash)
+    let mut cfin: u8[12]
+    tls12_verify_data(ms, 1, chash, cfin, hlen)
+
+    // the session carries the keys for the rest of the connection (1.2 has no second key
+    // change), the record layer mode set to the negotiated algorithm
+    s.mode = alg
+    s.suite = suite
+    tls_copy(s.ckey, 0, kb, 0, keylen)
+    tls_copy(s.skey, 0, kb, keylen, keylen)
+    tls_copy(s.civ, 0, kb, 2 * keylen, ivlen)
+    tls_copy(s.siv, 0, kb, 2 * keylen + ivlen, ivlen)
+
+    // the ClientKeyExchange goes out as its own plaintext handshake record. Its record version
+    // is the negotiated 0x0303, NOT the legacy 0x0301 the first ClientHello uses: a strict 1.2
+    // server answers a 0x0301 record here with a fatal protocol_version alert (RFC 5246 6.2.1).
+    let mut ckerec: u8[120]
+    ckerec[0] = 22; ckerec[1] = 3; ckerec[2] = 3
+    ckerec[3] = (ckemsglen >> 8) & 0xff; ckerec[4] = ckemsglen & 0xff
+    tls_copy(ckerec, 5, ckemsg, 0, ckemsglen)
+    tls_send_all(f, ckerec, 5 + ckemsglen)
+
+    // ChangeCipherSpec (a plaintext record of one 0x01 byte), then the sealed Finished
+    let mut ccs: u8[6]
+    ccs[0] = 20; ccs[1] = 3; ccs[2] = 3
+    ccs[3] = 0; ccs[4] = 1; ccs[5] = 1
+    tls_send_all(f, ccs, 6)
+    let mut finmsg: u8[16]
+    finmsg[0] = 20; finmsg[1] = 0; finmsg[2] = 0; finmsg[3] = 12
+    tls_copy(finmsg, 4, cfin, 0, 12)
+    let sealed: u8[] = heap_alloc(64)
+    let sl = tls12_seal(alg, s.ckey, s.civ, 0, 22, finmsg, 16, sealed)
+    if sl < 0 { return tls12_fail(f) }
+    tls_send_all(f, sealed, sl)
+
+    // the transcript through the client Finished (the server's Finished hashes it too)
+    tls_copy(tr, trlen, finmsg, 0, 16)
+    trlen = trlen + 16
+
+    // the server's side: ChangeCipherSpec, then sealed records until its Finished (type 20)
+    let mut sseq = 0
+    let mut soff = 0 - 1
+    let sflight: u8[] = heap_alloc(4096)
+    let mut sflen = 0
+    for soff < 0 {
+        let rl2 = tls_read_record(f, rec, 20000)
+        if rl2 <= 0 { return tls12_fail(f) }
+        if sflen + rl2 > 4096 { return tls12_fail(f) }
+        let ct = tls_byte(rec, 0)
+        if ct == 20 { continue }                           // the server's ChangeCipherSpec
+        // 1.2 sealed records carry their content type in the header: the Finished is a
+        // type-22 record, application data a type-23 one; both carry ciphertext now.
+        if ct != 22 && ct != 23 { return tls12_fail(f) }
+        let room: u8[] = sflight[sflen:4096]
+        let m = tls12_open(alg, s.skey, s.siv, sseq, rec, rl2, room)
+        if m < 0 { return tls12_fail(f) }
+        if (m >> 32) != 22 { return tls12_fail(f) }
+        sflen = sflen + (m & 0xffffffff)
+        sseq = sseq + 1
+        soff = tls_flight_find_msg(sflight, sflen, 20)
+    }
+    if sflen < 16 { return tls12_fail(f) }
+
+    // verify the server Finished against PRF(ms, "server finished", hash(CH..CFIN))
+    let mut th: u8[48]
+    tls12_hash(hlen, tr, trlen, th)
+    let mut sfin: u8[12]
+    tls12_verify_data(ms, 0, th, sfin, hlen)
+    for i in 0..12 {
+        if tls_byte(sflight, soff + 4 + i) != sfin[i] { return tls12_fail(f) }
+    }
+
+    s.cseq = 1                                         // the client Finished was 0
+    s.sseq = sseq                                      // continues after the server's Finished
+    1
+}

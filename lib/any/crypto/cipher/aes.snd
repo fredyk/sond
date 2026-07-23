@@ -1,0 +1,154 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// lib/any/crypto/cipher/aes.snd: the AES block cipher (FIPS-197), encryption only, with 128-
+// and 256-bit keys. Encryption is all that CTR-based modes (GCM) need.
+//
+// API:
+//   aes_expand_key(key, klen, rk) -> rounds    klen 16 (10 rounds) or 32 (14 rounds), -1 else;
+//                                              rk receives 16 * (rounds + 1) bytes (<= 240)
+//   aes_encrypt_block(rk, rounds, in, out)     one 16-byte block; in == out is allowed
+//   aes_sbox_at(x) -> the S-box entry for byte x
+//
+// The S-box is computed at first use from its definition (multiplicative inverse in GF(2^8)
+// followed by the affine map), not typed in: 256 hand-copied bytes are 256 chances of a typo
+// that only some keys would ever exercise.
+//
+// This is a byte-oriented, table-lookup implementation: the S-box lookups depend on secret
+// data, so it is NOT constant-time against an attacker who shares the CPU cache. It suits a
+// client protecting its own traffic; do not use it where a co-resident process may time it.
+
+let mut aes_sb: u8[256]          // the S-box
+let mut aes_ready = 0
+
+fn aes_rotl8(x: i64, s: i64) -> i64 { ((x << s) | (x >>> (8 - s))) & 0xff }
+
+fn aes_xtime(b: i64) -> i64 {
+    let r = if (b & 0x80) != 0 { 0x1b } else { 0 }
+    ((b << 1) ^ r) & 0xff
+}
+
+// Walks p over the multiplicative group by powers of 3 while q walks by powers of 1/3, so q is
+// always the inverse of p; the affine map of the inverse is the S-box entry.
+fn aes_init() {
+    let mut p = 1
+    let mut q = 1
+    for {
+        let hi = if (p & 0x80) != 0 { 0x1b } else { 0 }
+        p = (p ^ (p << 1) ^ hi) & 0xff
+        q = q ^ (q << 1)
+        q = q ^ (q << 2)
+        q = q ^ (q << 4)
+        q = q & 0xff
+        if (q & 0x80) != 0 { q = q ^ 0x09 }
+        let x = q ^ aes_rotl8(q, 1) ^ aes_rotl8(q, 2) ^ aes_rotl8(q, 3) ^ aes_rotl8(q, 4)
+        aes_sb[p & 0xff] = (x ^ 0x63) & 0xff
+        if p == 1 { break }
+    }
+    aes_sb[0] = 0x63
+    aes_ready = 1
+}
+
+fn aes_sbox_at(x: i64) -> i64 {
+    if aes_ready == 0 { aes_init() }
+    aes_sb[x & 0xff]
+}
+
+fn aes_sub(x: i64) -> i64 { aes_sb[x & 0xff] }
+
+// A byte of the round keys; past the 240 of the longest schedule reads zero, writes nothing.
+fn aes_rk_get(rk: u8[240], i: i64) -> i64 {
+    if i >= 0 && i < 240 { rk[i] } else { 0 }
+}
+
+fn aes_rk_put(rk: u8[240], i: i64, v: i64) {
+    if i >= 0 && i < 240 { rk[i] = v }
+}
+
+// `rk` takes 16 * (rounds + 1) bytes: 176 for a 16-byte key, 240 for a 32-byte one.
+fn aes_expand_key(key: u8[klen], klen: i64, rk: u8[240]) -> i64 {
+    if klen != 16 && klen != 32 { return 0 - 1 }
+    if aes_ready == 0 { aes_init() }
+    let nk = klen / 4
+    let rounds = nk + 6
+    let words = 4 * (rounds + 1)
+    for i in 0..klen { aes_rk_put(rk, i, key[i]) }
+    let mut rcon = 1
+    let mut i = nk
+    for i < words {
+        let mut t0 = aes_rk_get(rk, 4 * (i - 1))
+        let mut t1 = aes_rk_get(rk, 4 * (i - 1) + 1)
+        let mut t2 = aes_rk_get(rk, 4 * (i - 1) + 2)
+        let mut t3 = aes_rk_get(rk, 4 * (i - 1) + 3)
+        if i % nk == 0 {
+            let r0 = aes_sub(t1) ^ rcon
+            let r1 = aes_sub(t2)
+            let r2 = aes_sub(t3)
+            let r3 = aes_sub(t0)
+            t0 = r0
+            t1 = r1
+            t2 = r2
+            t3 = r3
+            rcon = aes_xtime(rcon)
+        } else if nk > 6 && i % nk == 4 {
+            t0 = aes_sub(t0)
+            t1 = aes_sub(t1)
+            t2 = aes_sub(t2)
+            t3 = aes_sub(t3)
+        }
+        let b = 4 * (i - nk)
+        aes_rk_put(rk, 4 * i, aes_rk_get(rk, b) ^ t0)
+        aes_rk_put(rk, 4 * i + 1, aes_rk_get(rk, b + 1) ^ t1)
+        aes_rk_put(rk, 4 * i + 2, aes_rk_get(rk, b + 2) ^ t2)
+        aes_rk_put(rk, 4 * i + 3, aes_rk_get(rk, b + 3) ^ t3)
+        i = i + 1
+    }
+    rounds
+}
+
+fn aes_add_round_key(st: u8[16], rk: u8[240], r: i64) {
+    for i in 0..16 { st[i] = st[i] ^ aes_rk_get(rk, (16 * r + i)) }
+}
+
+// SubBytes and ShiftRows together: byte (row, col) of the state is st[row + 4 * col], and row
+// `row` rotates left by `row` columns.
+fn aes_sub_shift(st: u8[16], tmp: u8[16]) {
+    for i in 0..16 { tmp[i] = st[i] }
+    for c in 0..4 {
+        for r in 0..4 {
+            st[(r + 4 * c) & 15] = aes_sub(tmp[(r + 4 * ((c + r) % 4)) & 15])
+        }
+    }
+}
+
+fn aes_encrypt_block(rk: u8[240], rounds: i64, inp: u8[16], out: u8[16]) {
+    if aes_ready == 0 { aes_init() }
+    let st: u8[16]
+    let tmp: u8[16]
+    for i in 0..16 { st[i] = inp[i] }
+    aes_add_round_key(st, rk, 0)
+    let mut r = 1
+    for r < rounds {
+        aes_sub_shift(st, tmp)
+        let aes_mix_columns = fn(st: u8[16]) {
+            for c in 0..4 {
+                let p = 4 * c
+                let a0 = st[p & 15]
+                let a1 = st[(p + 1) & 15]
+                let a2 = st[(p + 2) & 15]
+                let a3 = st[(p + 3) & 15]
+                let all = a0 ^ a1 ^ a2 ^ a3
+                st[p & 15] = a0 ^ all ^ aes_xtime(a0 ^ a1)
+                st[(p + 1) & 15] = a1 ^ all ^ aes_xtime(a1 ^ a2)
+                st[(p + 2) & 15] = a2 ^ all ^ aes_xtime(a2 ^ a3)
+                st[(p + 3) & 15] = a3 ^ all ^ aes_xtime(a3 ^ a0)
+            }
+        }
+        aes_mix_columns(st)
+        aes_add_round_key(st, rk, r)
+        r = r + 1
+    }
+    aes_sub_shift(st, tmp)
+    aes_add_round_key(st, rk, rounds)
+    for i in 0..16 { out[i] = st[i] }
+}

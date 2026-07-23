@@ -1,0 +1,97 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// lib/any/tls/scheme.snd: TLS signature verification by SignatureScheme. One entry point checks
+// a signature over raw data under a leaf certificate key (ECDSA P-256/P-384, RSA-PSS and
+// RSA PKCS#1 v1.5 over 2048-4096-bit moduli); the TLS 1.2 ServerKeyExchange signed content is
+// built here too. Both handshakes (1.3 CertificateVerify, 1.2 ServerKeyExchange) call it.
+
+include "any/x509/verify.snd"
+include "any/crypto/rsa/rsa.snd"
+include "any/crypto/hash/sha256.snd"
+include "any/tls/wire.snd"
+
+// Verifies one TLS signature of `sig` (`siglen` bytes) over the raw message `data` (`dlen` bytes)
+// under the leaf certificate `leaf` (a DER X.509 at offset 0), for the TLS SignatureScheme
+// `scheme`. `data` is UNHASHED: the scheme names the hash and this applies it. Handles
+// ecdsa_secp256r1/384r1_sha256/384, rsa_pss_rsae_sha256/384/512 and rsa_pkcs1_sha256/384/512 over
+// an RSA modulus of 2048, 3072 or 4096 bits (256/384/512 bytes). Returns 1 if the signature
+// verifies, 0 otherwise, an unsupported scheme or a key of the wrong type or size included.
+fn tls_verify_scheme(leaf: u8[], scheme: i64, data: u8[], dlen: i64, sig: u8[], siglen: i64) -> i64 {
+    if siglen < 0 || siglen > sig.len || dlen < 0 || dlen > data.len { return 0 }
+    let sg: u8[] = sig[0:siglen]
+    let msg: u8[] = data[0:dlen]
+    // ecdsa_secp256r1_sha256: the signature is a DER SEQUENCE { r, s } over the leaf's P-256 key.
+    if scheme == 0x0403 {
+        let mut h: u8[32]
+        sha256_hash(msg, dlen, h)
+        let st: i64[3]
+        let send = der_tlv(sg, 0, st)
+        if st[0] != 0x30 || send != siglen { return 0 }
+        let rpos = der_enter(sg, 0)
+        let mut r: u8[32]
+        der_int_to_fixed(sg, rpos, r, 32)
+        let t: i64[3]
+        let spos = der_tlv(sg, rpos, t)
+        let mut s: u8[32]
+        der_int_to_fixed(sg, spos, s, 32)
+        let mut qx: u8[32]
+        let mut qy: u8[32]
+        x509_p256_pubkey(leaf, 0, qx, qy)
+        return ecdsa_verify(qx, qy, h, r, s)
+    }
+    // ecdsa_secp384r1_sha384: the same DER shape, 48-byte fields and a SHA-384 hash.
+    if scheme == 0x0503 {
+        let mut h: u8[48]
+        sha384_hash(msg, dlen, h)
+        let st: i64[3]
+        let send = der_tlv(sg, 0, st)
+        if st[0] != 0x30 || send != siglen { return 0 }
+        let rpos = der_enter(sg, 0)
+        let mut r: u8[48]
+        der_int_to_fixed(sg, rpos, r, 48)
+        let t: i64[3]
+        let spos = der_tlv(sg, rpos, t)
+        let mut s: u8[48]
+        der_int_to_fixed(sg, spos, s, 48)
+        let mut qx: u8[48]
+        let mut qy: u8[48]
+        x509_p384_pubkey(leaf, 0, qx, qy)
+        return ecdsa_verify_p384(qx, qy, h, r, s)
+    }
+    // RSA: rsa_pss_rsae_* verifies PSS, rsa_pkcs1_* verifies PKCS#1 v1.5, and the scheme names
+    // the hash. The modulus is 2048, 3072 or 4096 bits (256/384/512 bytes) with e = 65537.
+    let mut alg = 0
+    if scheme == 0x0804 || scheme == 0x0401 { alg = RSA_SHA256 }
+    if scheme == 0x0805 || scheme == 0x0501 { alg = RSA_SHA384 }
+    if scheme == 0x0806 || scheme == 0x0601 { alg = RSA_SHA512 }
+    if alg == 0 { return 0 }
+    let modlen = x509_rsa_modbytes(leaf, 0)
+    if modlen < 256 || modlen > 512 { return 0 }
+    if siglen != modlen { return 0 }
+    // Fill a 512-byte buffer whatever the key size, then point at the modulus inside it: a
+    // 2048-bit modulus is left-padded with 255 zero bytes plus the DER sign octet.
+    let mut n: u8[512]
+    let e = x509_rsa_pubkey_len(leaf, 0, n, 512)
+    let from = 512 - modlen
+    if from < 0 || from > 512 { return 0 }
+    let whole: u8[] = n
+    let nb: u8[] = whole[from:512]
+    let mut h: u8[64]
+    rsa_hash(alg, msg, dlen, h)
+    if scheme == 0x0804 || scheme == 0x0805 || scheme == 0x0806 {
+        return rsa_verify_pss(nb, modlen, e, sg, siglen, h, alg)
+    }
+    rsa_verify_pkcs1v15(nb, modlen, e, sg, siglen, h, alg)
+}
+
+// Builds the content a TLS 1.2 ServerKeyExchange signature covers (RFC 5246 7.4.8): the
+// client_random (32 bytes) then the server_random (32 bytes) then the algorithm's parameters
+// as they appear on the wire (`plen` bytes), with no 64-space prefix and no context string.
+// Writes 64 + plen bytes to `out` and returns that length.
+fn tls12_cv_content(crand: u8[], srand: u8[], params: u8[], plen: i64, out: u8[]) -> i64 {
+    tls_copy(out, 0, crand, 0, 32)
+    tls_copy(out, 32, srand, 0, 32)
+    tls_copy(out, 64, params, 0, plen)
+    64 + plen
+}

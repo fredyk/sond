@@ -1,0 +1,85 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Test of scram-flow.snd. The crypto core is verified elsewhere; here the message assembly
+// and parsing are pinned by reconstructing the ClientProof independently and checking it
+// matches the p= field the flow produced.
+
+include "any/crypto/scram/scram-flow.snd"
+include "x86_64/linux/testing.snd"
+include "any/text.snd"
+
+let mut f_salt: u8[16]
+let mut f_saltb64: u8[32]
+let mut f_sf: u8[128]
+let mut f_cfbare: u8[128]
+let mut f_out: u8[512]
+let mut f_srvsig: u8[32]
+let mut f_auth: u8[1024]
+let mut f_expproof: u8[32]
+let mut f_expb64: u8[64]
+
+fn auth_comma(at: i64) -> i64 {
+    if at < 0 || at >= 1024 {
+        return at
+    }
+    f_auth[at] = 44
+    at + 1
+}
+
+test "scram-flow: client-final carries the ClientProof matching an independent recompute" {
+    // salt = 0x01..0x10, base64'd into the server-first message
+    for i in 0..16 { f_salt[i] = i + 1 }
+    let sb = b64_encode(f_salt, 16, f_saltb64)
+
+    // client-first-bare for user "user" with a client nonce
+    let cfbarelen = scram_client_first_bare(text_view("user"), 4, text_view("rOprNGfwEbeRWgbNEkqO"), 20, f_cfbare)
+
+    // server-first = "r=<full nonce>,s=<salt b64>,i=4096"
+    let mut o = 0
+    o = scram_app(f_sf, o, text_view("r=rOprNGfwEbeRWgbNEkqO3rfcNHYJY1ZVvWVs7j,s="), 43)
+    o = scram_app(f_sf, o, f_saltb64, sb)
+    o = scram_app(f_sf, o, text_view(",i=4096"), 7)
+    let sflen = o
+
+    let outlen = scram_client_final(text_view("pencil"), 6, f_cfbare, cfbarelen, f_sf, sflen, f_out, f_srvsig)
+
+    // the message begins with "c=biws,r=" and contains ",p="
+    assert_eq(f_out[0], 99)                          // 'c'
+    assert_eq(f_out[2], 98)                          // 'b' of biws
+
+    // attribute parsing works, and reports a missing attribute
+    let full: u8[64]
+    let flen = scram_attr(f_sf, sflen, 114, full)    // r=
+    assert_eq(flen, 38)
+    assert_eq(scram_attr(f_sf, sflen, 120, full), 0 - 1)   // no x= attribute
+
+    // recompute the ClientProof independently: AuthMessage = cfbare "," sf "," "c=biws,r=<r>"
+    let mut a = 0
+    a = scram_app(f_auth, a, f_cfbare, cfbarelen)
+    a = auth_comma(a)
+    a = scram_app(f_auth, a, f_sf, sflen)
+    a = auth_comma(a)
+    a = scram_app(f_auth, a, text_view("c=biws,r="), 9)
+    a = scram_app(f_auth, a, full, flen)
+    let salted: u8[32]
+    scram_salted_password(text_view("pencil"), 6, f_salt, 16, 4096, salted)
+    let ck: u8[32]
+    scram_client_key(salted, ck)
+    let sk: u8[32]
+    scram_stored_key(ck, sk)
+    let cs: u8[32]
+    scram_client_signature(sk, f_auth, a, cs)
+    scram_client_proof(ck, cs, f_expproof)
+    let eb = b64_encode(f_expproof, 32, f_expb64)
+
+    // extract the p= field of the produced client-final and compare
+    let got: u8[64]
+    let gl = scram_attr(f_out, outlen, 112, got)     // p=
+    assert_eq(gl, eb)
+    let mut gi = 0
+    for gi < eb && gi < 64 {
+        assert_eq(got[gi], f_expb64[gi])
+        gi = gi + 1
+    }
+}

@@ -1,0 +1,79 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Tests for lib/any/crypto/mac/hmac-sha256.snd against RFC 4231 (test cases 1, 2 and 6) and a
+// message longer than any fixed buffer, which the digest must still cover in full.
+
+include "any/crypto/mac/hmac-sha256.snd"
+include "x86_64/linux/bytes.snd"
+include "x86_64/linux/testing.snd"
+
+let HX_1: string = "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+let HX_2: string = "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+let HX_6: string = "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+let HX_LONG: string = "f301340b89868f45ab82de6a49def1cfaef7853d03b774fd76953b9b25e3117a"
+
+// Copies the bytes of `s` into dst (n of them; a byte past the end of s stays as it is).
+fn fill(dst: u8[n], n: i64, s: string) {
+    let b = bytes_from_str(s)
+    for i in 0..n {
+        if i < bytes_len(b) {
+            dst[i] = bytes_get(b, i)
+        }
+    }
+}
+
+fn hexval(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    c - 55
+}
+
+// 1 when the 32 bytes of `out` are the digest spelled by the lowercase hex string `hexstr`.
+fn digest_is(out: u8[32], hexstr: string) -> i64 {
+    let h = bytes_from_str(hexstr)
+    for i in 0..32 {
+        if out[i] != hexval(bytes_get(h, i * 2)) * 16 + hexval(bytes_get(h, i * 2 + 1)) { return 0 }
+    }
+    1
+}
+
+test "HMAC-SHA256 of RFC 4231 test case 1 (a 20-byte key)" {
+    let key: u8[20]
+    for i in 0..20 { key[i] = 0x0b }
+    let msg: u8[8]
+    fill(msg, 8, "Hi There")
+    let out: u8[32]
+    hmac_sha256(key, 20, msg, 8, out)
+    assert_eq(digest_is(out, HX_1), 1)
+}
+
+test "HMAC-SHA256 of RFC 4231 test case 2 (a key shorter than the block)" {
+    let key: u8[4]
+    fill(key, 4, "Jefe")
+    let msg: u8[28]
+    fill(msg, 28, "what do ya want for nothing?")
+    let out: u8[32]
+    hmac_sha256(key, 4, msg, 28, out)
+    assert_eq(digest_is(out, HX_2), 1)
+}
+
+test "HMAC-SHA256 of RFC 4231 test case 6 (a 131-byte key is hashed first)" {
+    let key: u8[131]
+    for i in 0..131 { key[i] = 0xaa }
+    let msg: u8[54]
+    fill(msg, 54, "Test Using Larger Than Block-Size Key - Hash Key First")
+    let out: u8[32]
+    hmac_sha256(key, 131, msg, 54, out)
+    assert_eq(digest_is(out, HX_6), 1)
+}
+
+test "HMAC-SHA256 covers a 1000-byte message in full" {
+    let key: u8[10]
+    fill(key, 10, "kkkkkkkkkk")
+    let msg: u8[1000]
+    for i in 0..1000 { msg[i] = 97 }
+    let out: u8[32]
+    hmac_sha256(key, 10, msg, 1000, out)
+    assert_eq(digest_is(out, HX_LONG), 1)
+}

@@ -1,0 +1,99 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// lib/any/crypto/ssh-kex.snd: the reusable server side of the SSH
+// curve25519-sha256 key exchange (RFC 5656 / RFC 4253 §8). Composes the verified
+// X25519, SHA-256 and Ed25519 primitives. A live SSH server includes this and
+// calls server_kex() with the client's ephemeral public key Q_C and its own fixed
+// host key / banners to produce the values for a KEX_ECDH_REPLY.
+// Clean-room from the RFCs; no third-party source copied.
+
+include "dh/x25519.snd"
+include "hash/sha256.snd"
+include "sign/ed25519-sign.snd"
+include "any/text.snd"
+include "x86_64/linux/bytes.snd"
+
+// Appends a big-endian u32 (SSH wire order); only the low 32 bits of `v` count.
+fn sshkex_put_u32be(out: *Bytes, v: i64) {
+    bytes_push(out, (v >> 24) & 0xFF)
+    bytes_push(out, (v >> 16) & 0xFF)
+    bytes_push(out, (v >> 8) & 0xFF)
+    bytes_push(out, v & 0xFF)
+}
+
+// Appends every byte of `src` as it is.
+fn sshkex_put_raw(out: *Bytes, src: u8[]) {
+    for i in 0..src.len {
+        bytes_push(out, src[i])
+    }
+}
+
+// Appends an SSH `string`: u32 length, then the bytes.
+fn sshkex_put_str(out: *Bytes, src: u8[]) {
+    sshkex_put_u32be(out, src.len)
+    sshkex_put_raw(out, src)
+}
+
+// Appends an SSH `mpint`: RFC 4251 §5, a signed big-endian integer with no unnecessary leading
+// zero bytes, and a 0x00 in front when the top bit would otherwise read as a sign. Zero is the
+// empty string.
+fn sshkex_put_mpint(out: *Bytes, src: u8[]) {
+    let n = src.len
+    let mut i = 0
+    for i < n {
+        if src[i] != 0 { break }
+        i = i + 1
+    }
+    if i < 0 || i >= n {
+        sshkex_put_u32be(out, 0)
+        return 0
+    }
+    let mut lead = 0
+    if src[i] >= 0x80 { lead = 1 }
+    sshkex_put_u32be(out, n - i + lead)
+    if lead == 1 { bytes_push(out, 0) }
+    let mut j = i
+    for j < n {
+        bytes_push(out, src[j])
+        j = j + 1
+    }
+}
+
+// The reusable server side of the curve25519-sha256 KEX. Given the server ephemeral private
+// `eph`, the client ephemeral public `qc`, the Ed25519 host secret key `hsk` and public key
+// `hpub`, and the transcript fields (vc/vs = version strings, ic/is = KEXINIT payloads of
+// whole slices, edstr = "ssh-ed25519"), it writes: qs_out = server ephemeral public
+// (X25519 base point), k_out = shared secret X25519(eph, qc), h_out = exchange hash H (SHA-256
+// over the transcript), sig_out = Ed25519 signature over H. The host key must be 32 bytes.
+fn server_kex(eph: u8[32], qc: u8[32], hsk: u8[32], hpub: u8[32], vc: string, vs: string, ic: u8[], is: u8[], edstr: string, qs_out: u8[32], k_out: u8[32], h_out: u8[32], sig_out: u8[64]) {
+    let bp: u8[32]
+    for z in 0..32 {
+        bp[z] = 0
+    }
+    bp[0] = 9
+    x25519(eph, bp, qs_out)   // Q_S = server ephemeral public
+    x25519(eph, qc, k_out)    // K   = shared secret
+
+    let t = bytes_new()
+    sshkex_put_str(t, text_view(vc))
+    sshkex_put_str(t, text_view(vs))
+    sshkex_put_str(t, ic)
+    sshkex_put_str(t, is)
+    // K_S is the host key blob: the algorithm name and the key, each a string.
+    sshkex_put_u32be(t, 4 + text_len(edstr) + 4 + 32)
+    sshkex_put_str(t, text_view(edstr))
+    sshkex_put_str(t, hpub)
+    sshkex_put_str(t, qc)
+    sshkex_put_str(t, qs_out)
+    // K goes on the transcript as an mpint, NOT as a 32-byte string. RFC 8731 §3.1: "The 32 or
+    // 56 bytes of X are converted into K by interpreting the octets as an unsigned fixed-length
+    // integer encoded in network byte order", and "that K value is encoded as a variable-length
+    // signed `mpint` before being fed to the hash algorithm". The client hashes the mpint, so a
+    // server that hashes a fixed string computes a different H; the signature it then sends is
+    // over the wrong value, the client rejects it, and the connection dies with nothing on
+    // either side pointing at why.
+    sshkex_put_mpint(t, k_out)
+    sha256_hash(bytes_data(t), bytes_len(t), h_out)   // H
+    ed25519_sign_h(hsk, h_out, sig_out)               // signature over H
+}

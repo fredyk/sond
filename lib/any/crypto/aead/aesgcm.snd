@@ -1,0 +1,160 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// lib/any/crypto/aead/aesgcm.snd: AES-GCM authenticated encryption (NIST SP 800-38D) with a
+// 96-bit nonce and a 128-bit tag, over aes.snd.
+//
+// API:
+//   gcm_seal(key, klen, nonce, aad, alen, pt, n, ct, tag) -> 0, or -1 for a bad key length
+//   gcm_open(key, klen, nonce, aad, alen, ct, n, tag, pt) -> 0 = ok, != 0 = refused
+//   aes128gcm_seal / aes128gcm_open: the same with a 16-byte key, the exact shape of
+//   aead_seal / aead_open in chacha20poly1305.snd, so a record layer can swap one for the other
+//
+// klen 16 (AES-128) or 32 (AES-256); nonce 12 bytes; tag 16 bytes. ct may alias pt. gcm_open
+// checks the tag BEFORE it decrypts, and writes no plaintext at all for a refused message.
+//
+// GHASH multiplies in GF(2^128) bit by bit (the reference algorithm of SP 800-38D 6.3), on two
+// 64-bit halves. It is branch-free on the data except for the masks it builds from them.
+
+include "any/crypto/cipher/aes.snd"
+
+fn gcm_ld64(p: u8[16], at: i64) -> i64 {
+    let mut v = 0
+    for i in 0..8 { v = (v << 8) | p[(at + i) & 15] }
+    v
+}
+
+fn gcm_st64(p: u8[16], at: i64, v: i64) {
+    for i in 0..8 { p[(at + i) & 15] = (v >>> (56 - 8 * i)) & 0xff }
+}
+
+// y (two words: high, low) = y * H in GF(2^128), with GCM's reflected bit order.
+fn gcm_mul(y: i64[2], hh: i64, hl: i64) {
+    let xh = y[0]
+    let xl = y[1]
+    let mut zh = 0
+    let mut zl = 0
+    let mut vh = hh
+    let mut vl = hl
+    let rpoly = 0 - 0x1f00000000000000          // 0xe100000000000000
+    for i in 0..128 {
+        let bit = if i < 64 { (xh >>> (63 - i)) & 1 } else { (xl >>> (127 - i)) & 1 }
+        let m = 0 - bit
+        zh = zh ^ (vh & m)
+        zl = zl ^ (vl & m)
+        let lsb = 0 - (vl & 1)
+        vl = (vl >>> 1) | (vh << 63)
+        vh = (vh >>> 1) ^ (rpoly & lsb)
+    }
+    y[0] = zh
+    y[1] = zl
+}
+
+// Folds `n` bytes into the GHASH state, the last block zero-padded.
+fn gcm_ghash(y: i64[2], hh: i64, hl: i64, data: u8[n], n: i64) {
+    let blk: u8[16]
+    let mut off = 0
+    for off < n {
+        let mut take = n - off
+        if take > 16 { take = 16 }
+        for i in 0..16 { blk[i] = 0 }
+        for i in 0..take {
+            let at = off + i
+            if at >= 0 && at < n { blk[i & 15] = data[at] }
+        }
+        y[0] = y[0] ^ gcm_ld64(blk, 0)
+        y[1] = y[1] ^ gcm_ld64(blk, 8)
+        gcm_mul(y, hh, hl)
+        off = off + 16
+    }
+}
+
+// CTR from counter 2 (counter 1 masks the tag): out = in xor E(nonce || ctr).
+fn gcm_ctr(rk: u8[240], rounds: i64, nonce: u8[12], inp: u8[n], n: i64, out: u8[n]) {
+    let cb: u8[16]
+    let ks: u8[16]
+    for i in 0..12 { cb[i] = nonce[i] }
+    let mut ctr = 2
+    let mut off = 0
+    for off < n {
+        cb[12] = (ctr >>> 24) & 0xff
+        cb[13] = (ctr >>> 16) & 0xff
+        cb[14] = (ctr >>> 8) & 0xff
+        cb[15] = ctr & 0xff
+        aes_encrypt_block(rk, rounds, cb, ks)
+        let mut take = n - off
+        if take > 16 { take = 16 }
+        for i in 0..take {
+            let at = off + i
+            if at >= 0 && at < n { out[at] = inp[at] ^ ks[i & 15] }
+        }
+        ctr = (ctr + 1) & 0xffffffff
+        off = off + 16
+    }
+}
+
+// The tag over aad and the ciphertext `ct` (n bytes) into `tag`.
+fn gcm_tag(rk: u8[240], rounds: i64, nonce: u8[12], aad: u8[alen], alen: i64, ct: u8[n], n: i64, tag: u8[16]) {
+    let zero: u8[16]
+    let h: u8[16]
+    for i in 0..16 { zero[i] = 0 }
+    aes_encrypt_block(rk, rounds, zero, h)
+    let hh = gcm_ld64(h, 0)
+    let hl = gcm_ld64(h, 8)
+    let y: i64[2]
+    y[0] = 0
+    y[1] = 0
+    gcm_ghash(y, hh, hl, aad, alen)
+    gcm_ghash(y, hh, hl, ct, n)
+    y[0] = y[0] ^ (alen * 8)
+    y[1] = y[1] ^ (n * 8)
+    gcm_mul(y, hh, hl)
+    let j0: u8[16]
+    let ek: u8[16]
+    for i in 0..12 { j0[i] = nonce[i] }
+    j0[12] = 0
+    j0[13] = 0
+    j0[14] = 0
+    j0[15] = 1
+    aes_encrypt_block(rk, rounds, j0, ek)
+    gcm_st64(tag, 0, gcm_ld64(ek, 0) ^ y[0])
+    gcm_st64(tag, 8, gcm_ld64(ek, 8) ^ y[1])
+}
+
+fn gcm_seal(key: u8[klen], klen: i64, nonce: u8[12], aad: u8[alen], alen: i64, pt: u8[n], n: i64, ct: u8[n], tag: u8[16]) -> i64 {
+    let rk: u8[240]
+    let rounds = aes_expand_key(key, klen, rk)
+    if rounds < 0 { return 0 - 1 }
+    gcm_ctr(rk, rounds, nonce, pt, n, ct)
+    gcm_tag(rk, rounds, nonce, aad, alen, ct, n, tag)
+    0
+}
+
+fn gcm_open(key: u8[klen], klen: i64, nonce: u8[12], aad: u8[alen], alen: i64, ct: u8[n], n: i64, tag: u8[16], pt: u8[n]) -> i64 {
+    let rk: u8[240]
+    let rounds = aes_expand_key(key, klen, rk)
+    if rounds < 0 { return 0 - 1 }
+    let want: u8[16]
+    gcm_tag(rk, rounds, nonce, aad, alen, ct, n, want)
+    let mut diff = 0
+    for i in 0..16 { diff = diff | (want[i] ^ tag[i]) }
+    if diff != 0 { return 0 - 1 }
+    gcm_ctr(rk, rounds, nonce, ct, n, pt)
+    0
+}
+
+fn aes128gcm_seal(key: u8[16], nonce: u8[12], aad: u8[alen], alen: i64, pt: u8[n], n: i64, ct: u8[n], tag: u8[16]) {
+    gcm_seal(key, 16, nonce, aad, alen, pt, n, ct, tag)
+}
+
+fn aes128gcm_open(key: u8[16], nonce: u8[12], aad: u8[alen], alen: i64, ct: u8[n], n: i64, tag: u8[16], pt: u8[n]) -> i64 {
+    gcm_open(key, 16, nonce, aad, alen, ct, n, tag, pt)
+}
+
+fn aes256gcm_seal(key: u8[32], nonce: u8[12], aad: u8[alen], alen: i64, pt: u8[n], n: i64, ct: u8[n], tag: u8[16]) {
+    gcm_seal(key, 32, nonce, aad, alen, pt, n, ct, tag)
+}
+
+fn aes256gcm_open(key: u8[32], nonce: u8[12], aad: u8[alen], alen: i64, ct: u8[n], n: i64, tag: u8[16], pt: u8[n]) -> i64 {
+    gcm_open(key, 32, nonce, aad, alen, ct, n, tag, pt)
+}

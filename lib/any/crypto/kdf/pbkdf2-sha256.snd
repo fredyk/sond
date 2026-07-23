@@ -1,0 +1,49 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// lib/any/crypto/kdf/pbkdf2-sha256.snd: PBKDF2 with HMAC-SHA-256 (RFC 8018 §5.2), the
+// iterated-hash step SCRAM-SHA-256 needs for SaltedPassword. Built on the existing
+// hmac_sha256. v1 derives up to 32 bytes (one HMAC block), which is exactly SCRAM's
+// need; longer outputs (multiple blocks T_2, T_3, ...) are a straightforward extension.
+
+include "any/crypto/kdf/hkdf-sha256.snd"
+
+// Derives `dklen` (<= 32) bytes into `out` from `pw`/`salt` over `iters` iterations.
+// T_1 = U_1 xor U_2 xor ... xor U_c, with U_1 = HMAC(pw, salt || INT32BE(1)) and
+// U_j = HMAC(pw, U_{j-1}). The salt is at most 508 bytes (it shares a 512-byte block with
+// the counter).
+fn pbkdf2_sha256(pw: u8[pwlen], pwlen: i64, salt: u8[saltlen], saltlen: i64, iters: i64, out: u8[dklen], dklen: i64) {
+    let block: u8[512]                               // salt || 4-byte block counter
+    if saltlen < 0 || saltlen > 508 {
+        return
+    }
+    let n = saltlen
+    let mut i = 0
+    for i < n {
+        block[i] = salt[i]
+        i = i + 1
+    }
+    block[n + 0] = 0
+    block[n + 1] = 0
+    block[n + 2] = 0
+    block[n + 3] = 1                                 // INT32BE(1): the first (only) block
+    let u: u8[32]
+    hmac_sha256(pw, pwlen, block, n + 4, u)          // U_1
+    let t: u8[32]
+    for k in 0..32 { t[k] = u[k] }                   // T = U_1
+    let u2: u8[32]
+    let mut c = 1
+    for c < iters {
+        hmac_sha256(pw, pwlen, u, 32, u2)            // U_j = HMAC(pw, U_{j-1})
+        for k in 0..32 {
+            u[k] = u2[k]                             // carry U_j forward
+            t[k] = t[k] ^ u2[k]                      // T ^= U_j
+        }
+        c = c + 1
+    }
+    let mut k = 0
+    for k < 32 && k < dklen {
+        out[k] = t[k]
+        k = k + 1
+    }
+}

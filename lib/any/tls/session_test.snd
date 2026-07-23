@@ -1,0 +1,1078 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Tests for lib/any/tls/session.snd.
+//
+// Two shapes of test, because one alone leaves a hole.
+//
+// Most of it needs no network: a session is built by hand over a pipe, and the records the
+// "peer" sends are sealed with the same keys the session is given. That is what can drive
+// tls_read over a record the caller's buffer cannot hold, which no real server can be asked to
+// produce on demand.
+//
+// But a session built by hand never runs the handshake, and the handshake is two thirds of this
+// file. So the rest goes through `tlssrv_serve` (any/tls/testserver.snd) on the loopback: a
+// forked child speaking real TLS 1.3, which is the only thing that can say tls_connect_fd
+// negotiated anything rather than returning a handle full of zeros.
+
+unsafe
+
+include "any/tls/session.snd"
+include "any/tls/clienthello.snd"
+include "any/tls/testserver.snd"
+include "x86_64/linux/testing.snd"
+
+
+let mut fds: i64[1]
+let NO_ALPN: string = ""
+
+fn pipe_r() -> i64 { fds[0] & 0xffffffff }
+fn pipe_w() -> i64 { (fds[0] >> 32) & 0xffffffff }
+let mut sk_key: u8[32]
+let mut sk_iv: u8[16]
+let mut sk_plain: u8[16384]
+let mut sk_sealed: u8[16800]
+let mut sbuf: u8[16800]
+
+// A session over `rfd`, with the server side keyed exactly as the records below are sealed.
+fn fake_session(rfd: i64) -> *TlsSession {
+    let s = tls_sess_new(fd_from_int(rfd), 0, 0x1303)     // the 1.3 record layer over ChaCha20-Poly1305
+    for i in 0..32 { tls_set(s.skey, i, tls_byte(sk_key, i)) }
+    for i in 0..12 { tls_set(s.siv, i, tls_byte(sk_iv, i)) }
+    s
+}
+
+fn make_keys() {
+    for i in 0..32 { tls_set(sk_key, i, i + 1) }
+    for i in 0..12 { tls_set(sk_iv, i, 0x30 + i) }
+}
+
+// Put one sealed record of `n` bytes of inner type `ctype` on the pipe. Returns the write fd.
+fn send_record(seq: i64, ctype: i64, n: i64) -> i64 {
+    let sl = tls_seal(sk_key, sk_iv, seq, ctype, sk_plain, n, sk_sealed)
+    tls_send_all(fd_from_int(pipe_w()), sk_sealed, sl)
+    sl
+}
+
+test "a record larger than the caller's buffer does not write past it" {
+    make_keys()
+    unsafe { assert(syscall(SYS_pipe, fds) >= 0) }
+    for i in 0..600 { tls_set(sk_plain, i, 0x41 + (i % 26)) }
+    for i in 0..2048 { tls_set(sbuf, i, 0xEE) }
+    let s = fake_session(pipe_r())
+    assert(send_record(0, 23, 600) > 0)
+    // The caller offers room for 64 bytes. Everything from `sbuf + 64` on belongs to whoever
+    // called, and a 600-byte record must not reach it.
+    let got = tls_read(s, sbuf, 64)
+    assert_eq(got, 64)
+    for i in 64..2048 { assert_eq(tls_byte(sbuf, i), 0xEE) }
+    for i in 0..64 { assert_eq(tls_byte(sbuf, i), 0x41 + (i % 26)) }
+    close_fd(pipe_r())
+    close_fd(pipe_w())
+}
+
+test "the part of a record that did not fit comes back on the next read" {
+    make_keys()
+    unsafe { assert(syscall(SYS_pipe, fds) >= 0) }
+    for i in 0..600 { tls_set(sk_plain, i, 0x41 + (i % 26)) }
+    for i in 0..2048 { tls_set(sbuf, i, 0xEE) }
+    let s = fake_session(pipe_r())
+    assert(send_record(0, 23, 600) > 0)
+    assert_eq(tls_read(s, sbuf, 64), 64)
+    // Reading again continues where the last call stopped instead of losing 536 bytes and
+    // blocking on a record the peer never sent. And what is left over can be too big AGAIN: a
+    // caller reading in small bites has to be able to empty one record over many calls.
+    assert_eq(tls_read(s, sbuf, 64), 64)
+    for i in 0..64 { assert_eq(tls_byte(sbuf, i), 0x41 + ((i + 64) % 26)) }
+    let n2 = tls_read(s, sbuf, 2048)
+    assert_eq(n2, 600 - 128)
+    for i in 0..n2 { assert_eq(tls_byte(sbuf, i), 0x41 + ((i + 128) % 26)) }
+    close_fd(pipe_r())
+    close_fd(pipe_w())
+}
+
+test "a record that fits comes back whole" {
+    make_keys()
+    unsafe { assert(syscall(SYS_pipe, fds) >= 0) }
+    for i in 0..40 { tls_set(sk_plain, i, 0x61 + (i % 26)) }
+    for i in 0..2048 { tls_set(sbuf, i, 0xEE) }
+    let s = fake_session(pipe_r())
+    assert(send_record(0, 23, 40) > 0)
+    assert_eq(tls_read(s, sbuf, 2048), 40)
+    for i in 0..40 { assert_eq(tls_byte(sbuf, i), 0x61 + (i % 26)) }
+    assert_eq(tls_byte(sbuf, 40), 0xEE)
+    close_fd(pipe_r())
+    close_fd(pipe_w())
+}
+
+test "reading many records does not grow the heap without end" {
+    // The scratch buffers used to be allocated per call, in an arena that has no free: a tunnel
+    // that read a million records burned twenty gigabytes to hold one.
+    make_keys()
+    unsafe { assert(syscall(SYS_pipe, fds) >= 0) }
+    for i in 0..40 { tls_set(sk_plain, i, 0x61) }
+    let s = fake_session(pipe_r())
+    for i in 0..8 { send_record(i, 23, 40) }
+    assert_eq(tls_read(s, sbuf, 2048), 40)
+    let before = heap_used()
+    for i in 0..7 { assert_eq(tls_read(s, sbuf, 2048), 40) }
+    assert_eq(heap_used(), before)
+    close_fd(pipe_r())
+    close_fd(pipe_w())
+}
+
+test "an alert says which one it was, and the end of data says nothing was wrong" {
+    make_keys()
+    unsafe { assert(syscall(SYS_pipe, fds) >= 0) }
+    let s = fake_session(pipe_r())
+    assert_eq(tls_sess_alert(s), 0 - 1)
+    tls_set(sk_plain, 0, 1)          // level: warning
+    tls_set(sk_plain, 1, 0)      // description: close_notify
+    assert(send_record(0, 21, 2) > 0)
+    assert_eq(tls_read(s, sbuf, 2048), 0)
+    assert_eq(tls_sess_alert(s), (1 << 8) | 0)
+    close_fd(pipe_r())
+    close_fd(pipe_w())
+}
+
+// A session that WRITES to the pipe, keyed on the client side the way the reads above are keyed
+// on the server side.
+fn fake_writer(wfd: i64) -> *TlsSession {
+    let s = tls_sess_new(fd_from_int(wfd), 0, 0x1303)
+    for i in 0..32 { tls_set(s.ckey, i, tls_byte(sk_key, i)) }
+    for i in 0..12 { tls_set(s.civ, i, tls_byte(sk_iv, i)) }
+    s
+}
+
+test "what tls_write seals is what the other end opens, and the sequence advances" {
+    make_keys()
+    unsafe { assert(syscall(SYS_pipe, fds) >= 0) }
+    for i in 0..300 { tls_set(sk_plain, i, 0x30 + (i % 10)) }
+    let w = fake_writer(pipe_w())
+    assert_eq(tls_write(w, sk_plain, 300), 300)
+    assert_eq(w.cseq, 1)               // one record went out
+
+    let r = fake_session(pipe_r())
+    for i in 0..2048 { tls_set(sbuf, i, 0xEE) }
+    assert_eq(tls_read(r, sbuf, 2048), 300)
+    for i in 0..300 { assert_eq(tls_byte(sbuf, i), 0x30 + (i % 10)) }
+    // Writing nothing sends nothing: the sequence must not move for an empty payload.
+    assert_eq(tls_write(w, sk_plain, 0), 0)
+    assert_eq(w.cseq, 1)
+    close_fd(pipe_r())
+    close_fd(pipe_w())
+}
+
+test "a payload over the record limit goes out as more than one record" {
+    // A record carries at most TLS_CONTENT_MAX bytes of content; a caller handing over more
+    // must not have it silently truncated, nor have the whole write fail.
+    //
+    // The writer goes in a child. Both records together are over 20000 bytes and nothing was
+    // reading the other end, so writing them from this process only worked while the pipe
+    // happened to have room for all of it: run inside the whole suite, with the kernel handing
+    // out small pipe buffers, `write_buf` blocked on a reader that was the same process, and the
+    // run reported a hang where the code was fine. A test that needs a 64 KB pipe to pass is
+    // not testing the split.
+    make_keys()
+    unsafe {
+        assert(syscall(SYS_pipe, fds) >= 0)
+        let big: u8[] = heap_alloc(20000)
+        for i in 0..20000 { tls_set(big, i, i % 251) }
+        let pid = syscall(SYS_fork)
+    }
+    if pid == 0 {
+        close_fd(pipe_r())
+        let w = fake_writer(pipe_w())
+        unsafe {
+            if tls_write(w, big, 20000) != 20000 { syscall(SYS_exit, 1) }
+            close_fd(pipe_w())
+            syscall(SYS_exit, 0)
+        }
+    }
+    close_fd(pipe_w())
+
+    // Two reads, and each one answers with exactly one record: that IS the split, measured on
+    // the wire instead of read off the writer's own counter.
+    let r = fake_session(pipe_r())
+    let back: u8[] = heap_alloc(20000)
+    assert_eq(tls_read(r, back, 20000), TLS_CONTENT_MAX)
+    if back.len < 20000 { assert_eq(1, 0) }
+    let rest: u8[] = back[TLS_CONTENT_MAX:20000]
+    assert_eq(tls_read(r, rest, 20000 - TLS_CONTENT_MAX), 20000 - TLS_CONTENT_MAX)
+    for i in 0..20000 { assert_eq(tls_byte(back, i), i % 251) }
+    close_fd(pipe_r())
+    let st: i64[1]
+    unsafe { syscall(SYS_wait4, pid, st, 0, 0) }
+    assert_eq(st[0] & 0x7f, 0)
+    assert_eq((st[0] >> 8) & 0xff, 0)    // the writer said it sent all 20000
+}
+
+test "tls_close closes the session's socket" {
+    make_keys()
+    unsafe { assert(syscall(SYS_pipe, fds) >= 0) }
+    let s = fake_session(pipe_r())
+    tls_close(s)
+    // Closing it again fails with EBADF: the first close really happened.
+    assert_eq(close_fd(pipe_r()), 0 - 9)
+    close_fd(pipe_w())
+}
+
+test "a connection that cannot be made is not a session" {
+    // Port 1 on the loopback has nothing listening, so connect() fails and tls_connect has to
+    // report that as 0 rather than hand back a handle whose fd is a failed socket.
+    let localhost: string = "127.0.0.1"
+    assert_eq(tls_sess_ok(tls_connect(tls_text(localhost), 1, tls_text(localhost), 9, tls_text(NO_ALPN), 0, x509_list_new(), 0, tls_text(NO_ALPN))), 0)
+}
+
+test "a handshake that gets nothing back is not a session either" {
+    // The far end of a pipe never answers a ClientHello, so tls_connect_fd has to give up and
+    // close the fd it was handed instead of returning a half-built session.
+    unsafe { assert(syscall(SYS_pipe, fds) >= 0) }
+    let sni: string = "localhost"
+    close_fd(pipe_w())                 // EOF on the read side straight away
+    assert_eq(tls_sess_ok(tls_connect_fd(fd_from_int(pipe_r()), tls_text(sni), 9, tls_text(NO_ALPN), 0, x509_list_new(), 0, tls_text(NO_ALPN))), 0)
+}
+
+// Listen on `port`, fork, and have the child serve one real TLS 1.3 exchange. Returns
+// (pid << 32) | listening fd.
+fn serve_one(port: i64, certlen: i64) -> i64 {
+    let sfd = sock(AF_INET, SOCK_STREAM, 0)
+    set_reuseaddr(sfd)
+    let sa: i64[2]
+    sockaddr_in_build(sa, 0x7f000001, port)
+    bind_sock(sfd, sa, 16)
+    listen_sock(sfd, 4)
+    unsafe { let pid = syscall(SYS_fork) }
+    if pid == 0 {
+        let afd = accept_sock(sfd, 0, 0)
+        unsafe {
+            if afd < 0 { syscall(SYS_exit, 2) }
+            tlssrv_serve(afd, certlen)
+            close_fd(afd)
+            syscall(SYS_exit, 0)
+        }
+    }
+    (pid << 32) | sfd
+}
+
+test "a handshake against a real server yields a session that carries data both ways" {
+    // Everything a hand-built session skips: the key share, the transcript, both Finished
+    // messages and the chain validation. A session whose keys came out of the handshake is the
+    // only one that can talk to a peer that did not have them handed to it.
+    let certlen = tlssrv_setup()
+    let roots = x509_list_new()
+    x509_list_add(roots, tlssrv_cert(), certlen)
+    let both = serve_one(55504, certlen)
+    let pid = both >> 32
+    let sfd = both & 0xffffffff
+
+    let host: string = "127.0.0.1"
+    let sni: string = "sond.test"
+    let alpn: string = "http/1.1"
+    let now: string = "20270101000000"
+    let sess = tls_connect(tls_text(host), 55504, tls_text(sni), 9, tls_text(alpn), 8, roots, 1, tls_text(now))
+    assert_eq(tls_sess_ok(sess), 1)
+    assert_eq(tls_sess_alert(sess), 0 - 1)
+
+    let req: string = "GET / HTTP/1.1\r\n\r\n"
+    assert_eq(tls_write(sess, tls_text(req), req.len), req.len)
+    assert_eq(sess.cseq, 1)
+
+    let want: string = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi"
+    let n = tls_read(sess, sbuf, 2100)
+    assert_eq(n, want.len)
+    for i in 0..n { assert_eq(tls_byte(sbuf, i), tls_byte(tls_text(want), i)) }
+    // The server sent a NewSessionTicket first: tls_read had to skip it and hand back the
+    // application data, not the ticket, and the server sequence has to count both records.
+    assert_eq(sess.sseq, 2)
+
+    assert_eq(tls_read(sess, sbuf, 2100), 0)
+    assert_eq(tls_sess_alert(sess), 256)
+    tls_close(sess)
+    close_fd(sfd)
+    let st: i64[1]
+    unsafe { syscall(SYS_wait4, pid, st, 0, 0) }
+}
+
+// One handshake against a server that shows the trusted certificate but whose CertificateVerify is
+// spoiled: `wrongkey` signs with another private key, `mode` is a TLSSRV_CV_*. The chain and the
+// Finished stay valid in all of them, so only the proof of possession can refuse the peer.
+fn connect_to_impostor(port: i64, wrongkey: i64, mode: i64) -> i64 {
+    let certlen = tlssrv_setup()
+    let roots = x509_list_new()
+    x509_list_add(roots, tlssrv_cert(), certlen)
+    if wrongkey == 1 { tlssrv_d[31] = tlssrv_d[31] ^ 1 }
+    tlssrv_cv_mode = mode
+    let both = serve_one(port, certlen)
+    let pid = both >> 32
+    let sfd = both & 0xffffffff
+    tlssrv_cv_mode = 0
+    let host: string = "127.0.0.1"
+    let sni: string = "sond.test"
+    let now: string = "20270101000000"
+    let sess = tls_connect(tls_text(host), port, tls_text(sni), 9, tls_text(NO_ALPN), 0, roots, 1, tls_text(now))
+    if tls_sess_ok(sess) == 1 { tls_close(sess) }
+    close_fd(sfd)
+    let st: i64[1]
+    unsafe { syscall(SYS_wait4, pid, st, 0, 0) }
+    tls_sess_ok(sess)
+}
+
+test "a server that shows a trusted certificate without holding its key gives no session" {
+    // A certificate is public: anyone on the path can replay it. The Finished only proves the peer
+    // ran the key exchange, so without this check the impostor gets the request and its token.
+    assert_eq(connect_to_impostor(55511, 1, 0), 0)
+}
+
+test "a server that skips CertificateVerify gives no session" {
+    assert_eq(connect_to_impostor(55512, 0, TLSSRV_CV_OMIT), 0)
+}
+
+test "an altered CertificateVerify signature gives no session" {
+    assert_eq(connect_to_impostor(55513, 0, TLSSRV_CV_FLIP), 0)
+}
+
+test "a CertificateVerify under a scheme the client did not offer gives no session" {
+    assert_eq(connect_to_impostor(55514, 0, TLSSRV_CV_SCHEME), 0)
+    assert_eq(connect_to_impostor(55515, 0, TLSSRV_CV_PKCS1), 0)
+}
+
+test "a CertificateVerify whose signature length disagrees with the message gives no session" {
+    assert_eq(connect_to_impostor(55516, 0, TLSSRV_CV_LENGTH), 0)
+}
+
+test "an upgrade on a socket the caller connected refuses a chain that names another host" {
+    // The STARTTLS shape: the TCP connection is already up (a PostgreSQL SSLRequest has just
+    // been answered on it) and only the handshake is asked for. The certificate says sond.test,
+    // so a client asking for wrong.test must come back with no session AND with the socket
+    // closed: a caller that got 0 has no handle to close it with, and a descriptor leaked per
+    // failed upgrade is a pool that runs out.
+    let certlen = tlssrv_setup()
+    let roots = x509_list_new()
+    x509_list_add(roots, tlssrv_cert(), certlen)
+    let both = serve_one(55505, certlen)
+    let pid = both >> 32
+    let sfd = both & 0xffffffff
+
+    let fd = sock(AF_INET, SOCK_STREAM, 0)
+    let sa: i64[2]
+    sockaddr_in_build(sa, 0x7f000001, 55505)
+    assert(connect_sock(fd, sa, 16) >= 0)
+
+    let sni: string = "wrong.test"
+    let now: string = "20270101000000"
+    assert_eq(tls_sess_ok(tls_connect_fd(fd_from_int(fd), tls_text(sni), 10, tls_text(NO_ALPN), 0, roots, 1, tls_text(now))), 0)
+    assert_eq(close_fd(fd), 0 - 9)            // EBADF: it was already closed
+    close_fd(sfd)
+    let st: i64[1]
+    unsafe { syscall(SYS_wait4, pid, st, 0, 0) }
+}
+
+test "a peer whose first record is not a handshake gives no session" {
+    // A ServerHello is the only thing that can come back here. Application data at this point is
+    // a peer talking under keys nobody has agreed yet, and it has to end the attempt rather than
+    // be fed to the key schedule.
+    unsafe { assert(syscall(SYS_pipe, fds) >= 0) }
+    tls_set(sk_sealed, 0, 23)
+    tls_set(sk_sealed, 1, 3)
+    tls_set(sk_sealed, 2, 3)
+    tls_set(sk_sealed, 3, 0)
+    tls_set(sk_sealed, 4, 8)
+    for i in 0..8 { tls_set(sk_sealed, 5 + i, 0x41) }
+    tls_send_all(fd_from_int(pipe_w()), sk_sealed, 13)
+    close_fd(pipe_w())
+    let sni: string = "localhost"
+    assert_eq(tls_sess_ok(tls_connect_fd(fd_from_int(pipe_r()), tls_text(sni), 9, tls_text(NO_ALPN), 0, x509_list_new(), 0, tls_text(NO_ALPN))), 0)
+}
+
+test "a server that sends its ServerHello and then hangs up gives no session" {
+    // Everything through the key schedule runs, and the flight never arrives. The read loop that
+    // waits for the server Finished has to end on that, not spin waiting for a record nobody is
+    // going to send.
+    unsafe { assert(syscall(SYS_pipe, fds) >= 0) }
+    let mut spriv: u8[256]
+    tls_random(spriv, 32)
+    let mut base9: u8[256]
+    tls_set(base9, 0, 9)
+    for i in 0..31 { tls_set(base9, 1 + i, 0) }
+    let mut spub: u8[256]
+    x25519(spriv, base9, spub)
+    let mut srand: u8[256]
+    tls_random(srand, 32)
+    let mut sh: u8[1024]
+    let shlen = tlssrv_build_sh(srand, spub, sh)
+    tls_send_plain_handshake(fd_from_int(pipe_w()), sh, shlen, sk_sealed)
+    close_fd(pipe_w())
+    let sni: string = "localhost"
+    assert_eq(tls_sess_ok(tls_connect_fd(fd_from_int(pipe_r()), tls_text(sni), 9, tls_text(NO_ALPN), 0, x509_list_new(), 0, tls_text(NO_ALPN))), 0)
+}
+
+// A flood peer over a socketpair (the client must be able to deliver its ClientHello for the
+// keys below to be the real ones): a sound ServerHello, then more sealed flight than the
+// session's flight buffer holds. The client has to give up cleanly instead of piling records
+// past the end of its buffer: the shape a hostile or broken server can produce at will.
+fn flood_serve(afd: i64, chunk: i64, count: i64) {
+    let mut crec: u8[2100]
+    let crl = tls_read_record(fd_from_int(afd), crec, 2048)
+    unsafe {
+        if crl <= 0 { syscall(SYS_exit, 3) }
+        let mut cpub: u8[256]
+        if tls_ch_key_share(crec, crl, 0x001d, cpub, 32) != 32 { syscall(SYS_exit, 3) }
+    }
+    let mut spriv: u8[256]
+    tls_random(spriv, 32)
+    let mut base9: u8[256]
+    tls_set(base9, 0, 9)
+    for i in 0..31 { tls_set(base9, 1 + i, 0) }
+    let mut spub: u8[256]
+    x25519(spriv, base9, spub)
+    let mut shared: u8[256]
+    x25519(spriv, cpub, shared)
+    let mut srand: u8[256]
+    tls_random(srand, 32)
+    let mut sh: u8[1024]
+    let shlen = tlssrv_build_sh(srand, spub, sh)
+    tls_send_plain_handshake(fd_from_int(afd), sh, shlen, sk_sealed)
+    // the keys the client will derive for itself, computed here the same way
+    let mut tr: u8[2100]
+    let mut z = 0
+    for z < crl - 5 { tls_set(tr, z, tls_byte(crec, 5 + z)); z = z + 1 }
+    z = 0
+    for z < shlen { tls_set(tr, crl - 5 + z, tls_byte(sh, z)); z = z + 1 }
+    let mut early: u8[256]
+    tls_early_secret(early, 0, early)
+    let mut hs: u8[256]
+    tls_derive_handshake_secret(early, shared, 32, hs)
+    let mut s_hs: u8[256]
+    tls_server_hs_traffic(hs, tr, crl - 5 + shlen, s_hs)
+    let mut skey: u8[256]
+    let mut siv: u8[96]
+    tls_traffic_key_iv(s_hs, skey, siv)
+    let mut ccs: u8[48]
+    tls_set(ccs, 0, 20)
+    tls_set(ccs, 1, 3)
+    tls_set(ccs, 2, 3)
+    tls_set(ccs, 3, 0)
+    tls_set(ccs, 4, 1)
+    tls_set(ccs, 5, 1)
+    tls_send_all(fd_from_int(afd), ccs, 6)
+    let mut chunkbuf: u8[9000]
+    for i in 0..chunk { tls_set(chunkbuf, i, 0x41 + (i % 26)) }
+    let mut sealedflight: u8[9100]
+    let mut seq = 0
+    for {
+        if seq == count { break }
+        let sl = tls_seal(skey, siv, seq, 22, chunkbuf, chunk, sealedflight)
+        unsafe { if tls_send_all(fd_from_int(afd), sealedflight, sl) < 0 { syscall(SYS_exit, 42) } } // client stopped reading
+        seq = seq + 1
+    }
+    close_fd(afd)
+    unsafe { syscall(SYS_exit, 0) }
+}
+
+test "a server flight that outgrows the flight buffer gives no session" {
+    // The flight buffer is 30000 bytes; 40 records of 9000 cannot even be SENT without the
+    // client consuming them (no socket buffer holds 360 KB), so the peer below is the clock:
+    // if the client refuses the flight at the cap it closes the socket, the peer's write
+    // fails, and the peer reports that with exit 42. A client that keeps piling records into
+    // its buffer lets the peer finish with 0, and that is exactly the bug.
+    let mut sv: i64[2]
+    unsafe {
+        assert(syscall(SYS_socketpair, 1, 1, 0, sv) >= 0)     // AF_UNIX, SOCK_STREAM
+        let pfd = (sv[0] & 0xffffffff)
+        let cfd = ((sv[0] >> 32) & 0xffffffff)
+        let pid = syscall(SYS_fork)
+    }
+    if pid == 0 {
+        close_fd(pfd)
+        // a peer killed by SIGPIPE cannot say why it stopped: ignore it, report with 42
+        let mut act: i64[4]                                        // struct sigaction { handler, flags, restorer, mask }
+        act[0] = 1                                    // SIG_IGN
+        act[1] = 0
+        act[2] = 0
+        act[3] = 0
+        unsafe { syscall(SYS_rt_sigaction, 13, act, 0, 8) } // SIGPIPE
+        flood_serve(cfd, 9000, 40)
+    }
+    close_fd(cfd)
+    let sni: string = "localhost"
+    let r = tls_connect_fd(fd_from_int(pfd), tls_text(sni), 9, tls_text(NO_ALPN), 0, x509_list_new(), 0, tls_text(NO_ALPN))
+    if tls_sess_ok(r) == 1 { tls_close(r) }
+    assert_eq(tls_sess_ok(r), 0)
+    let st: i64[1]
+    unsafe { syscall(SYS_wait4, pid, st, 0, 0) }
+    assert_eq((st[0] >> 8) & 0xff, 42)
+}
+
+test "a read with nothing left on the socket is the end of the data, not an error" {
+    make_keys()
+    unsafe { assert(syscall(SYS_pipe, fds) >= 0) }
+    let s = fake_session(pipe_r())
+    close_fd(pipe_w())                 // EOF straight away
+    assert_eq(tls_read(s, sbuf, 2048), 0)
+    // And nothing was said about an alert: the peer did not refuse, it just stopped.
+    assert_eq(tls_sess_alert(s), 0 - 1)
+    close_fd(pipe_r())
+}
+
+test "a record that does not decrypt is an error, and never partial plaintext" {
+    // A record whose tag does not check out has been tampered with or is out of sequence. What
+    // it must not do is hand the caller whatever came out of the cipher.
+    make_keys()
+    unsafe { assert(syscall(SYS_pipe, fds) >= 0) }
+    let s = fake_session(pipe_r())
+    tls_set(sk_sealed, 0, 23)
+    tls_set(sk_sealed, 1, 3)
+    tls_set(sk_sealed, 2, 3)
+    tls_set(sk_sealed, 3, 0)
+    tls_set(sk_sealed, 4, 32)
+    for i in 0..32 { tls_set(sk_sealed, 5 + i, 0xAA) }
+    tls_send_all(fd_from_int(pipe_w()), sk_sealed, 37)
+    for i in 0..64 { tls_set(sbuf, i, 0xEE) }
+    assert_eq(tls_read(s, sbuf, 2048), 0 - 1)
+    assert_eq(tls_byte(sbuf, 0), 0xEE)
+    close_fd(pipe_r())
+    close_fd(pipe_w())
+}
+
+test "a write to a socket that is gone reports the failure instead of counting the bytes" {
+    // Returning n here would tell the caller the peer has the data. It does not, and a protocol
+    // that sends the next message on that answer loses whatever it thought it had delivered.
+    make_keys()
+    unsafe { assert(syscall(SYS_pipe, fds) >= 0) }
+    let w = fake_writer(pipe_w())
+    close_fd(pipe_r())
+    close_fd(pipe_w())
+    for i in 0..40 { tls_set(sk_plain, i, 0x41) }
+    assert_eq(tls_write(w, sk_plain, 40), 0 - 1)
+}
+
+// A ServerHello whose cipher suite is not one the client offered (and cannot seal) must be
+// refused before any key is derived: the suite decides the record layer for the whole session.
+// All three TLS 1.3 suites the ClientHello names are now negotiable, 0x1302 included.
+test "tls13: all three offered suites pass the negotiation check, anything else is refused" {
+    assert_eq(tls13_offered_suite(0x1301), 0x1301)
+    assert_eq(tls13_offered_suite(0x1303), 0x1303)
+    assert_eq(tls13_offered_suite(0x1302), 0x1302)
+    assert_eq(tls13_offered_suite(0xC02F), 0 - 1)
+    assert_eq(tls13_offered_suite(0x0000), 0 - 1)
+}
+
+// A HelloRetryRequest is a ServerHello whose random is the magic value and whose key_share
+// names ONE group, with no key bytes. The client re-offers only that group; a request for a
+// group it did not offer aborts.
+test "tls13: the HRR group is the one in its key_share, and only an offered group is accepted" {
+    tlssrv_setup()                                // loads the HRR magic random
+    let mut hrr: u8[1024]
+    let mut srand: u8[256]
+    tls_random(srand, 32)
+    // a ServerHello-shaped message with the HRR random and a key_share naming secp256r1
+    let hrrlen = tlssrv_build_sh_hrr(srand, 0x0017, hrr)
+    assert_eq(tls13_hrr_group(hrr), 0x0017)
+    assert_eq(tls13_hrr_group_offered(0x0017), 1)
+    assert_eq(tls13_hrr_group_offered(0x001d), 1)
+    assert_eq(tls13_hrr_group_offered(0x001f), 0)
+    assert_eq(tls13_hrr_group_offered(0x0018), 0)
+    // a plain ServerHello (a different random) is not an HRR
+    let mut base9: u8[256]
+    tls_set(base9, 0, 9)
+    let mut spub: u8[256]
+    x25519(srand, base9, spub)
+    let mut sh: u8[1024]
+    let shlen = tlssrv_build_sh(srand, spub, sh)
+    assert_eq(tls13_hrr_group(sh), 0 - 1)
+}
+
+// A handshake where the SERVER picks AES-128-GCM (0x1301), sealed all the way through the
+// application records: the suite the ServerHello names decides every key and every record
+// of the session, and a client that ignored the negotiation would fail the server Finished.
+test "a handshake over AES-128-GCM yields a session that carries data both ways" {
+    let certlen = tlssrv_setup()
+    let roots = x509_list_new()
+    x509_list_add(roots, tlssrv_cert(), certlen)
+    let sfd = sock(AF_INET, SOCK_STREAM, 0)
+    set_reuseaddr(sfd)
+    let sa: i64[2]
+    sockaddr_in_build(sa, 0x7f000001, 55521)
+    bind_sock(sfd, sa, 16)
+    listen_sock(sfd, 4)
+    unsafe { let pid = syscall(SYS_fork) }
+    if pid == 0 {
+        let afd = accept_sock(sfd, 0, 0)
+        unsafe {
+            if afd < 0 { syscall(SYS_exit, 2) }
+            let resp: string = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi"
+            let rb: u8[] = tls_text(resp)
+            tlssrv_serve_http_suite(afd, certlen, rb, rb.len, 0, 0x1301)
+            syscall(SYS_exit, 0)
+        }
+    }
+    let host: string = "127.0.0.1"
+    let sni: string = "sond.test"
+    let alpn: string = "http/1.1"
+    let now: string = "20270101000000"
+    let sess = tls_connect(tls_text(host), 55521, tls_text(sni), 9, tls_text(alpn), 8, roots, 1, tls_text(now))
+    assert_eq(tls_sess_ok(sess), 1)
+    // the negotiated suite is on the session, and the traffic flows both ways over it
+    assert_eq(sess.suite, 0x1301)
+    let req: string = "GET / HTTP/1.1\r\n\r\n"
+    assert_eq(tls_write(sess, tls_text(req), req.len), req.len)
+    let want: string = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi"
+    let n = tls_read(sess, sbuf, 2100)
+    assert_eq(n, want.len)
+    for i in 0..n { assert_eq(tls_byte(sbuf, i), tls_byte(tls_text(want), i)) }
+    assert_eq(tls_read(sess, sbuf, 2100), 0)
+    assert_eq(tls_sess_alert(sess), 256)
+    tls_close(sess)
+    close_fd(sfd)
+    let st: i64[1]
+    unsafe { syscall(SYS_wait4, pid, st, 0, 0) }
+}
+
+// A handshake where the SERVER picks AES-256-GCM-SHA384 (0x1302): the key schedule, both
+// Finished HMACs and the CertificateVerify transcript all run over SHA-384 (48-byte hashes),
+// while the record layer seals with the 32-byte AES-256 key. This is the whole 0x1302 path the
+// client now offers, exercised end to end against a real loopback server.
+test "a handshake over AES-256-GCM-SHA384 yields a session that carries data both ways" {
+    let certlen = tlssrv_setup()
+    let roots = x509_list_new()
+    x509_list_add(roots, tlssrv_cert(), certlen)
+    let sfd = sock(AF_INET, SOCK_STREAM, 0)
+    set_reuseaddr(sfd)
+    let sa: i64[2]
+    sockaddr_in_build(sa, 0x7f000001, 55523)
+    bind_sock(sfd, sa, 16)
+    listen_sock(sfd, 4)
+    unsafe { let pid = syscall(SYS_fork) }
+    if pid == 0 {
+        let afd = accept_sock(sfd, 0, 0)
+        unsafe {
+            if afd < 0 { syscall(SYS_exit, 2) }
+            let resp: string = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi"
+            let rb: u8[] = tls_text(resp)
+            tlssrv_serve_http_suite(afd, certlen, rb, rb.len, 0, 0x1302)
+            syscall(SYS_exit, 0)
+        }
+    }
+    let host: string = "127.0.0.1"
+    let sni: string = "sond.test"
+    let alpn: string = "http/1.1"
+    let now: string = "20270101000000"
+    let sess = tls_connect(tls_text(host), 55523, tls_text(sni), 9, tls_text(alpn), 8, roots, 1, tls_text(now))
+    assert_eq(tls_sess_ok(sess), 1)
+    // the negotiated suite is on the session, and the traffic flows both ways over it
+    assert_eq(sess.suite, 0x1302)
+    let req: string = "GET / HTTP/1.1\r\n\r\n"
+    assert_eq(tls_write(sess, tls_text(req), req.len), req.len)
+    let want: string = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi"
+    let n = tls_read(sess, sbuf, 2100)
+    assert_eq(n, want.len)
+    for i in 0..n { assert_eq(tls_byte(sbuf, i), tls_byte(tls_text(want), i)) }
+    assert_eq(tls_read(sess, sbuf, 2100), 0)
+    assert_eq(tls_sess_alert(sess), 256)
+    tls_close(sess)
+    close_fd(sfd)
+    let st: i64[1]
+    unsafe { syscall(SYS_wait4, pid, st, 0, 0) }
+}
+
+// A server that answers the first ClientHello with a HelloRetryRequest for secp256r1: the
+// client re-offers ONLY that share, recomputes the transcript over message_hash(CH1) ||
+// HRR || CH2 || SH2, and the handshake completes over the P-256 secret.
+test "a HelloRetryRequest for secp256r1 produces a working P-256 session" {
+    let certlen = tlssrv_setup()
+    let roots = x509_list_new()
+    x509_list_add(roots, tlssrv_cert(), certlen)
+    let sfd = sock(AF_INET, SOCK_STREAM, 0)
+    set_reuseaddr(sfd)
+    let sa: i64[2]
+    sockaddr_in_build(sa, 0x7f000001, 55522)
+    bind_sock(sfd, sa, 16)
+    listen_sock(sfd, 4)
+    unsafe { let pid = syscall(SYS_fork) }
+    if pid == 0 {
+        let afd = accept_sock(sfd, 0, 0)
+        unsafe {
+            if afd < 0 { syscall(SYS_exit, 2) }
+            tlssrv_hrr_serve(afd, certlen)
+            syscall(SYS_exit, 0)
+        }
+    }
+    let host: string = "127.0.0.1"
+    let sni: string = "sond.test"
+    let alpn: string = "http/1.1"
+    let now: string = "20270101000000"
+    let sess = tls_connect(tls_text(host), 55522, tls_text(sni), 9, tls_text(alpn), 8, roots, 1, tls_text(now))
+    assert_eq(tls_sess_ok(sess), 1)
+    let req: string = "GET / HTTP/1.1\r\n\r\n"
+    assert_eq(tls_write(sess, tls_text(req), req.len), req.len)
+    let want: string = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi"
+    let n = tls_read(sess, sbuf, 2100)
+    assert_eq(n, want.len)
+    for i in 0..n { assert_eq(tls_byte(sbuf, i), tls_byte(tls_text(want), i)) }
+    assert_eq(tls_read(sess, sbuf, 2100), 0)
+    assert_eq(tls_sess_alert(sess), 256)
+    tls_close(sess)
+    close_fd(sfd)
+    let st: i64[1]
+    unsafe { syscall(SYS_wait4, pid, st, 0, 0) }
+}
+
+// A server that answers a ServerHello this client cannot accept: `version` other than the
+// two it offered, or a cipher suite outside its offer. Both end with no session, before any
+// key material is derived from the answer.
+fn bad13_serve(sfd: i64, version: i64, suite: i64) -> i64 {
+    unsafe {
+        let pid = syscall(SYS_fork)
+        if pid != 0 { return pid }
+        let afd = accept_within(sfd, 10000)
+        if afd < 0 { syscall(SYS_exit, 2) }
+    }
+    let mut crec: u8[2100]
+    tls_read_record(fd_from_int(afd), crec, 2048)
+    let mut spriv: u8[256]
+    tls_random(spriv, 32)
+    let mut base9: u8[256]
+    tls_set(base9, 0, 9)
+    for i in 0..31 { tls_set(base9, 1 + i, 0) }
+    let mut spub: u8[256]
+    x25519(spriv, base9, spub)
+    let mut srand: u8[256]
+    tls_random(srand, 32)
+    let mut sh: u8[1024]
+    let shlen = tlssrv_build_sh_suite(srand, spub, sh, suite)
+    if version != 0x0304 {
+        // the supported_versions extension (43) names something else entirely
+        tls_set(sh, 48, (version >> 8) & 0xff)
+        tls_set(sh, 49, version & 0xff)
+    }
+    tls_send_plain_handshake(fd_from_int(afd), sh, shlen, sk_sealed)
+    close_fd(afd)
+    unsafe { syscall(SYS_exit, 0) }
+    0
+}
+
+fn bad13_connect(port: i64) -> *TlsSession {
+    let host: string = "127.0.0.1"
+    let sni: string = "sond.test"
+    let now: string = "20270101000000"
+    tls_connect(tls_text(host), port, tls_text(sni), 9, tls_text(NO_ALPN), 0, x509_list_new(), 0, tls_text(now))
+}
+
+test "a ServerHello for a version this client did not offer gives no session" {
+    let sport: i64[1]
+    let sfd = listen_loopback(0, 4, sport)
+    let pid = bad13_serve(sfd, 0x0305, 0x1303)
+    let sess = bad13_connect(sport[0])
+    if tls_sess_ok(sess) == 1 { tls_close(sess) }
+    assert_eq(tls_sess_ok(sess), 0)
+    close_fd(sfd)
+    let st: i64[1]
+    unsafe { syscall(SYS_wait4, pid, st, 0, 0) }
+}
+
+test "a ServerHello naming a suite this client did not offer gives no session" {
+    let sport: i64[1]
+    let sfd = listen_loopback(0, 4, sport)
+    let pid = bad13_serve(sfd, 0x0304, 0x1304)
+    let sess = bad13_connect(sport[0])
+    if tls_sess_ok(sess) == 1 { tls_close(sess) }
+    assert_eq(tls_sess_ok(sess), 0)
+    close_fd(sfd)
+    let st: i64[1]
+    unsafe { syscall(SYS_wait4, pid, st, 0, 0) }
+}
+
+
+// A HelloRetryRequest asking for a group the client never offered ends the handshake, as
+// does one that hangs up after the retry.
+fn bad_hrr_serve(sfd: i64, group: i64, hangup: i64) -> i64 {
+    unsafe {
+        let pid = syscall(SYS_fork)
+        if pid != 0 { return pid }
+        let afd = accept_within(sfd, 10000)
+        if afd < 0 { syscall(SYS_exit, 2) }
+        let mut crec: u8[2100]
+        tls_read_record(fd_from_int(afd), crec, 2048)
+        let mut srand: u8[256]
+        tls_random(srand, 32)
+        let mut hrr: u8[768]
+        let hrrlen = tlssrv_build_sh_hrr(srand, group, hrr)
+        tls_send_plain_handshake(fd_from_int(afd), hrr, hrrlen, sk_sealed)
+        if hangup == 1 { close_fd(afd); syscall(SYS_exit, 0) }
+        let mut crec2: u8[2100]
+        let crl2 = tls_read_record(fd_from_int(afd), crec2, 2048)
+        if crl2 <= 0 { close_fd(afd); syscall(SYS_exit, 0) }
+        let mut cpub256: u8[520]
+        if tls_ch_key_share(crec2, crl2, 0x0017, cpub256, 65) != 65 { close_fd(afd); syscall(SYS_exit, 0) }
+    }
+    let mut spriv256: u8[256]
+    tls_random(spriv256, 32)
+    let mut spub256: u8[520]
+    tls_p256_pubkey(spriv256, spub256)
+    let mut sh2: u8[1024]
+    let sh2len = tlssrv_build_sh_p256(srand, spub256, sh2)
+    tls_send_plain_handshake(fd_from_int(afd), sh2, sh2len, sk_sealed)
+    close_fd(afd)
+    unsafe { syscall(SYS_exit, 0) }
+    0
+}
+
+fn bad_hrr_connect(port: i64) -> *TlsSession {
+    let host: string = "127.0.0.1"
+    let sni: string = "sond.test"
+    let now: string = "20270101000000"
+    tls_connect(tls_text(host), port, tls_text(sni), 9, tls_text(NO_ALPN), 0, x509_list_new(), 0, tls_text(now))
+}
+
+test "a HelloRetryRequest for a group the client did not offer gives no session" {
+    tlssrv_setup()
+    let sport: i64[1]
+    let sfd = listen_loopback(0, 4, sport)
+    let pid = bad_hrr_serve(sfd, 0x001f, 0)
+    let sess = bad_hrr_connect(sport[0])
+    if tls_sess_ok(sess) == 1 { tls_close(sess) }
+    assert_eq(tls_sess_ok(sess), 0)
+    close_fd(sfd)
+    let st: i64[1]
+    unsafe { syscall(SYS_wait4, pid, st, 0, 0) }
+}
+
+test "a server that hangs up after the HelloRetryRequest gives no session" {
+    tlssrv_setup()
+    let sport: i64[1]
+    let sfd = listen_loopback(0, 4, sport)
+    let pid = bad_hrr_serve(sfd, 0x0017, 1)
+    let sess = bad_hrr_connect(sport[0])
+    if tls_sess_ok(sess) == 1 { tls_close(sess) }
+    assert_eq(tls_sess_ok(sess), 0)
+    close_fd(sfd)
+    let st: i64[1]
+    unsafe { syscall(SYS_wait4, pid, st, 0, 0) }
+}
+
+// The HRR reader itself: a message with the magic random but no key_share extension at all,
+// and a secp256r1 share that is not an uncompressed point.
+test "tls13: an HRR without a key share, and a P-256 share that is not a point, are refused" {
+    tlssrv_setup()
+    let mut msg: u8[1024]
+    let mut srand: u8[256]
+    tls_random(srand, 32)
+    tls_set(msg, 0, 2)
+    hs_put_u16(msg, 4, 0x0303)
+    let mut i = 0
+    for i < 32 { tls_set(msg, 6 + i, tlssrv_hrr_random[i]); i = i + 1 }
+    tls_set(msg, 38, 0)
+    hs_put_u16(msg, 39, 0x1303)
+    tls_set(msg, 41, 0)
+    hs_put_u16(msg, 42, 0)
+    hs_put_u24(msg, 1, 39)
+    assert_eq(tls13_hrr_group(msg), 0 - 1)
+    let mut fake: u8[520]
+    let mut j = 0
+    for j < 65 { tls_set(fake, j, 0x02); j = j + 1 }
+    let mut sbuf: u8[256]
+    assert_eq(tls13_shared_secret(0x0017, fake, sbuf, sbuf, sbuf), 0)
+}
+
+// The dual offer answered with 0x0303: session.snd dispatches to the TLS 1.2 client, and
+// the session that comes back carries data both ways over the 1.2 record layer.
+test "a handshake answered with TLS 1.2 dispatches to the 1.2 client and works" {
+    let certlen = tlssrv_setup()
+    let roots = x509_list_new()
+    x509_list_add(roots, tlssrv_cert(), certlen)
+    let sfd = sock(AF_INET, SOCK_STREAM, 0)
+    set_reuseaddr(sfd)
+    let sa: i64[2]
+    sockaddr_in_build(sa, 0x7f000001, 55526)
+    bind_sock(sfd, sa, 16)
+    listen_sock(sfd, 4)
+    unsafe { let pid = syscall(SYS_fork) }
+    if pid == 0 {
+        let afd = accept_sock(sfd, 0, 0)
+        unsafe {
+            if afd < 0 { syscall(SYS_exit, 2) }
+            tlssrv12_serve(afd, certlen)
+            syscall(SYS_exit, 0)
+        }
+    }
+    let host: string = "127.0.0.1"
+    let sni: string = "sond.test"
+    let alpn: string = "http/1.1"
+    let now: string = "20270101000000"
+    let sess = tls_connect(tls_text(host), 55526, tls_text(sni), 9, tls_text(alpn), 8, roots, 1, tls_text(now))
+    assert_eq(tls_sess_ok(sess), 1)
+    let req: string = "GET / HTTP/1.1\r\n\r\n"
+    assert_eq(tls_write(sess, tls_text(req), req.len), req.len)
+    let want: string = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi"
+    let n = tls_read(sess, sbuf, 2100)
+    assert_eq(n, want.len)
+    for i in 0..n { assert_eq(tls_byte(sbuf, i), tls_byte(tls_text(want), i)) }
+    assert_eq(tls_read(sess, sbuf, 2100), 0)
+    assert_eq(tls_sess_alert(sess), 256)
+    tls_close(sess)
+    close_fd(sfd)
+    let st: i64[1]
+    unsafe { syscall(SYS_wait4, pid, st, 0, 0) }
+}
+
+test "a write that claims more bytes than the buffer holds is refused" {
+    make_keys()
+    unsafe { assert(syscall(SYS_pipe, fds) >= 0) }
+    let w = fake_writer(pipe_w())
+    let mut small: u8[16]
+    assert_eq(tls_write(w, small, 40), 0 - 1)
+    close_fd(pipe_r())
+    close_fd(pipe_w())
+}
+
+test "a TLS 1.3 read skips a record that is not application data and reads the next one" {
+    make_keys()
+    unsafe { assert(syscall(SYS_pipe, fds) >= 0) }
+    for i in 0..40 { tls_set(sk_plain, i, 0x61) }
+    let s = fake_session(pipe_r())
+    // the first record goes out with a handshake type on its header: it is not opened at all
+    // (so the sequence does not move) and the next, sealed under sequence 0, is the one read
+    let sl = tls_seal(sk_key, sk_iv, 0, 23, sk_plain, 40, sk_sealed)
+    assert(sl > 0)
+    tls_set(sk_sealed, 0, 22)
+    tls_send_all(fd_from_int(pipe_w()), sk_sealed, sl)
+    assert(send_record(0, 23, 40) > 0)
+    assert_eq(tls_read(s, sbuf, 2048), 40)
+    assert_eq(s.sseq, 1)
+    close_fd(pipe_r())
+    close_fd(pipe_w())
+}
+
+test "a TLS 1.2 read refuses a record whose header type is none of alert, handshake or data" {
+    make_keys()
+    unsafe { assert(syscall(SYS_pipe, fds) >= 0) }
+    for i in 0..40 { tls_set(sk_plain, i, 0x61) }
+    let s = tls_sess_new(fd_from_int(pipe_r()), 1, 0xC02F)
+    let sl = tls_seal(sk_key, sk_iv, 0, 23, sk_plain, 40, sk_sealed)
+    tls_set(sk_sealed, 0, 99)
+    tls_send_all(fd_from_int(pipe_w()), sk_sealed, sl)
+    assert_eq(tls_read(s, sbuf, 2048), 0 - 1)
+    close_fd(pipe_r())
+    close_fd(pipe_w())
+}
+
+// A loopback server answering with `group` (tlssrv_group) on `port`, and a client that offers
+// `cgroup` alone over a socket it connected itself. Returns the session; the server's pid and
+// listening socket go to both[0] and both[1].
+fn kx_connect(port: i64, group: i64, cgroup: i64, certlen: i64, both: i64[2]) -> *TlsSession {
+    let roots = x509_list_new()
+    x509_list_add(roots, tlssrv_cert(), certlen)
+    let sfd = sock(AF_INET, SOCK_STREAM, 0)
+    set_reuseaddr(sfd)
+    let sa: i64[2]
+    sockaddr_in_build(sa, 0x7f000001, port)
+    bind_sock(sfd, sa, 16)
+    listen_sock(sfd, 4)
+    tlssrv_group = group
+    unsafe { let pid = syscall(SYS_fork) }
+    if pid == 0 {
+        let afd = accept_sock(sfd, 0, 0)
+        unsafe {
+            if afd < 0 { syscall(SYS_exit, 2) }
+            let resp: string = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\npq"
+            let rb: u8[] = tls_text(resp)
+            tlssrv_serve_http_suite(afd, certlen, rb, rb.len, 0, 0x1303)
+            close_fd(afd)
+            syscall(SYS_exit, 0)
+        }
+    }
+    tlssrv_group = 0x001d
+    both[0] = pid
+    both[1] = sfd
+    let fd = sock(AF_INET, SOCK_STREAM, 0)
+    let ca: i64[2]
+    sockaddr_in_build(ca, 0x7f000001, port)
+    assert(connect_sock(fd, ca, 16) >= 0)
+    let sni: string = "sond.test"
+    let alpn: string = "http/1.1"
+    let now: string = "20270101000000"
+    tls_connect_fd_group(fd_from_int(fd), cgroup, tls_text(sni), 9, tls_text(alpn), 8, roots, 1, tls_text(now))
+}
+
+fn kx_reap(both: i64[2]) {
+    close_fd(both[1])
+    let st: i64[1]
+    unsafe { syscall(SYS_wait4, both[0], st, 0, 0) }
+}
+
+// The post-quantum hybrid end to end: the ClientHello offers X25519MLKEM768 alone, the server
+// answers with the ML-KEM ciphertext and its x25519 key, and both sides key the session from
+// the 64-byte hybrid secret: traffic flows only if they derived the same one.
+test "a handshake over X25519MLKEM768 alone yields a session that carries data both ways" {
+    let certlen = tlssrv_setup()
+    let both: i64[2]
+    let sess = kx_connect(55531, TLS_GROUP_X25519MLKEM768, TLS_GROUP_X25519MLKEM768, certlen, both)
+    assert_eq(tls_sess_ok(sess), 1)
+    let req: string = "GET / HTTP/1.1\r\n\r\n"
+    assert_eq(tls_write(sess, tls_text(req), req.len), req.len)
+    let want: string = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\npq"
+    let n = tls_read(sess, sbuf, 2100)
+    assert_eq(n, want.len)
+    for i in 0..n { assert_eq(tls_byte(sbuf, i), tls_byte(tls_text(want), i)) }
+    tls_close(sess)
+    kx_reap(both)
+}
+
+test "a client that offers X25519MLKEM768 alone gets no session from a server that only speaks x25519" {
+    let certlen = tlssrv_setup()
+    let both: i64[2]
+    let sess = kx_connect(55532, TLS_GROUP_X25519, TLS_GROUP_X25519MLKEM768, certlen, both)
+    assert_eq(tls_sess_ok(sess), 0)
+    kx_reap(both)
+}
+
+test "the one-group connect still speaks x25519 when that is the group asked for" {
+    let certlen = tlssrv_setup()
+    let both: i64[2]
+    let sess = kx_connect(55533, TLS_GROUP_X25519, TLS_GROUP_X25519, certlen, both)
+    assert_eq(tls_sess_ok(sess), 1)
+    tls_close(sess)
+    kx_reap(both)
+}
+
+test "the one-group connect refuses a group it has no key exchange for, and closes the socket" {
+    let fd = sock(AF_INET, SOCK_STREAM, 0)
+    let roots = x509_list_new()
+    let now: string = "20270101000000"
+    assert_eq(tls_sess_ok(tls_connect_fd_group(fd_from_int(fd), 0x0017, tls_text("sond.test"), 9, tls_text(NO_ALPN), 0, roots, 0, tls_text(now))), 0)
+    assert_eq(close_fd(fd), 0 - 9)            // EBADF: it was already closed
+}
+
+fn bad13_connect_group(port: i64, group: i64) -> *TlsSession {
+    let fd = sock(AF_INET, SOCK_STREAM, 0)
+    let sa: i64[2]
+    sockaddr_in_build(sa, 0x7f000001, port)
+    assert(connect_sock(fd, sa, 16) >= 0)
+    let now: string = "20270101000000"
+    tls_connect_fd_group(fd_from_int(fd), group, tls_text("sond.test"), 9, tls_text(NO_ALPN), 0, x509_list_new(), 0, tls_text(now))
+}
+
+// One bad ServerHello against the one-group client: no session.
+fn bad13_group_refused(version: i64, suite: i64, group: i64) {
+    let sport: i64[1]
+    let sfd = listen_loopback(0, 4, sport)
+    let pid = bad13_serve(sfd, version, suite)
+    let sess = bad13_connect_group(sport[0], group)
+    if tls_sess_ok(sess) == 1 { tls_close(sess) }
+    assert_eq(tls_sess_ok(sess), 0)
+    close_fd(sfd)
+    let st: i64[1]
+    unsafe { syscall(SYS_wait4, pid, st, 0, 0) }
+}
+
+// The downgrade the one-group offer exists to stop: a server that answers the hybrid offer with
+// a plain x25519 share is refused, never accepted as a weaker but working connection.
+test "a server that answers X25519MLKEM768 with an x25519 share gives no session" {
+    bad13_group_refused(0x0304, 0x1303, TLS_GROUP_X25519MLKEM768)
+}
+
+test "the one-group connect refuses a version or a suite its hello did not offer" {
+    bad13_group_refused(0x0305, 0x1303, TLS_GROUP_X25519)
+    bad13_group_refused(0x0304, 0x1301, TLS_GROUP_X25519)
+}

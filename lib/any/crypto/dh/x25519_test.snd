@@ -1,0 +1,974 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Tests for x25519.snd against RFC 7748 §5.2 and §6.1 official test vectors.
+//   sond test lib/any/crypto/dh/x25519_test.snd
+
+unsafe
+
+include "any/crypto/dh/x25519.snd"
+include "x86_64/linux/bytes.snd"
+include "x86_64/linux/testing.snd"
+
+let SYS_clock_gettime_x25 = 228
+// The budget test measures the CPU time this thread spent, not wall time: on a loaded host the
+// wall clock also counts the time the scheduler gave to other processes, and the budget failed
+// for that reason alone with five busy loops sharing the CPU.
+let CLOCK_THREAD_CPUTIME_ID_x25 = 3
+
+fn x25_now_us() -> i64 {
+    let ts: i64[2]
+    unsafe { syscall(SYS_clock_gettime_x25, CLOCK_THREAD_CPUTIME_ID_x25, ts) }
+    ts[0] * 1000000 + ts[1] / 1000
+}
+
+// Compare two 32-byte arrays at addresses a and b.
+fn bytes32_eq(a: u8[32], b: u8[32]) -> i64 {
+    let mut i = 0
+    for i < 32 { if a[i] != b[i] { return 0 }; i = i + 1 }
+    1
+}
+
+// Module-level tables for test vector input data.
+// Each test block populates one of these from its hex values,
+// then calls x25519 and compares.
+
+// Scalar vector 1: a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4
+let mut tv1_scalar: u8[32]
+// u vector 1: e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c
+let mut tv1_u: u8[32]
+// expected output 1: c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552
+let mut tv1_exp: u8[32]
+
+// Scalar vector 2: 4b66e9d4d1b4673c5ad22691957d6af5c11b6421e0ea01d42ca4169e7918ba0d
+let mut tv2_scalar: u8[32]
+// u vector 2: e5210f12786811d3f4b7959d0538ae2c31dbe7106fc03c3efc4cd549c715a493
+let mut tv2_u: u8[32]
+// expected output 2: 95cbde9476e8907d7aade45cb4b873f88b595a68799fa152e6f8f7647aac7957
+let mut tv2_exp: u8[32]
+
+// Base point u=9: 09 00 00...00
+let mut base9: u8[32]
+
+// Expected 1-iteration output: 422c8e7a6227d7bca1350b3e2bb7279f7897b87bb6854b783c60e80311ae3079
+let mut iter1_exp: u8[32]
+
+// Alice priv: 77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a
+let mut alice_priv: u8[32]
+// Alice pub:  8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a
+let mut alice_pub: u8[32]
+// Bob priv:   5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb
+let mut bob_priv: u8[32]
+// Bob pub:    de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f
+let mut bob_pub: u8[32]
+// Shared:     4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742
+let mut shared_exp: u8[32]
+
+// ── RFC 7748 §5.2 Test Vector 1 ──
+
+test "x25519: RFC 7748 §5.2 vector 1" {
+    let mut i = 0
+    for i < 32 { tv1_scalar[i] = 0; i = i + 1 }
+    tv1_scalar[0] = 0xa5
+    tv1_scalar[1] = 0x46
+    tv1_scalar[2] = 0xe3
+    tv1_scalar[3] = 0x6b
+    tv1_scalar[4] = 0xf0
+    tv1_scalar[5] = 0x52
+    tv1_scalar[6] = 0x7c
+    tv1_scalar[7] = 0x9d
+    tv1_scalar[8] = 0x3b
+    tv1_scalar[9] = 0x16
+    tv1_scalar[10] = 0x15
+    tv1_scalar[11] = 0x4b
+    tv1_scalar[12] = 0x82
+    tv1_scalar[13] = 0x46
+    tv1_scalar[14] = 0x5e
+    tv1_scalar[15] = 0xdd
+    tv1_scalar[16] = 0x62
+    tv1_scalar[17] = 0x14
+    tv1_scalar[18] = 0x4c
+    tv1_scalar[19] = 0x0a
+    tv1_scalar[20] = 0xc1
+    tv1_scalar[21] = 0xfc
+    tv1_scalar[22] = 0x5a
+    tv1_scalar[23] = 0x18
+    tv1_scalar[24] = 0x50
+    tv1_scalar[25] = 0x6a
+    tv1_scalar[26] = 0x22
+    tv1_scalar[27] = 0x44
+    tv1_scalar[28] = 0xba
+    tv1_scalar[29] = 0x44
+    tv1_scalar[30] = 0x9a
+    tv1_scalar[31] = 0xc4
+
+    i = 0
+    for i < 32 { tv1_u[i] = 0; i = i + 1 }
+    tv1_u[0] = 0xe6
+    tv1_u[1] = 0xdb
+    tv1_u[2] = 0x68
+    tv1_u[3] = 0x67
+    tv1_u[4] = 0x58
+    tv1_u[5] = 0x30
+    tv1_u[6] = 0x30
+    tv1_u[7] = 0xdb
+    tv1_u[8] = 0x35
+    tv1_u[9] = 0x94
+    tv1_u[10] = 0xc1
+    tv1_u[11] = 0xa4
+    tv1_u[12] = 0x24
+    tv1_u[13] = 0xb1
+    tv1_u[14] = 0x5f
+    tv1_u[15] = 0x7c
+    tv1_u[16] = 0x72
+    tv1_u[17] = 0x66
+    tv1_u[18] = 0x24
+    tv1_u[19] = 0xec
+    tv1_u[20] = 0x26
+    tv1_u[21] = 0xb3
+    tv1_u[22] = 0x35
+    tv1_u[23] = 0x3b
+    tv1_u[24] = 0x10
+    tv1_u[25] = 0xa9
+    tv1_u[26] = 0x03
+    tv1_u[27] = 0xa6
+    tv1_u[28] = 0xd0
+    tv1_u[29] = 0xab
+    tv1_u[30] = 0x1c
+    tv1_u[31] = 0x4c
+
+    i = 0
+    for i < 32 { tv1_exp[i] = 0; i = i + 1 }
+    tv1_exp[0] = 0xc3
+    tv1_exp[1] = 0xda
+    tv1_exp[2] = 0x55
+    tv1_exp[3] = 0x37
+    tv1_exp[4] = 0x9d
+    tv1_exp[5] = 0xe9
+    tv1_exp[6] = 0xc6
+    tv1_exp[7] = 0x90
+    tv1_exp[8] = 0x8e
+    tv1_exp[9] = 0x94
+    tv1_exp[10] = 0xea
+    tv1_exp[11] = 0x4d
+    tv1_exp[12] = 0xf2
+    tv1_exp[13] = 0x8d
+    tv1_exp[14] = 0x08
+    tv1_exp[15] = 0x4f
+    tv1_exp[16] = 0x32
+    tv1_exp[17] = 0xec
+    tv1_exp[18] = 0xcf
+    tv1_exp[19] = 0x03
+    tv1_exp[20] = 0x49
+    tv1_exp[21] = 0x1c
+    tv1_exp[22] = 0x71
+    tv1_exp[23] = 0xf7
+    tv1_exp[24] = 0x54
+    tv1_exp[25] = 0xb4
+    tv1_exp[26] = 0x07
+    tv1_exp[27] = 0x55
+    tv1_exp[28] = 0x77
+    tv1_exp[29] = 0xa2
+    tv1_exp[30] = 0x85
+    tv1_exp[31] = 0x52
+
+    let out: u8[32]
+    x25519(tv1_scalar, tv1_u, out)
+    assert_eq(bytes32_eq(out, tv1_exp), 1)
+}
+
+// ── RFC 7748 §5.2 Test Vector 2 ──
+
+test "x25519: RFC 7748 §5.2 vector 2" {
+    let mut i = 0
+    for i < 32 { tv2_scalar[i] = 0; i = i + 1 }
+    tv2_scalar[0] = 0x4b
+    tv2_scalar[1] = 0x66
+    tv2_scalar[2] = 0xe9
+    tv2_scalar[3] = 0xd4
+    tv2_scalar[4] = 0xd1
+    tv2_scalar[5] = 0xb4
+    tv2_scalar[6] = 0x67
+    tv2_scalar[7] = 0x3c
+    tv2_scalar[8] = 0x5a
+    tv2_scalar[9] = 0xd2
+    tv2_scalar[10] = 0x26
+    tv2_scalar[11] = 0x91
+    tv2_scalar[12] = 0x95
+    tv2_scalar[13] = 0x7d
+    tv2_scalar[14] = 0x6a
+    tv2_scalar[15] = 0xf5
+    tv2_scalar[16] = 0xc1
+    tv2_scalar[17] = 0x1b
+    tv2_scalar[18] = 0x64
+    tv2_scalar[19] = 0x21
+    tv2_scalar[20] = 0xe0
+    tv2_scalar[21] = 0xea
+    tv2_scalar[22] = 0x01
+    tv2_scalar[23] = 0xd4
+    tv2_scalar[24] = 0x2c
+    tv2_scalar[25] = 0xa4
+    tv2_scalar[26] = 0x16
+    tv2_scalar[27] = 0x9e
+    tv2_scalar[28] = 0x79
+    tv2_scalar[29] = 0x18
+    tv2_scalar[30] = 0xba
+    tv2_scalar[31] = 0x0d
+
+    i = 0
+    for i < 32 { tv2_u[i] = 0; i = i + 1 }
+    tv2_u[0] = 0xe5
+    tv2_u[1] = 0x21
+    tv2_u[2] = 0x0f
+    tv2_u[3] = 0x12
+    tv2_u[4] = 0x78
+    tv2_u[5] = 0x68
+    tv2_u[6] = 0x11
+    tv2_u[7] = 0xd3
+    tv2_u[8] = 0xf4
+    tv2_u[9] = 0xb7
+    tv2_u[10] = 0x95
+    tv2_u[11] = 0x9d
+    tv2_u[12] = 0x05
+    tv2_u[13] = 0x38
+    tv2_u[14] = 0xae
+    tv2_u[15] = 0x2c
+    tv2_u[16] = 0x31
+    tv2_u[17] = 0xdb
+    tv2_u[18] = 0xe7
+    tv2_u[19] = 0x10
+    tv2_u[20] = 0x6f
+    tv2_u[21] = 0xc0
+    tv2_u[22] = 0x3c
+    tv2_u[23] = 0x3e
+    tv2_u[24] = 0xfc
+    tv2_u[25] = 0x4c
+    tv2_u[26] = 0xd5
+    tv2_u[27] = 0x49
+    tv2_u[28] = 0xc7
+    tv2_u[29] = 0x15
+    tv2_u[30] = 0xa4
+    tv2_u[31] = 0x93
+
+    i = 0
+    for i < 32 { tv2_exp[i] = 0; i = i + 1 }
+    tv2_exp[0] = 0x95
+    tv2_exp[1] = 0xcb
+    tv2_exp[2] = 0xde
+    tv2_exp[3] = 0x94
+    tv2_exp[4] = 0x76
+    tv2_exp[5] = 0xe8
+    tv2_exp[6] = 0x90
+    tv2_exp[7] = 0x7d
+    tv2_exp[8] = 0x7a
+    tv2_exp[9] = 0xad
+    tv2_exp[10] = 0xe4
+    tv2_exp[11] = 0x5c
+    tv2_exp[12] = 0xb4
+    tv2_exp[13] = 0xb8
+    tv2_exp[14] = 0x73
+    tv2_exp[15] = 0xf8
+    tv2_exp[16] = 0x8b
+    tv2_exp[17] = 0x59
+    tv2_exp[18] = 0x5a
+    tv2_exp[19] = 0x68
+    tv2_exp[20] = 0x79
+    tv2_exp[21] = 0x9f
+    tv2_exp[22] = 0xa1
+    tv2_exp[23] = 0x52
+    tv2_exp[24] = 0xe6
+    tv2_exp[25] = 0xf8
+    tv2_exp[26] = 0xf7
+    tv2_exp[27] = 0x64
+    tv2_exp[28] = 0x7a
+    tv2_exp[29] = 0xac
+    tv2_exp[30] = 0x79
+    tv2_exp[31] = 0x57
+
+    let out: u8[32]
+    x25519(tv2_scalar, tv2_u, out)
+    assert_eq(bytes32_eq(out, tv2_exp), 1)
+}
+
+// ── RFC 7748 §5.2 Iteration (1 iteration) ──
+
+test "x25519: RFC 7748 §5.2 1 iteration" {
+    base9[0] = 9
+    let mut i = 1
+    for i < 32 { base9[i] = 0; i = i + 1 }
+
+    i = 0
+    for i < 32 { iter1_exp[i] = 0; i = i + 1 }
+    iter1_exp[0] = 0x42
+    iter1_exp[1] = 0x2c
+    iter1_exp[2] = 0x8e
+    iter1_exp[3] = 0x7a
+    iter1_exp[4] = 0x62
+    iter1_exp[5] = 0x27
+    iter1_exp[6] = 0xd7
+    iter1_exp[7] = 0xbc
+    iter1_exp[8] = 0xa1
+    iter1_exp[9] = 0x35
+    iter1_exp[10] = 0x0b
+    iter1_exp[11] = 0x3e
+    iter1_exp[12] = 0x2b
+    iter1_exp[13] = 0xb7
+    iter1_exp[14] = 0x27
+    iter1_exp[15] = 0x9f
+    iter1_exp[16] = 0x78
+    iter1_exp[17] = 0x97
+    iter1_exp[18] = 0xb8
+    iter1_exp[19] = 0x7b
+    iter1_exp[20] = 0xb6
+    iter1_exp[21] = 0x85
+    iter1_exp[22] = 0x4b
+    iter1_exp[23] = 0x78
+    iter1_exp[24] = 0x3c
+    iter1_exp[25] = 0x60
+    iter1_exp[26] = 0xe8
+    iter1_exp[27] = 0x03
+    iter1_exp[28] = 0x11
+    iter1_exp[29] = 0xae
+    iter1_exp[30] = 0x30
+    iter1_exp[31] = 0x79
+
+    let out: u8[32]
+    x25519(base9, base9, out)
+    assert_eq(bytes32_eq(out, iter1_exp), 1)
+}
+
+// ── RFC 7748 §6.1 ECDH vectors ──
+
+test "x25519: RFC 7748 §6.1 Alice public key" {
+    let mut i = 0
+    for i < 32 { alice_priv[i] = 0; i = i + 1 }
+    alice_priv[0] = 0x77
+    alice_priv[1] = 0x07
+    alice_priv[2] = 0x6d
+    alice_priv[3] = 0x0a
+    alice_priv[4] = 0x73
+    alice_priv[5] = 0x18
+    alice_priv[6] = 0xa5
+    alice_priv[7] = 0x7d
+    alice_priv[8] = 0x3c
+    alice_priv[9] = 0x16
+    alice_priv[10] = 0xc1
+    alice_priv[11] = 0x72
+    alice_priv[12] = 0x51
+    alice_priv[13] = 0xb2
+    alice_priv[14] = 0x66
+    alice_priv[15] = 0x45
+    alice_priv[16] = 0xdf
+    alice_priv[17] = 0x4c
+    alice_priv[18] = 0x2f
+    alice_priv[19] = 0x87
+    alice_priv[20] = 0xeb
+    alice_priv[21] = 0xc0
+    alice_priv[22] = 0x99
+    alice_priv[23] = 0x2a
+    alice_priv[24] = 0xb1
+    alice_priv[25] = 0x77
+    alice_priv[26] = 0xfb
+    alice_priv[27] = 0xa5
+    alice_priv[28] = 0x1d
+    alice_priv[29] = 0xb9
+    alice_priv[30] = 0x2c
+    alice_priv[31] = 0x2a
+
+    i = 0
+    for i < 32 { alice_pub[i] = 0; i = i + 1 }
+    alice_pub[0] = 0x85
+    alice_pub[1] = 0x20
+    alice_pub[2] = 0xf0
+    alice_pub[3] = 0x09
+    alice_pub[4] = 0x89
+    alice_pub[5] = 0x30
+    alice_pub[6] = 0xa7
+    alice_pub[7] = 0x54
+    alice_pub[8] = 0x74
+    alice_pub[9] = 0x8b
+    alice_pub[10] = 0x7d
+    alice_pub[11] = 0xdc
+    alice_pub[12] = 0xb4
+    alice_pub[13] = 0x3e
+    alice_pub[14] = 0xf7
+    alice_pub[15] = 0x5a
+    alice_pub[16] = 0x0d
+    alice_pub[17] = 0xbf
+    alice_pub[18] = 0x3a
+    alice_pub[19] = 0x0d
+    alice_pub[20] = 0x26
+    alice_pub[21] = 0x38
+    alice_pub[22] = 0x1a
+    alice_pub[23] = 0xf4
+    alice_pub[24] = 0xeb
+    alice_pub[25] = 0xa4
+    alice_pub[26] = 0xa9
+    alice_pub[27] = 0x8e
+    alice_pub[28] = 0xaa
+    alice_pub[29] = 0x9b
+    alice_pub[30] = 0x4e
+    alice_pub[31] = 0x6a
+
+    let out: u8[32]
+    let base: u8[32]
+    base[0] = 9
+    i = 1
+    for i < 32 { base[i] = 0; i = i + 1 }
+    x25519(alice_priv, base, out)
+    assert_eq(bytes32_eq(out, alice_pub), 1)
+}
+
+test "x25519: RFC 7748 §6.1 Bob public key" {
+    let mut i = 0
+    for i < 32 { bob_priv[i] = 0; i = i + 1 }
+    bob_priv[0] = 0x5d
+    bob_priv[1] = 0xab
+    bob_priv[2] = 0x08
+    bob_priv[3] = 0x7e
+    bob_priv[4] = 0x62
+    bob_priv[5] = 0x4a
+    bob_priv[6] = 0x8a
+    bob_priv[7] = 0x4b
+    bob_priv[8] = 0x79
+    bob_priv[9] = 0xe1
+    bob_priv[10] = 0x7f
+    bob_priv[11] = 0x8b
+    bob_priv[12] = 0x83
+    bob_priv[13] = 0x80
+    bob_priv[14] = 0x0e
+    bob_priv[15] = 0xe6
+    bob_priv[16] = 0x6f
+    bob_priv[17] = 0x3b
+    bob_priv[18] = 0xb1
+    bob_priv[19] = 0x29
+    bob_priv[20] = 0x26
+    bob_priv[21] = 0x18
+    bob_priv[22] = 0xb6
+    bob_priv[23] = 0xfd
+    bob_priv[24] = 0x1c
+    bob_priv[25] = 0x2f
+    bob_priv[26] = 0x8b
+    bob_priv[27] = 0x27
+    bob_priv[28] = 0xff
+    bob_priv[29] = 0x88
+    bob_priv[30] = 0xe0
+    bob_priv[31] = 0xeb
+
+    i = 0
+    for i < 32 { bob_pub[i] = 0; i = i + 1 }
+    bob_pub[0] = 0xde
+    bob_pub[1] = 0x9e
+    bob_pub[2] = 0xdb
+    bob_pub[3] = 0x7d
+    bob_pub[4] = 0x7b
+    bob_pub[5] = 0x7d
+    bob_pub[6] = 0xc1
+    bob_pub[7] = 0xb4
+    bob_pub[8] = 0xd3
+    bob_pub[9] = 0x5b
+    bob_pub[10] = 0x61
+    bob_pub[11] = 0xc2
+    bob_pub[12] = 0xec
+    bob_pub[13] = 0xe4
+    bob_pub[14] = 0x35
+    bob_pub[15] = 0x37
+    bob_pub[16] = 0x3f
+    bob_pub[17] = 0x83
+    bob_pub[18] = 0x43
+    bob_pub[19] = 0xc8
+    bob_pub[20] = 0x5b
+    bob_pub[21] = 0x78
+    bob_pub[22] = 0x67
+    bob_pub[23] = 0x4d
+    bob_pub[24] = 0xad
+    bob_pub[25] = 0xfc
+    bob_pub[26] = 0x7e
+    bob_pub[27] = 0x14
+    bob_pub[28] = 0x6f
+    bob_pub[29] = 0x88
+    bob_pub[30] = 0x2b
+    bob_pub[31] = 0x4f
+
+    let out: u8[32]
+    let base: u8[32]
+    base[0] = 9
+    i = 1
+    for i < 32 { base[i] = 0; i = i + 1 }
+    x25519(bob_priv, base, out)
+    assert_eq(bytes32_eq(out, bob_pub), 1)
+}
+
+test "x25519: RFC 7748 §6.1 shared secret" {
+    let mut i = 0
+    for i < 32 { shared_exp[i] = 0; i = i + 1 }
+    shared_exp[0] = 0x4a
+    shared_exp[1] = 0x5d
+    shared_exp[2] = 0x9d
+    shared_exp[3] = 0x5b
+    shared_exp[4] = 0xa4
+    shared_exp[5] = 0xce
+    shared_exp[6] = 0x2d
+    shared_exp[7] = 0xe1
+    shared_exp[8] = 0x72
+    shared_exp[9] = 0x8e
+    shared_exp[10] = 0x3b
+    shared_exp[11] = 0xf4
+    shared_exp[12] = 0x80
+    shared_exp[13] = 0x35
+    shared_exp[14] = 0x0f
+    shared_exp[15] = 0x25
+    shared_exp[16] = 0xe0
+    shared_exp[17] = 0x7e
+    shared_exp[18] = 0x21
+    shared_exp[19] = 0xc9
+    shared_exp[20] = 0x47
+    shared_exp[21] = 0xd1
+    shared_exp[22] = 0x9e
+    shared_exp[23] = 0x33
+    shared_exp[24] = 0x76
+    shared_exp[25] = 0xf0
+    shared_exp[26] = 0x9b
+    shared_exp[27] = 0x3c
+    shared_exp[28] = 0x1e
+    shared_exp[29] = 0x16
+    shared_exp[30] = 0x17
+    shared_exp[31] = 0x42
+
+    // Each test runs in its own fork, so this test must set alice_priv and bob_pub
+    // itself: the writes from the public-key tests happened in other forks.
+    alice_priv[0] = 0x77
+    alice_priv[1] = 0x07
+    alice_priv[2] = 0x6d
+    alice_priv[3] = 0x0a
+    alice_priv[4] = 0x73
+    alice_priv[5] = 0x18
+    alice_priv[6] = 0xa5
+    alice_priv[7] = 0x7d
+    alice_priv[8] = 0x3c
+    alice_priv[9] = 0x16
+    alice_priv[10] = 0xc1
+    alice_priv[11] = 0x72
+    alice_priv[12] = 0x51
+    alice_priv[13] = 0xb2
+    alice_priv[14] = 0x66
+    alice_priv[15] = 0x45
+    alice_priv[16] = 0xdf
+    alice_priv[17] = 0x4c
+    alice_priv[18] = 0x2f
+    alice_priv[19] = 0x87
+    alice_priv[20] = 0xeb
+    alice_priv[21] = 0xc0
+    alice_priv[22] = 0x99
+    alice_priv[23] = 0x2a
+    alice_priv[24] = 0xb1
+    alice_priv[25] = 0x77
+    alice_priv[26] = 0xfb
+    alice_priv[27] = 0xa5
+    alice_priv[28] = 0x1d
+    alice_priv[29] = 0xb9
+    alice_priv[30] = 0x2c
+    alice_priv[31] = 0x2a
+
+    bob_pub[0] = 0xde
+    bob_pub[1] = 0x9e
+    bob_pub[2] = 0xdb
+    bob_pub[3] = 0x7d
+    bob_pub[4] = 0x7b
+    bob_pub[5] = 0x7d
+    bob_pub[6] = 0xc1
+    bob_pub[7] = 0xb4
+    bob_pub[8] = 0xd3
+    bob_pub[9] = 0x5b
+    bob_pub[10] = 0x61
+    bob_pub[11] = 0xc2
+    bob_pub[12] = 0xec
+    bob_pub[13] = 0xe4
+    bob_pub[14] = 0x35
+    bob_pub[15] = 0x37
+    bob_pub[16] = 0x3f
+    bob_pub[17] = 0x83
+    bob_pub[18] = 0x43
+    bob_pub[19] = 0xc8
+    bob_pub[20] = 0x5b
+    bob_pub[21] = 0x78
+    bob_pub[22] = 0x67
+    bob_pub[23] = 0x4d
+    bob_pub[24] = 0xad
+    bob_pub[25] = 0xfc
+    bob_pub[26] = 0x7e
+    bob_pub[27] = 0x14
+    bob_pub[28] = 0x6f
+    bob_pub[29] = 0x88
+    bob_pub[30] = 0x2b
+    bob_pub[31] = 0x4f
+
+    let out: u8[32]
+    x25519(alice_priv, bob_pub, out)
+    assert_eq(bytes32_eq(out, shared_exp), 1)
+}
+
+// ── Field operation tests ──
+//
+// These assert algebraic properties, checked through the byte boundary, rather
+// than tables of expected limbs: a limb table pins the internal representation,
+// not the arithmetic, and fails on a layout change even when every value is
+// correct. Properties say what the field is supposed to do and stay valid across
+// representations.
+
+// Build a field element holding a small non-negative integer.
+fn fe_from_small(h: i64[] where h.len >= 10, v: i64) {
+    let s: i64[32]
+    let mut i = 0
+    for i < 32 { s[i] = 0; i = i + 1 }
+    let mut x = v
+    i = 0
+    for i < 8 { s[i] = x & 0xFF; x = x >>> 8; i = i + 1 }
+    x25_fe_frombytes(h, s[0:32])
+}
+
+// True when the element equals the small integer v.
+fn fe_is_small(h: i64[] where h.len >= 10, v: i64) -> i64 {
+    let got: i64[32]
+    let want: i64[32]
+    let t: i64[10]
+    x25_fe_copy(t[0:10], h)
+    x25_fe_tobytes(got[0:32], t[0:10])
+    let mut i = 0
+    for i < 32 { want[i] = 0; i = i + 1 }
+    let mut x = v
+    i = 0
+    for i < 8 { want[i] = x & 0xFF; x = x >>> 8; i = i + 1 }
+    i = 0
+    for i < 32 { if got[i] != want[i] { return 0 }; i = i + 1 }
+    1
+}
+
+test "x25519: fe_add adds" {
+    let a: i64[10]
+    let b: i64[10]
+    let r: i64[10]
+    fe_from_small(a[0:10], 1234567)
+    fe_from_small(b[0:10], 7654321)
+    x25_fe_add(r[0:10], a[0:10], b[0:10])
+    assert_eq(fe_is_small(r[0:10], 8888888), 1)
+}
+
+test "x25519: fe_sub subtracts" {
+    let a: i64[10]
+    let b: i64[10]
+    let r: i64[10]
+    fe_from_small(a[0:10], 7654321)
+    fe_from_small(b[0:10], 1234567)
+    x25_fe_sub(r[0:10], a[0:10], b[0:10])
+    assert_eq(fe_is_small(r[0:10], 6419754), 1)
+}
+
+// Underflow has to wrap to p - 1, not to a negative limb pattern. This is the
+// case that the add-2p-then-carry strategy in fe_sub exists to handle.
+test "x25519: fe_sub wraps below zero" {
+    let a: i64[10]
+    let b: i64[10]
+    let r: i64[10]
+    let one: i64[10]
+    let back: i64[10]
+    x25_fe_zero(a[0:10])
+    x25_fe_one(b[0:10])
+    x25_fe_sub(r[0:10], a[0:10], b[0:10])            // 0 - 1 = p - 1
+    x25_fe_one(one[0:10])
+    x25_fe_add(back[0:10], r[0:10], one[0:10])       // (p - 1) + 1 = 0
+    assert_eq(fe_is_small(back[0:10], 0), 1)
+}
+
+test "x25519: fe_mul multiplies" {
+    let a: i64[10]
+    let b: i64[10]
+    let r: i64[10]
+    fe_from_small(a[0:10], 123456)
+    fe_from_small(b[0:10], 654321)
+    x25_fe_mul(r[0:10], a[0:10], b[0:10])
+    assert_eq(fe_is_small(r[0:10], 80779853376), 1)
+}
+
+// Exercises the reduction path: a product far wider than the field has to fold
+// back correctly, which a plain schoolbook product without the 19-fold would not.
+test "x25519: fe_mul reduces a product wider than the field" {
+    let a: i64[10]
+    let b: i64[10]
+    let r: i64[10]
+    let q: i64[10]
+    let chk: i64[10]
+    fe_from_small(a[0:10], 3)
+    x25_fe_invert(b[0:10], a[0:10])            // b = 1/3
+    x25_fe_mul(r[0:10], a[0:10], b[0:10])            // 3 * (1/3) = 1
+    assert_eq(fe_is_small(r[0:10], 1), 1)
+
+    // and the inverse really is a full-width element, not something small
+    fe_from_small(q[0:10], 1)
+    x25_fe_sub(chk[0:10], b[0:10], q[0:10])
+    assert_eq(fe_is_small(chk[0:10], 0), 0)
+}
+
+test "x25519: fe_sq squares" {
+    let a: i64[10]
+    let r: i64[10]
+    fe_from_small(a[0:10], 1000003)
+    x25_fe_sq(r[0:10], a[0:10])
+    assert_eq(fe_is_small(r[0:10], 1000006000009), 1)
+}
+
+test "x25519: fe_invert inverts" {
+    let a: i64[10]
+    let inv: i64[10]
+    let r: i64[10]
+    fe_from_small(a[0:10], 987654321)
+    x25_fe_invert(inv[0:10], a[0:10])
+    x25_fe_mul(r[0:10], a[0:10], inv[0:10])
+    assert_eq(fe_is_small(r[0:10], 1), 1)
+}
+
+test "x25519: fe_invert of one is one" {
+    let a: i64[10]
+    let inv: i64[10]
+    x25_fe_one(a[0:10])
+    x25_fe_invert(inv[0:10], a[0:10])
+    assert_eq(fe_is_small(inv[0:10], 1), 1)
+}
+
+// The canonical form must be unique: p reduces to 0, and p - 1 stays put.
+test "x25519: reduction is canonical at the boundary" {
+    let zero: i64[10]
+    let one: i64[10]
+    let pm1: i64[10]
+    let sum: i64[10]
+    x25_fe_zero(zero[0:10])
+    x25_fe_one(one[0:10])
+    x25_fe_sub(pm1[0:10], zero[0:10], one[0:10])     // p - 1
+    x25_fe_add(sum[0:10], pm1[0:10], one[0:10])      // p, which must reduce to 0
+    assert_eq(fe_is_small(sum[0:10], 0), 1)
+    assert_eq(fe_is_small(pm1[0:10], 0), 0)
+}
+
+// Exercise the not-equal path of the comparison helper (every other test compares
+// equal arrays, so without this the `return 0` branch is never covered).
+test "x25519: bytes32_eq detects a difference" {
+    let a: u8[32]
+    let b: u8[32]
+    let mut i = 0
+    for i < 32 { a[i] = i; b[i] = i; i = i + 1 }
+    b[5] = 0x63
+    assert_eq(bytes32_eq(a, b), 0)
+}
+
+// A scalar multiplication is the unit cost of every Diffie-Hellman handshake, so
+// anything that negotiates a key per connection pays this once per connection,
+// several times over for a pattern like Noise IK. That makes it a cost worth
+// pinning, not just a number worth knowing.
+//
+// The budget below is deliberately loose: it is set well above what a correct
+// field representation achieves and well below what a quadratic one costs, so it
+// answers one question only (is the field arithmetic in the right complexity
+// class?) and does not turn into a flaky benchmark on a slow or loaded machine.
+// Work with no field arithmetic in it, a fixed amount: what it takes says how fast this machine
+// is right now. Thread CPU time alone is not enough on a shared host: in a VM the time the host
+// gives to another guest still lands on this thread (seen on a shared or loaded host).
+
+// Whether a scalar multiplication that took `op_us` is in budget, on a machine where the
+// reference work (x25_reference) took `ref_us`. Measured quiet: ~3500 us against ~800, a ratio
+// near 4.5; a byte-limb field is ~16x that. 30 is ~7x a correct one and under half a byte-limb one.
+fn x25_within_budget(op_us: i64, ref_us: i64) -> i64 {
+    op_us < 30 * ref_us
+}
+
+// A shared or loaded host (one running two test suites at once failed it 5 of 5) makes everything
+// slower, the reference too: what is in budget on a quiet machine stays in budget on one four times slower.
+test "x25519: the budget holds on a machine four times slower, as a loaded machine is" {
+    assert_eq(x25_within_budget(3500, 800), 1)               // measured here, quiet
+    assert_eq(x25_within_budget(4 * 3500, 4 * 800), 1)
+    assert_eq(x25_within_budget(10 * 3500, 10 * 800), 1)
+}
+
+test "x25519: the budget still catches a field in the wrong complexity class" {
+    // A byte-limb field costs ~16x a correct one, on the same machine.
+    assert_eq(x25_within_budget(16 * 3500, 800), 0)
+    assert_eq(x25_within_budget(4 * 16 * 3500, 4 * 800), 0)
+}
+
+test "x25519: a scalar multiplication stays within budget" {
+    let scalar: u8[32]
+    let point: u8[32]
+    let out: u8[32]
+    let mut i = 0
+    for i < 32 { scalar[i] = 0x11 + i; point[i] = 0x22 + i; i = i + 1 }
+
+    x25519(scalar, point, out)          // warm, so no one-off cost lands in the measurement
+
+    // The best of several of each, side by side: load only ever adds time, and both pay it alike.
+    let mut best_op = 1000000000
+    let mut best_ref = 1000000000
+    let mut n = 0
+    for n < 8 {
+        let t0 = x25_now_us()
+        x25519(scalar, point, out)
+        let t1 = x25_now_us()
+        let x25_reference = fn() -> i64 {
+            let mut acc = 1
+            let mut i = 0
+            for i < 100000 {
+                acc = acc * 6364136223846793005 + i
+                i = i + 1
+            }
+            acc
+        }
+        x25_reference()
+        let t2 = x25_now_us()
+        if t1 - t0 < best_op { best_op = t1 - t0 }
+        if t2 - t1 < best_ref { best_ref = t2 - t1 }
+        n = n + 1
+    }
+    assert_eq(x25_within_budget(best_op, best_ref), 1)
+}
+
+// ── Non-canonical u-coordinates ──
+//
+// Every vector in RFC 7748 §5.2 and §6.1 feeds a u-coordinate that is already the
+// canonical representative, below p and with bit 255 clear. Real peers do not
+// guarantee that: §5 requires the implementation to mask bit 255 and to interpret
+// the rest modulo p, and a hostile peer can send any 32 bytes it likes. A change of
+// field representation is exactly where that handling breaks, and it breaks in the
+// half of the input space the fixed vectors never touch, so the failure would only
+// ever appear against a live peer. The expected values below come from the RFC's own
+// reference implementation.
+
+fn x25t_hexval(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    c - 55
+}
+
+// Decode 32 bytes from a 64-character hex string into buf.
+fn x25t_load_hex(buf: u8[32], text: string) {
+    let hexstr = bytes_from_str(text)
+    let mut i = 0
+    for i < 32 {
+        buf[i] = x25t_hexval(bytes_get(hexstr, i * 2)) * 16 + x25t_hexval(bytes_get(hexstr, i * 2 + 1))
+        i = i + 1
+    }
+}
+
+fn x25t_eq_hex(buf: u8[32], text: string) -> i64 {
+    let hexstr = bytes_from_str(text)
+    let mut i = 0
+    for i < 32 {
+        let want = x25t_hexval(bytes_get(hexstr, i * 2)) * 16 + x25t_hexval(bytes_get(hexstr, i * 2 + 1))
+        if buf[i] != want { return 0 }
+        i = i + 1
+    }
+    1
+}
+
+// Bit 255 of u is not part of the coordinate: RFC 7748 §5 says to mask it off before
+// use. Sending the base point with that bit set must therefore give the base point's
+// answer, not a different one.
+test "x25519: bit 255 of u is masked off, not used" {
+    let scalar: u8[32]
+    let u: u8[32]
+    let out: u8[32]
+    let __lit0: string = "a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4"
+    x25t_load_hex(scalar, __lit0)
+    let __lit1: string = "0900000000000000000000000000000000000000000000000000000000000080"
+    x25t_load_hex(u, __lit1)
+    x25519(scalar, u, out)
+    let __s0_469: string = "1c9fd88f45606d932a80c71824ae151d15d73e77de38e8e000852e614fae7019"
+    assert_eq(x25t_eq_hex(out, __s0_469), 1)
+}
+
+// u = 2^256-1: both non-canonical conditions at once, bit 255 set and the remaining
+// 255 bits above p. Masking alone is not enough; what is left must still be taken
+// modulo p.
+test "x25519: u = 2^256-1 is masked and reduced mod p" {
+    let scalar: u8[32]
+    let u: u8[32]
+    let out: u8[32]
+    let __lit2: string = "a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4"
+    x25t_load_hex(scalar, __lit2)
+    let __lit3: string = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+    x25t_load_hex(u, __lit3)
+    x25519(scalar, u, out)
+    let __s1_483: string = "76b00406ce7e87774c0038dd8d89b188047977f8828ca1dcb8f98bb5d5d0cf48"
+    assert_eq(x25t_eq_hex(out, __s1_483), 1)
+}
+
+// u = p is the same point as u = 0, so the shared secret is all zeros. A peer can
+// send this deliberately: the value itself is not the bug, silently treating p as a
+// distinct point would be.
+test "x25519: u = p is the same point as u = 0" {
+    let scalar: u8[32]
+    let up: u8[32]
+    let uz: u8[32]
+    let outp: u8[32]
+    let outz: u8[32]
+    let __lit4: string = "a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4"
+    x25t_load_hex(scalar, __lit4)
+    let __lit5: string = "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+    x25t_load_hex(up, __lit5)
+    let __lit6: string = "0000000000000000000000000000000000000000000000000000000000000000"
+    x25t_load_hex(uz, __lit6)
+    x25519(scalar, up, outp)
+    x25519(scalar, uz, outz)
+    assert_eq(bytes32_eq(outp, outz), 1)
+    let __s2_501: string = "0000000000000000000000000000000000000000000000000000000000000000"
+    assert_eq(x25t_eq_hex(outp, __s2_501), 1)
+}
+
+// ── The carry invariant ──
+//
+// Every field operation carries its own result, so a caller can chain them without
+// an explicit carry in between, and the ladder does exactly that, hundreds of
+// times per scalar multiplication. That is not a convenience, it is what keeps the
+// products inside i64: fe_mul's bound assumes its inputs are carried, and fe_sub's
+// "add 2p instead of borrowing" trick assumes the subtrahend is, or a limb goes
+// negative and the logical shift in fe_carry reads it as an enormous positive.
+// This test pins the invariant on the worst carried input there is, p-1.
+
+fn x25t_limbs_carried(h: i64[] where h.len >= 10) -> i64 {
+    let mut i = 0
+    for i < x25_NLIMBS {
+        let bits = 26 - (i & 1)
+        if h[i] < 0 { return 0 }
+        if h[i] >= (1 << bits) { return 0 }
+        i = i + 1
+    }
+    1
+}
+
+test "x25519: chained field operations stay carried" {
+    let zero: i64[10]
+    let one: i64[10]
+    let a: i64[10]
+    let b: i64[10]
+    let c: i64[10]
+    x25_fe_zero(zero[0:10])
+    x25_fe_one(one[0:10])
+
+    x25_fe_sub(a[0:10], zero[0:10], one[0:10])              // p-1, the largest value a carried element holds
+    assert_eq(x25t_limbs_carried(a[0:10]), 1)
+
+    x25_fe_mul(b[0:10], a[0:10], a[0:10])                   // no explicit carry between any of these
+    assert_eq(x25t_limbs_carried(b[0:10]), 1)
+    assert_eq(fe_is_small(b[0:10], 1), 1)       // (p-1)^2 = 1 (mod p)
+
+    x25_fe_sq(c[0:10], a[0:10])
+    assert_eq(x25t_limbs_carried(c[0:10]), 1)
+
+    x25_fe_add(b[0:10], a[0:10], a[0:10])                   // 2p-2, which folds back over the top limb
+    assert_eq(x25t_limbs_carried(b[0:10]), 1)
+
+    x25_fe_sub(c[0:10], b[0:10], a[0:10])                   // subtrahend is the maximal carried value
+    assert_eq(x25t_limbs_carried(c[0:10]), 1)
+    x25_fe_add(b[0:10], c[0:10], one[0:10])                 // (2p-2) - (p-1) = p-1, so +1 lands back on p = 0
+    assert_eq(fe_is_small(b[0:10], 0), 1)
+
+    x25_fe_mul121665(c[0:10], a[0:10])
+    assert_eq(x25t_limbs_carried(c[0:10]), 1)
+}

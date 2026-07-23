@@ -1,0 +1,102 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Tests for lib/any/crypto/noise/noise-ik.snd: a client and a server run the handshake inside
+// this one process and must agree on the keys.
+//
+// A handshake test that only checks "both sides finished" is worth very little: two sides that
+// agree on the WRONG key agree just as neatly. What is checked here is that they agree, that the
+// two directions get DIFFERENT keys, and that the server recovers the client's real identity.
+
+include "any/crypto/noise/noise-ik.snd"
+include "x86_64/linux/testing.snd"
+
+let mut cs_priv: u8[32]
+let mut ce_priv: u8[32]
+let mut ss_priv: u8[32]
+let mut se_priv: u8[32]
+let mut ss_pub: u8[32]
+let mut cs_pub: u8[32]
+let mut bp: u8[32]
+let mut cst: u8[320]
+let mut sst: u8[320]
+let mut m1: u8[128]
+let mut m2: u8[128]
+let mut got_cs: u8[32]
+let mut ck1: u8[32]
+let mut ck2: u8[32]
+let mut sk1: u8[32]
+let mut sk2: u8[32]
+
+fn eq32(a: u8[32], b: u8[32]) -> i64 {
+    for i in 0..32 {
+        if a[i] != b[i] { return 0 }
+    }
+    1
+}
+
+// Four distinct private keys, and the public halves the parties are supposed to know in
+// advance: the relay's static key (the client has it) and the client's own (for comparison).
+fn setup() {
+    for i in 0..32 { cs_priv[i] = 0x11 + i }
+    for i in 0..32 { ce_priv[i] = 0x22 + i }
+    for i in 0..32 { ss_priv[i] = 0x33 + i }
+    for i in 0..32 { se_priv[i] = 0x44 + i }
+    ns_basepoint(bp)
+    x25519(ss_priv, bp, ss_pub)
+    x25519(cs_priv, bp, cs_pub)
+    noise_ik_client_init(cst, cs_priv, ss_pub, ce_priv)
+    noise_ik_server_init(sst, ss_priv, se_priv)
+}
+
+test "the first message is the size the pattern fixes, and the server reads it" {
+    setup()
+    let l1 = noise_ik_client_msg1(cst, m1)
+    assert_eq(l1, 96)
+    assert_eq(noise_ik_server_msg1(sst, m1, l1, got_cs), 0)
+}
+
+test "the server recovers the client's real static key from the first message" {
+    // This is what IK is for: the client's identity travels ENCRYPTED, and the server ends up
+    // holding the actual public key rather than a name it has to trust. If this ever returned
+    // something that merely looks like a key, an unauthenticated peer would pass for a known one.
+    setup()
+    let l1 = noise_ik_client_msg1(cst, m1)
+    assert_eq(noise_ik_server_msg1(sst, m1, l1, got_cs), 0)
+    assert_eq(eq32(got_cs, cs_pub), 1)
+}
+
+test "both sides derive the same pair of session keys" {
+    setup()
+    let l1 = noise_ik_client_msg1(cst, m1)
+    assert_eq(noise_ik_server_msg1(sst, m1, l1, got_cs), 0)
+    let l2 = noise_ik_server_msg2(sst, m2)
+    assert_eq(l2, 48)
+    assert_eq(noise_ik_client_msg2(cst, m2, l2), 0)
+    noise_ik_session_keys(cst, ck1, ck2)
+    noise_ik_session_keys(sst, sk1, sk2)
+    assert_eq(eq32(ck1, sk1), 1)
+    assert_eq(eq32(ck2, sk2), 1)
+}
+
+test "the two directions get different keys" {
+    // One key for both directions is what lets a recorded message be replayed straight back at
+    // its sender, and it makes two streams share a keystream. Agreement is not enough; the
+    // agreement has to be on two distinct keys.
+    setup()
+    let l1 = noise_ik_client_msg1(cst, m1)
+    assert_eq(noise_ik_server_msg1(sst, m1, l1, got_cs), 0)
+    let l2 = noise_ik_server_msg2(sst, m2)
+    assert_eq(noise_ik_client_msg2(cst, m2, l2), 0)
+    noise_ik_session_keys(cst, ck1, ck2)
+    assert_eq(eq32(ck1, ck2), 0)
+}
+
+test "a first message with a byte changed does not complete" {
+    // A handshake that accepts anything still passes every "both sides agree" check: they agree
+    // on garbage. This one has to FAIL.
+    setup()
+    let l1 = noise_ik_client_msg1(cst, m1)
+    m1[40] = m1[40] ^ 1
+    assert(noise_ik_server_msg1(sst, m1, l1, got_cs) != 0)
+}

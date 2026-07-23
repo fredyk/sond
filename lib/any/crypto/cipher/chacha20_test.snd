@@ -1,0 +1,105 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Tests for lib/any/crypto/cipher/chacha20.snd, against the RFC 8439 §2.4.2 vector.
+//
+// The expected ciphertext is the one printed in the RFC, not one this implementation produced:
+// a vector taken from the code it checks proves only that the code is consistent with itself.
+
+include "any/crypto/cipher/chacha20.snd"
+include "x86_64/linux/bytes.snd"
+include "x86_64/linux/testing.snd"
+
+let PT_TEXT: string = "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it."
+let KS_HEX: string = "10f1e7e4d13b5915500fdd1fa32071c4c7d1f4c733c068030422aa9ac3d46c4ed2826446079faa0914c2d705d98b02a2b5129cd1de164eb9cbd083e8a2503c4e"
+let CT_HEX: string = "6e2e359a2568f98041ba0728dd0d6981e97e7aec1d4360c20a27afccfd9fae0bf91b65c5524733ab8f593dabcd62b3571639d624e65152ab8f530c359f0861d807ca0dbf500d6a6156a38e088a22b65e52bc514d16ccf806818ce91ab77937365af90bbf74a35be6b40b8eedf2785e42874d"
+
+let mut key: u8[32]      // 32 bytes
+let mut nonce: u8[12]    // 12 bytes, rounded up to whole words
+let mut ct: u8[120]      // 114 bytes
+let mut back: u8[120]
+let mut ks: u8[64]       // 64 bytes: one ChaCha20 block
+let mut ks2: u8[64]
+
+fn hexval(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    c - 55
+}
+
+// 1 if the `n` bytes at `buf` are the ones `hexstr` spells out.
+fn eq_hex(buf: u8[n], n: i64, hexstr: string) -> i64 {
+    let h = bytes_from_str(hexstr)
+    for i in 0..n {
+        let hi = hexval(bytes_get(h, i * 2))
+        let lo = hexval(bytes_get(h, i * 2 + 1))
+        if buf[i] != (hi * 16 + lo) { return 0 }
+    }
+    1
+}
+
+// key = 00 01 .. 1f, nonce = 00 00 00 00 00 00 00 4a 00 00 00 00, as the RFC sets them.
+fn setup() {
+    for i in 0..32 { key[i] = i }
+    for i in 0..12 { nonce[i] = 0 }
+    nonce[7] = 0x4a
+}
+
+// The §2.3.2 nonce differs from the one above in one byte, and that byte is the point: it is
+// what the RFC's block vector was produced with.
+fn setup_block_vector() {
+    for i in 0..32 { key[i] = i }
+    for i in 0..12 { nonce[i] = 0 }
+    nonce[3] = 9
+    nonce[7] = 0x4a
+}
+
+test "the plaintext of the RFC vector is the length the RFC says" {
+    // Not ceremony: the vector is checked byte for byte over 114 bytes, so a plaintext of a
+    // different length would compare a different thing and still look like a pass.
+    assert_eq(bytes_len(bytes_from_str(PT_TEXT)), 114)
+}
+
+test "the RFC 8439 vector encrypts to the ciphertext the RFC prints" {
+    setup()
+    chacha20_xor(key, nonce, 1, bytes_data(bytes_from_str(PT_TEXT)), ct, 114)
+    assert_eq(eq_hex(ct, 114, CT_HEX), 1)
+}
+
+test "encrypting the ciphertext again gives the plaintext back" {
+    setup()
+    chacha20_xor(key, nonce, 1, bytes_data(bytes_from_str(PT_TEXT)), ct, 114)
+    chacha20_xor(key, nonce, 1, ct, back, 114)
+    for i in 0..114 {
+        assert_eq(back[i], bytes_get(bytes_from_str(PT_TEXT), i))
+    }
+}
+
+test "a different counter gives a different keystream" {
+    // The block counter is what keeps two messages under the same key and nonce from sharing a
+    // keystream. If it were ignored, this would produce the RFC's ciphertext again, and two
+    // messages XORed with the same keystream give away both.
+    setup()
+    chacha20_xor(key, nonce, 2, bytes_data(bytes_from_str(PT_TEXT)), ct, 114)
+    assert_eq(eq_hex(ct, 114, CT_HEX), 0)
+}
+
+test "the RFC 8439 §2.3.2 block is the keystream the RFC prints" {
+    // The block function under its own vector, not through `chacha20_xor`: a keystream that is
+    // wrong in the same way the XOR is wrong would still round-trip and still look right.
+    setup_block_vector()
+    chacha20_block(key, nonce, 1, ks)
+    assert_eq(eq_hex(ks, 64, KS_HEX), 1)
+}
+
+test "consecutive block counters give different blocks" {
+    // The counter is what makes a long message more than the same 64 bytes repeated.
+    setup_block_vector()
+    chacha20_block(key, nonce, 1, ks)
+    chacha20_block(key, nonce, 2, ks2)
+    let mut same = 0
+    for i in 0..64 {
+        if ks[i] == ks2[i] { same = same + 1 }
+    }
+    assert(same < 64)
+}

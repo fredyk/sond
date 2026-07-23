@@ -1,0 +1,67 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Real server ephemeral public key Q_S for the SSH KEX, via X25519 base-point
+// multiplication: Q_S = X25519(server_ephemeral_private, base_point). This is the
+// real crypto that replaces the placeholder Q_S in the kex-server-flow skeleton.
+// Verified against RFC 7748 §6.1 (Alice's private -> Alice's public), used here as
+// the server ephemeral pair. The library clamps the scalar internally.
+
+include "any/crypto/dh/x25519.snd"
+
+// The byte of `b` at `i`, or 0 outside it.
+fn b_at(b: u8[], i: i64) -> i64 {
+    if i < 0 || i >= b.len { return 0 }
+    b[i]
+}
+
+// Writes the byte `v` at `i` of `b`; outside it, nothing.
+fn b_put(b: u8[], i: i64, v: i64) {
+    if i >= 0 && i < b.len { b[i] = v }
+}
+
+fn main() -> i64 {
+    let __f0_12: string = "Alice"
+    // Server ephemeral private key (RFC 7748 §6.1 __f0_12.utf8).
+    let sk: u8[32]
+    b_put(sk, 0, 0x77)  b_put(sk, 1, 0x07)  b_put(sk, 2, 0x6d)  b_put(sk, 3, 0x0a)
+    b_put(sk, 4, 0x73)  b_put(sk, 5, 0x18)  b_put(sk, 6, 0xa5)  b_put(sk, 7, 0x7d)
+    b_put(sk, 8, 0x3c)  b_put(sk, 9, 0x16)  b_put(sk, 10, 0xc1) b_put(sk, 11, 0x72)
+    b_put(sk, 12, 0x51) b_put(sk, 13, 0xb2) b_put(sk, 14, 0x66) b_put(sk, 15, 0x45)
+    b_put(sk, 16, 0xdf) b_put(sk, 17, 0x4c) b_put(sk, 18, 0x2f) b_put(sk, 19, 0x87)
+    b_put(sk, 20, 0xeb) b_put(sk, 21, 0xc0) b_put(sk, 22, 0x99) b_put(sk, 23, 0x2a)
+    b_put(sk, 24, 0xb1) b_put(sk, 25, 0x77) b_put(sk, 26, 0xfb) b_put(sk, 27, 0xa5)
+    b_put(sk, 28, 0x1d) b_put(sk, 29, 0xb9) b_put(sk, 30, 0x2c) b_put(sk, 31, 0x2a)
+
+    // Base point u = 9 (curve25519 generator, little-endian).
+    let base: u8[32]
+    let mut z = 0
+    for z < 32 { b_put(base, z, 0)  z = z + 1 }
+    b_put(base, 0, 9)
+
+    // Q_S = X25519(sk, base): the server's ephemeral public key.
+    let qs: u8[32]
+    x25519(sk, base, qs)
+
+    let __f0_34: string = "Alice's public"
+    // Expected public key (RFC 7748 §6.1 __f0_34.utf8).
+    let exp: u8[32]
+    b_put(exp, 0, 0x85)  b_put(exp, 1, 0x20)  b_put(exp, 2, 0xf0)  b_put(exp, 3, 0x09)
+    b_put(exp, 4, 0x89)  b_put(exp, 5, 0x30)  b_put(exp, 6, 0xa7)  b_put(exp, 7, 0x54)
+    b_put(exp, 8, 0x74)  b_put(exp, 9, 0x8b)  b_put(exp, 10, 0x7d) b_put(exp, 11, 0xdc)
+    b_put(exp, 12, 0xb4) b_put(exp, 13, 0x3e) b_put(exp, 14, 0xf7) b_put(exp, 15, 0x5a)
+    b_put(exp, 16, 0x0d) b_put(exp, 17, 0xbf) b_put(exp, 18, 0x3a) b_put(exp, 19, 0x0d)
+    b_put(exp, 20, 0x26) b_put(exp, 21, 0x38) b_put(exp, 22, 0x1a) b_put(exp, 23, 0xf4)
+    b_put(exp, 24, 0xeb) b_put(exp, 25, 0xa4) b_put(exp, 26, 0xa9) b_put(exp, 27, 0x8e)
+    b_put(exp, 28, 0xaa) b_put(exp, 29, 0x9b) b_put(exp, 30, 0x4e) b_put(exp, 31, 0x6a)
+
+    let mut ok = 1
+    let mut i = 0
+    for i < 32 {
+        if b_at(qs, i) != b_at(exp, i) { ok = 0 }
+        i = i + 1
+    }
+    if ok == 1 { print("PASS: real X25519 server ephemeral Q_S matches RFC 7748\n") }
+    else { print("FAIL: Q_S mismatch\n") }
+    0
+}

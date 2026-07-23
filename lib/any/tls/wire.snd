@@ -1,0 +1,68 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// lib/any/tls/wire.snd: byte access for the TLS messages. Everything here comes off the network
+// with its own length fields, so a position outside the buffer reads as 0 and is never written:
+// a truncated or lying message cannot reach past what was handed in.
+
+include "x86_64/linux/bytes.snd"
+include "x86_64/linux/syscall-nums.snd"
+include "x86_64/linux/unix-socket.snd"
+include "x86_64/linux/os.snd"
+
+// The bytes of a text, copied, as a view.
+fn tls_text(text: string) -> u8[] {
+    let b: *Bytes = bytes_from_str(text)
+    let v: u8[] = bytes_data(b)
+    v
+}
+
+// The byte of `buf` at `i`, 0 outside the buffer.
+fn tls_byte(buf: u8[], i: i64) -> i64 {
+    if i >= 0 && i < buf.len {
+        buf[i]
+    } else {
+        0
+    }
+}
+
+// Writes the low byte of `v` at `i`; outside the buffer nothing is written.
+fn tls_set(buf: u8[], i: i64, v: i64) {
+    if i >= 0 && i < buf.len { buf[i] = v & 0xff }
+}
+
+// Copies `n` bytes of `src` from `from` into `dst` from `at`.
+fn tls_copy(dst: u8[], at: i64, src: u8[], from: i64, n: i64) {
+    let mut i = 0
+    for i < n {
+        tls_set(dst, at + i, tls_byte(src, from + i))
+        i = i + 1
+    }
+}
+
+// Fills `n` bytes of `dst` from `at` with `v`.
+fn tls_fill(dst: u8[], at: i64, v: i64, n: i64) {
+    let mut i = 0
+    for i < n {
+        tls_set(dst, at + i, v)
+        i = i + 1
+    }
+}
+
+// Sends all `n` bytes of `buf` to `f`. A socket takes them through sendto (a peer that has
+// gone away is an error return, not a SIGPIPE); a descriptor that is not a socket (-ENOTSOCK,
+// a pipe) takes them through write. Returns 0, or -errno.
+fn tls_send_all(f: fd, buf: u8[], n: i64) -> i64 {
+    if n < 0 || n > buf.len { return 0 - 22 }
+    let r = unix_send_all(f, buf, n)
+    if r != 0 - 88 { return r }
+    let mut done = 0
+    for done < n {
+        let rest: u8[] = buf[done:n]
+        let w = os_write(int_from_fd(f), rest, rest.len)
+        if w == 0 - 4 { continue }
+        if w < 0 { return w }
+        done = done + w
+    }
+    0
+}

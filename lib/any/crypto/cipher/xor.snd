@@ -1,0 +1,20 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// lib/any/crypto/cipher/xor.snd: a reusable repeating-key XOR stream cipher.
+// Portable (arch: any). Include with: include "any/crypto/cipher/xor.snd".
+// xor_crypt XORs the first `len` bytes of `buf` in place with the first `keylen` bytes of `key`;
+// calling it twice with the same key is a round-trip (encrypt then decrypt). Nothing outside
+// either view is read or written.
+pub fn xor_crypt(buf: u8[], len: i64, key: u8[], keylen: i64) -> i64 {
+    if keylen <= 0 || keylen > key.len { return 0 }
+    let mut i = 0
+    for i < len && i < buf.len {
+        let j = i % keylen
+        if j >= 0 && j < key.len {
+            buf[i] = buf[i] ^ key[j]
+        }
+        i = i + 1
+    }
+    0
+}

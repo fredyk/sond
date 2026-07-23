@@ -1,0 +1,340 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Test of tls/handshake.snd: the ClientHello byte layout (RFC 8446 §4.1.2), pinned at the
+// structural checkpoints against a hand-traced offset map. Two builders live here:
+// tls_build_client_hello, the historic x25519-only offer (its layout is frozen: the auth
+// probe in auth.snd reads the share at a fixed offset of what IT builds), and
+// tls_build_client_hello_full, the dual-offer ClientHello the session client sends: both
+// 1.3 and 1.2 versions, both AEAD suites, both ECDHE groups, the full signature-algorithm
+// list, the extended-master-secret and renegotiation_info legacy extensions.
+
+include "any/tls/handshake.snd"
+include "any/tls/clienthello.snd"
+include "x86_64/linux/testing.snd"
+
+let mut h_random: u8[256]
+let mut h_pub: u8[256]
+let mut h_pub256: u8[520]
+let mut h_out: u8[4096]
+
+// With SNI "a.test" (6 bytes) the body is 142 bytes and the whole message is 146.
+test "tls handshake: ClientHello layout with the expected extensions" {
+    let mut i = 0
+    for i < 32 { h_random[i] = 0x11; i = i + 1 }
+    i = 0
+    for i < 32 { h_pub[i] = 0x22; i = i + 1 }
+
+    let __s0_20: string = "a.test"
+    let __s1_20: string = "http/1.1"
+    let n = tls_build_client_hello(h_random, h_pub, tls_text(__s0_20), 6, tls_text(__s1_20), 8, h_out)
+    assert_eq(n, 146)
+    assert_eq(h_out[0], 1)                   // HandshakeType.client_hello
+    // uint24 body length = 142
+    assert_eq((tls_byte(h_out, 1) << 16) | (tls_byte(h_out, 2) << 8) | tls_byte(h_out, 3), 142)
+    assert_eq(h_out[4], 0x03)                // legacy_version 0x0303
+    assert_eq(h_out[5], 0x03)
+    assert_eq(h_out[6], 0x11)                // random copied
+    assert_eq(h_out[37], 0x11)
+    assert_eq(h_out[38], 0)                  // empty legacy_session_id
+    assert_eq(h_out[39], 0)                  // cipher_suites length = 2
+    assert_eq(h_out[40], 2)
+    assert_eq(h_out[41], 0x13)               // TLS_CHACHA20_POLY1305_SHA256
+    assert_eq(h_out[42], 0x03)
+    assert_eq(h_out[43], 1)                  // 1 compression method
+    assert_eq(h_out[44], 0)                  // null compression
+    // extensions length (uint16)
+    assert_eq((tls_byte(h_out, 45) << 8) | tls_byte(h_out, 46), 99)
+    // first extension is supported_versions (43)
+    assert_eq((tls_byte(h_out, 47) << 8) | tls_byte(h_out, 48), 43)
+    // key_share x25519 public key copied (body offset 78 -> out+82)
+    assert_eq(h_out[84], 0x22)
+    assert_eq(h_out[115], 0x22)              // last key byte (82+31)
+    // SNI: host length 6 then "a.test" (host at out+125)
+    assert_eq((tls_byte(h_out, 123) << 8) | tls_byte(h_out, 124), 6)
+    assert_eq(h_out[125], 97)                // 'a'
+    assert_eq(h_out[130], 116)               // 't', the last byte of "a.test"
+}
+
+// The full ClientHello, hand-traced for sni "a.test" (6) and alpn "http/1.1" (8):
+//   msg+0        type 1
+//   msg+1..3     uint24 body length
+//   msg+4..5     legacy_version 0x0303
+//   msg+6..37    random
+//   msg+38       session_id length = 0
+//   msg+39..40   cipher_suites length = 18 (nine suites)
+//   msg+41..58   0x1301 0x1303 0x1302 0xC02B 0xC02F 0xCCA8 0xCCA9 0xC02C 0xC030
+//   msg+59..60   compression: 1, 0
+//   msg+61..62   extensions length = 193
+//   msg+63..71   supported_versions: 43 | 5 | 4 | 0x0304 0x0303
+//   msg+72..83   supported_groups: 10 | 8 | 6 | 0x001d 0x0017 0x0018
+//   msg+84..105  signature_algorithms: 13 | 18 | 16 | the 8 schemes
+//   msg+106..109 extended_master_secret: 23 | 0
+//   msg+110..114 renegotiation_info: 0xff01 | 1 | 0x00
+//   msg+115..225 key_share: 51 | 107 | 105 | [0x001d 32 pub25519] [0x0017 65 pub256]
+//   msg+226..240 server_name: 0 | 11 | 9 | 0 | 6 | "a.test"
+//   msg+241..255 alpn: 16 | 11 | 10 | 8 | "http/1.1"
+// body = 252, whole message 256.
+test "tls handshake: the full ClientHello offers both versions, all three 1.3 suites and three groups" {
+    let mut i = 0
+    for i < 32 { h_random[i] = 0x11; i = i + 1 }
+    i = 0
+    for i < 32 { h_pub[i] = 0x22; i = i + 1 }
+    i = 0
+    for i < 65 { h_pub256[i] = 0x33; i = i + 1 }
+
+    let __s2_20: string = "a.test"
+    let __s3_20: string = "http/1.1"
+    let n = tls_build_client_hello_full(h_random, h_pub, h_pub256, tls_text(__s2_20), 6,
+                                        tls_text(__s3_20), 8, h_out)
+    assert_eq(n, 256)
+    assert_eq(h_out[0], 1)
+    assert_eq((tls_byte(h_out, 1) << 16) | (tls_byte(h_out, 2) << 8) | tls_byte(h_out, 3), 252)
+    assert_eq(h_out[4], 0x03)
+    assert_eq(h_out[5], 0x03)
+    assert_eq(h_out[38], 0)                  // empty session id
+    assert_eq((tls_byte(h_out, 39) << 8) | tls_byte(h_out, 40), 18)
+    // the suites, in order: AES-128-GCM, ChaCha20, then AES-256-GCM (0x1302) LAST of the 1.3
+    // suites, then the 1.2 ECDHE suites. Appending 0x1302 cannot turn an AES-128 peer into one.
+    assert_eq((tls_byte(h_out, 41) << 8) | tls_byte(h_out, 42), 0x1301)
+    assert_eq((tls_byte(h_out, 43) << 8) | tls_byte(h_out, 44), 0x1303)
+    assert_eq((tls_byte(h_out, 45) << 8) | tls_byte(h_out, 46), 0x1302)
+    assert_eq((tls_byte(h_out, 47) << 8) | tls_byte(h_out, 48), 0xC02B)
+    assert_eq((tls_byte(h_out, 49) << 8) | tls_byte(h_out, 50), 0xC02F)
+    assert_eq((tls_byte(h_out, 51) << 8) | tls_byte(h_out, 52), 0xCCA8)
+    assert_eq((tls_byte(h_out, 53) << 8) | tls_byte(h_out, 54), 0xCCA9)
+    assert_eq((tls_byte(h_out, 55) << 8) | tls_byte(h_out, 56), 0xC02C)
+    assert_eq((tls_byte(h_out, 57) << 8) | tls_byte(h_out, 58), 0xC030)
+    assert_eq(h_out[59], 1)
+    assert_eq(h_out[60], 0)
+    // extensions (the block itself is unchanged; only its offset moved by the extra suite)
+    assert_eq((tls_byte(h_out, 61) << 8) | tls_byte(h_out, 62), 193)
+    // supported_versions: BOTH 1.3 and 1.2
+    assert_eq((tls_byte(h_out, 63) << 8) | tls_byte(h_out, 64), 43)
+    assert_eq((tls_byte(h_out, 65) << 8) | tls_byte(h_out, 66), 5)
+    assert_eq(h_out[67], 4)
+    assert_eq((tls_byte(h_out, 68) << 8) | tls_byte(h_out, 69), 0x0304)
+    assert_eq((tls_byte(h_out, 70) << 8) | tls_byte(h_out, 71), 0x0303)
+    // supported_groups: x25519, secp256r1 and secp384r1 (the last one is 1.2-only: no share)
+    assert_eq((tls_byte(h_out, 72) << 8) | tls_byte(h_out, 73), 10)
+    assert_eq((tls_byte(h_out, 74) << 8) | tls_byte(h_out, 75), 8)
+    assert_eq((tls_byte(h_out, 76) << 8) | tls_byte(h_out, 77), 6)
+    assert_eq((tls_byte(h_out, 78) << 8) | tls_byte(h_out, 79), 0x001d)
+    assert_eq((tls_byte(h_out, 80) << 8) | tls_byte(h_out, 81), 0x0017)
+    assert_eq((tls_byte(h_out, 82) << 8) | tls_byte(h_out, 83), 0x0018)
+    // signature_algorithms: the eight schemes the auth area verifies
+    assert_eq((tls_byte(h_out, 84) << 8) | tls_byte(h_out, 85), 13)
+    assert_eq((tls_byte(h_out, 86) << 8) | tls_byte(h_out, 87), 18)
+    assert_eq((tls_byte(h_out, 88) << 8) | tls_byte(h_out, 89), 16)
+    assert_eq((tls_byte(h_out, 90) << 8) | tls_byte(h_out, 91), 0x0403)
+    assert_eq((tls_byte(h_out, 92) << 8) | tls_byte(h_out, 93), 0x0503)
+    assert_eq((tls_byte(h_out, 94) << 8) | tls_byte(h_out, 95), 0x0804)
+    assert_eq((tls_byte(h_out, 96) << 8) | tls_byte(h_out, 97), 0x0805)
+    assert_eq((tls_byte(h_out, 98) << 8) | tls_byte(h_out, 99), 0x0806)
+    assert_eq((tls_byte(h_out, 100) << 8) | tls_byte(h_out, 101), 0x0401)
+    assert_eq((tls_byte(h_out, 102) << 8) | tls_byte(h_out, 103), 0x0501)
+    assert_eq((tls_byte(h_out, 104) << 8) | tls_byte(h_out, 105), 0x0601)
+    // extended_master_secret (23), empty
+    assert_eq((tls_byte(h_out, 106) << 8) | tls_byte(h_out, 107), 23)
+    assert_eq((tls_byte(h_out, 108) << 8) | tls_byte(h_out, 109), 0)
+    // renegotiation_info (0xff01), empty
+    assert_eq((tls_byte(h_out, 110) << 8) | tls_byte(h_out, 111), 0xff01)
+    assert_eq((tls_byte(h_out, 112) << 8) | tls_byte(h_out, 113), 1)
+    assert_eq(h_out[114], 0)
+    // key_share: BOTH entries, x25519 then secp256r1
+    assert_eq((tls_byte(h_out, 115) << 8) | tls_byte(h_out, 116), 51)
+    assert_eq((tls_byte(h_out, 117) << 8) | tls_byte(h_out, 118), 107)
+    assert_eq((tls_byte(h_out, 119) << 8) | tls_byte(h_out, 120), 105)
+    assert_eq((tls_byte(h_out, 121) << 8) | tls_byte(h_out, 122), 0x001d)
+    assert_eq((tls_byte(h_out, 123) << 8) | tls_byte(h_out, 124), 32)
+    assert_eq(h_out[125], 0x22)
+    assert_eq(h_out[156], 0x22)
+    assert_eq((tls_byte(h_out, 157) << 8) | tls_byte(h_out, 158), 0x0017)
+    assert_eq((tls_byte(h_out, 159) << 8) | tls_byte(h_out, 160), 65)
+    assert_eq(h_out[161], 0x33)
+    assert_eq(h_out[225], 0x33)
+    // server_name
+    assert_eq((tls_byte(h_out, 226) << 8) | tls_byte(h_out, 227), 0)
+    assert_eq((tls_byte(h_out, 233) << 8) | tls_byte(h_out, 234), 6)
+    assert_eq(h_out[235], 97)                // 'a'
+    // ALPN last
+    assert_eq((tls_byte(h_out, 241) << 8) | tls_byte(h_out, 242), 16)
+    assert_eq(h_out[247], 8)
+    assert_eq(h_out[248], 104)               // 'h'
+}
+
+// A retry ClientHello: the same offer, but the key_share carries ONLY the group the server's
+// HelloRetryRequest asked for (RFC 8446 4.1.4: the second ClientHello MUST offer the one
+// group of the retry, and none other). One 65-byte entry shorter than the full one.
+test "tls handshake: the retry ClientHello carries exactly the requested group's share" {
+    let mut i = 0
+    for i < 32 { h_random[i] = 0x11; i = i + 1 }
+    i = 0
+    for i < 32 { h_pub[i] = 0x22; i = i + 1 }
+    i = 0
+    for i < 65 { h_pub256[i] = 0x33; i = i + 1 }
+    let __s4_20: string = "a.test"
+    let __s5_20: string = "http/1.1"
+    let n = tls_build_client_hello_retry(h_random, h_pub, h_pub256, 0x0017,
+                                         tls_text(__s4_20), 6, tls_text(__s5_20), 8, h_out)
+    assert_eq(n, 220)
+    assert_eq(h_out[0], 1)
+    assert_eq((tls_byte(h_out, 1) << 16) | (tls_byte(h_out, 2) << 8) | tls_byte(h_out, 3), 216)
+    // same suites, same versions, same groups
+    assert_eq((tls_byte(h_out, 39) << 8) | tls_byte(h_out, 40), 18)
+    assert_eq((tls_byte(h_out, 41) << 8) | tls_byte(h_out, 42), 0x1301)
+    assert_eq((tls_byte(h_out, 43) << 8) | tls_byte(h_out, 44), 0x1303)
+    assert_eq((tls_byte(h_out, 45) << 8) | tls_byte(h_out, 46), 0x1302)
+    assert_eq((tls_byte(h_out, 55) << 8) | tls_byte(h_out, 56), 0xC02C)
+    assert_eq((tls_byte(h_out, 57) << 8) | tls_byte(h_out, 58), 0xC030)
+    assert_eq((tls_byte(h_out, 68) << 8) | tls_byte(h_out, 69), 0x0304)
+    assert_eq((tls_byte(h_out, 70) << 8) | tls_byte(h_out, 71), 0x0303)
+    assert_eq((tls_byte(h_out, 78) << 8) | tls_byte(h_out, 79), 0x001d)
+    assert_eq((tls_byte(h_out, 80) << 8) | tls_byte(h_out, 81), 0x0017)
+    assert_eq((tls_byte(h_out, 82) << 8) | tls_byte(h_out, 83), 0x0018)
+    // key_share: ONE entry, secp256r1 only
+    assert_eq((tls_byte(h_out, 115) << 8) | tls_byte(h_out, 116), 51)
+    assert_eq((tls_byte(h_out, 117) << 8) | tls_byte(h_out, 118), 71)
+    assert_eq((tls_byte(h_out, 119) << 8) | tls_byte(h_out, 120), 69)
+    assert_eq((tls_byte(h_out, 121) << 8) | tls_byte(h_out, 122), 0x0017)
+    assert_eq((tls_byte(h_out, 123) << 8) | tls_byte(h_out, 124), 65)
+    assert_eq(h_out[125], 0x33)
+    assert_eq(h_out[189], 0x33)
+    // and the x25519 entry is gone: the next extension is the server_name one
+    assert_eq((tls_byte(h_out, 190) << 8) | tls_byte(h_out, 191), 0)
+}
+
+// The same retry, asked to retry with the group the client already shared (x25519): the
+// share goes out again, as the only entry.
+test "tls handshake: a retry for x25519 carries the x25519 share alone" {
+    let mut i = 0
+    for i < 32 { h_random[i] = 0x11; i = i + 1 }
+    i = 0
+    for i < 32 { h_pub[i] = 0x22; i = i + 1 }
+    i = 0
+    for i < 65 { h_pub256[i] = 0x33; i = i + 1 }
+    let __s6_20: string = "a.test"
+    let __s7_20: string = "http/1.1"
+    let n = tls_build_client_hello_retry(h_random, h_pub, h_pub256, 0x001d,
+                                         tls_text(__s6_20), 6, tls_text(__s7_20), 8, h_out)
+    assert_eq(n, 187)
+    assert_eq((tls_byte(h_out, 115) << 8) | tls_byte(h_out, 116), 51)
+    assert_eq((tls_byte(h_out, 117) << 8) | tls_byte(h_out, 118), 38)
+    assert_eq((tls_byte(h_out, 119) << 8) | tls_byte(h_out, 120), 36)
+    assert_eq((tls_byte(h_out, 121) << 8) | tls_byte(h_out, 122), 0x001d)
+    assert_eq((tls_byte(h_out, 123) << 8) | tls_byte(h_out, 124), 32)
+    assert_eq(h_out[125], 0x22)
+    assert_eq(h_out[156], 0x22)
+    // the next extension is the server_name one: no second share follows
+    assert_eq((tls_byte(h_out, 157) << 8) | tls_byte(h_out, 158), 0)
+}
+
+let mut h_share: u8[1216]
+let mut h_big: u8[1400]
+let mut h_rec: u8[1400]
+let mut h_key: u8[1216]
+
+fn h_u16(msg: u8[], p: i64) -> i64 { (tls_byte(msg, p) << 8) | tls_byte(msg, p + 1) }
+
+// The supported_groups list (extension 10) of a ClientHello message: its first group into
+// first[0], and how many groups it lists.
+fn h_groups(msg: u8[], first: i64[]) -> i64 {
+    let mut p = 4 + 2 + 32
+    p = p + 1 + tls_byte(msg, p)                                  // session id
+    p = p + 2 + h_u16(msg, p)                                     // cipher suites
+    p = p + 1 + tls_byte(msg, p)                                  // compression methods
+    let end = p + 2 + h_u16(msg, p)
+    p = p + 2
+    for p < end && p < msg.len {
+        let typ = h_u16(msg, p)
+        let len = h_u16(msg, p + 2)
+        if typ == 10 {
+            if first.len > 0 { first[0] = h_u16(msg, p + 6) }
+            return h_u16(msg, p + 4) / 2
+        }
+        p = p + 4 + len
+    }
+    0
+}
+
+// The ClientHello message msg[0..n) as a handshake record in h_rec; returns the record length.
+fn h_record(msg: u8[], n: i64) -> i64 {
+    tls_set(h_rec, 0, 22)
+    tls_set(h_rec, 1, 3)
+    tls_set(h_rec, 2, 1)
+    tls_set(h_rec, 3, n >> 8)
+    tls_set(h_rec, 4, n)
+    tls_copy(h_rec, 5, msg, 0, n)
+    5 + n
+}
+
+// The offset in h_rec of the first run of 32 bytes equal to v, or -1.
+fn h_find_run(n: i64, v: i64) -> i64 {
+    for at in 0..n {
+        let mut same = 1
+        for j in 0..32 {
+            if tls_byte(h_rec, at + j) != v { same = 0 }
+        }
+        if same == 1 { return at }
+    }
+    0 - 1
+}
+
+test "tls handshake: a ClientHello for X25519MLKEM768 offers that group alone, with its 1216-byte share" {
+    for i in 0..32 { h_random[i] = 0x11 }
+    for i in 0..1216 { h_share[i] = i & 0xff }
+    let n = tls_build_client_hello_kx(h_random, 0x11ec, h_share, 1216, tls_text("a.test"), 6, tls_text("postgresql"), 10, h_big)
+    // 146 for x25519 with "http/1.1"; +2 for the longer ALPN, +1184 for the bigger share.
+    assert_eq(n, 146 + 2 + 1184)
+    let first: i64[1]
+    assert_eq(h_groups(h_big, first), 1)
+    assert_eq(first[0], 0x11ec)
+    let rl = h_record(h_big, n)
+    assert_eq(tls_ch_key_share(h_rec, rl, 0x11ec, h_key, 1216), 1216)
+    assert_eq(h_key[0], 0)
+    assert_eq(h_key[1215], 1215 & 0xff)
+    // No share for a group the hello does not carry.
+    assert_eq(tls_ch_key_share(h_rec, rl, 0x001d, h_key, 1216), 0)
+}
+
+test "tls handshake: the x25519 ClientHello is the one it always was" {
+    for i in 0..32 { h_random[i] = 0x11 }
+    for i in 0..32 { h_pub[i] = 0x22 }
+    let n = tls_build_client_hello_kx(h_random, 0x001d, h_pub, 32, tls_text("a.test"), 6, tls_text("http/1.1"), 8, h_big)
+    let m = tls_build_client_hello(h_random, h_pub, tls_text("a.test"), 6, tls_text("http/1.1"), 8, h_out)
+    assert_eq(n, m)
+    for i in 0..n { assert_eq(tls_byte(h_big, i), tls_byte(h_out, i)) }
+    let rl = h_record(h_big, n)
+    assert_eq(tls_ch_key_share(h_rec, rl, 0x001d, h_key, 32), 32)
+    assert_eq(h_key[0], 0x22)
+}
+
+test "tls handshake: a cut ClientHello never yields a key share past its end" {
+    for i in 0..32 { h_random[i] = 0x11 }
+    for i in 0..32 { h_pub[i] = 0x22 }
+    let n = tls_build_client_hello_kx(h_random, 0x001d, h_pub, 32, tls_text("a.test"), 6, tls_text("http/1.1"), 8, h_big)
+    let rl = h_record(h_big, n)
+    let keyend = h_find_run(rl, 0x22) + 32
+    assert_eq(keyend > 32, true)
+    for cut in 0..keyend {
+        assert_ne(tls_ch_key_share(h_rec, cut, 0x001d, h_key, 32), 32)
+    }
+}
+
+test "tls handshake: a key share entry longer than its extension is refused" {
+    for i in 0..32 { h_random[i] = 0x11 }
+    for i in 0..32 { h_pub[i] = 0x22 }
+    let n = tls_build_client_hello_kx(h_random, 0x001d, h_pub, 32, tls_text("a.test"), 6, tls_text("http/1.1"), 8, h_big)
+    let rl = h_record(h_big, n)
+    let k = h_find_run(rl, 0x22)
+    assert_eq(tls_ch_key_share(h_rec, rl, 0x001d, h_key, 32), 32)
+    // The entry's length field sits just before the share: claim 0x0100 bytes.
+    tls_set(h_rec, k - 2, 0x01)
+    tls_set(h_rec, k - 1, 0x00)
+    assert_eq(tls_ch_key_share(h_rec, rl, 0x001d, h_key, 32) < 0, true)
+    // An extension whose length runs past the message is refused too.
+    tls_set(h_rec, k - 2, 0x00)
+    tls_set(h_rec, k - 1, 0x20)
+    tls_set(h_rec, k - 7, 0xff)
+    assert_eq(tls_ch_key_share(h_rec, rl, 0x001d, h_key, 32) < 0, true)
+}

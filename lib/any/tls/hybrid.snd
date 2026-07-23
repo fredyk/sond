@@ -1,0 +1,146 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// lib/any/tls/hybrid.snd: the TLS 1.3 key exchange by named group (RFC 8446 section 4.2.8).
+//
+//   x25519 (0x001d)            share = x25519 public key (32)
+//                              secret = x25519(priv, peer) (32)
+//   X25519MLKEM768 (0x11ec)    client share = ML-KEM-768 ek (1184) || x25519 public key (32)
+//                              server share = ML-KEM-768 ct (1088) || x25519 public key (32)
+//                              secret = ML-KEM shared secret (32) || x25519 secret (32)
+// The hybrid layout, ML-KEM first in all three, is draft-ietf-tls-ecdhe-mlkem's for this
+// group (the other hybrids put the classical part first; this one does not).
+//
+// Nothing here draws randomness: the caller hands it in (`rnd`), so the exchange is
+// reproducible in tests and the module stays free of any platform's RNG.
+//   client rnd = x25519 private (32) || ML-KEM d (32) || ML-KEM z (32)      96 bytes
+//   server rnd = x25519 private (32) || ML-KEM m (32)                        64 bytes
+// The client keeps `state` (TLS_KX_STATE_BYTES) between its share and the secret.
+//
+// A share of the wrong size, an ek whose coefficients are not reduced (FIPS 203 section 7.2)
+// and an all-zero x25519 result (RFC 8446 section 7.4.2) are refused with -1: the handshake
+// must stop there.
+
+include "any/crypto/dh/x25519.snd"
+include "any/crypto/pqc/mlkem.snd"
+
+let TLS_GROUP_X25519 = 0x001d
+let TLS_GROUP_X25519MLKEM768 = 0x11ec
+let TLS_KX_STATE_BYTES = 2432    // x25519 private (32) || ML-KEM-768 dk (2400)
+let TLS_KX_SHARE_MAX = 1216      // the largest share either side sends
+
+// The x25519 public key of the private key at sk[so..so + 32) into pk[po..po + 32).
+fn tls_kx_x25519_pub(sk: u8[], so: i64, pk: u8[], po: i64) {
+    let mut k: u8[32]
+    let mut base9: u8[32]
+    let mut out: u8[32]
+    for i in 0..32 {
+        k[i] = tls_kx_byte(sk, so + i)
+        base9[i] = 0
+    }
+    base9[0] = 9
+    x25519(k, base9, out)
+    for i in 0..32 { tls_kx_put(pk, po + i, out[i]) }
+}
+
+// x25519(sk[so..], peer[po..]) into out[oo..oo + 32); 1, or 0 if the result is all zero (a
+// low-order peer key).
+fn tls_kx_x25519_shared(sk: u8[], so: i64, peer: u8[], po: i64, out: u8[], oo: i64) -> i64 {
+    let mut k: u8[32]
+    let mut u: u8[32]
+    let mut r: u8[32]
+    for i in 0..32 {
+        k[i] = tls_kx_byte(sk, so + i)
+        u[i] = tls_kx_byte(peer, po + i)
+    }
+    x25519(k, u, r)
+    let mut acc = 0
+    for i in 0..32 {
+        acc = acc | r[i]
+        tls_kx_put(out, oo + i, r[i])
+    }
+    if acc == 0 { return 0 }
+    1
+}
+
+fn tls_kx_byte(b: u8[], i: i64) -> i64 {
+    if i < 0 { return 0 }
+    if i >= b.len { return 0 }
+    b[i]
+}
+
+fn tls_kx_put(b: u8[], i: i64, v: i64) {
+    if i >= 0 && i < b.len { b[i] = v & 0xFF }
+}
+
+// Bytes of the shared secret of `group`, or -1 for a group this side does not speak.
+fn tls_kx_secret_len(group: i64) -> i64 {
+    if group == TLS_GROUP_X25519 { return 32 }
+    if group == TLS_GROUP_X25519MLKEM768 { return 64 }
+    0 - 1
+}
+
+// The client's key share for `group` into `share`, keeping what it needs in `state`.
+// Returns the share's length, or -1 for an unknown group or a buffer too small for it.
+fn tls_kx_client_share(group: i64, rnd: u8[], state: u8[], share: u8[]) -> i64 {
+    if group == TLS_GROUP_X25519 {
+        if rnd.len < 32 || state.len < 32 || share.len < 32 { return 0 - 1 }
+        for i in 0..32 { tls_kx_put(state, i, tls_kx_byte(rnd, i)) }
+        tls_kx_x25519_pub(state, 0, share, 0)
+        return 32
+    }
+    if group == TLS_GROUP_X25519MLKEM768 {
+        if rnd.len < 96 || state.len < TLS_KX_STATE_BYTES || share.len < MLKEM768_EK_BYTES + 32 { return 0 - 1 }
+        for i in 0..32 { tls_kx_put(state, i, tls_kx_byte(rnd, i)) }
+        let d: u8[] = rnd[32:64]
+        let z: u8[] = rnd[64:96]
+        let dk: u8[] = state[32:state.len]
+        if mlkem768_keygen_internal(d, z, share, dk) != 0 { return 0 - 1 }
+        tls_kx_x25519_pub(state, 0, share, MLKEM768_EK_BYTES)
+        return MLKEM768_EK_BYTES + 32
+    }
+    0 - 1
+}
+
+// The shared secret from the server's share (`sshare`, `sshare_len` bytes) into `secret`.
+// Returns its length, or -1 if the share does not fit the group or x25519 gives zero.
+fn tls_kx_client_secret(group: i64, state: u8[], sshare: u8[], sshare_len: i64, secret: u8[]) -> i64 {
+    if sshare_len > sshare.len { return 0 - 1 }
+    if group == TLS_GROUP_X25519 {
+        if sshare_len != 32 || secret.len < 32 { return 0 - 1 }
+        if tls_kx_x25519_shared(state, 0, sshare, 0, secret, 0) == 0 { return 0 - 1 }
+        return 32
+    }
+    if group == TLS_GROUP_X25519MLKEM768 {
+        if sshare_len != MLKEM768_CT_BYTES + 32 || secret.len < 64 { return 0 - 1 }
+        if state.len < TLS_KX_STATE_BYTES { return 0 - 1 }
+        let dk: u8[] = state[32:state.len]
+        if mlkem768_decaps(dk, sshare, secret) != 0 { return 0 - 1 }
+        if tls_kx_x25519_shared(state, 0, sshare, MLKEM768_CT_BYTES, secret, 32) == 0 { return 0 - 1 }
+        return 64
+    }
+    0 - 1
+}
+
+// The server side: from the client's share for `group`, writes the server share into
+// `sshare` and the shared secret into `secret`. Returns the server share's length, or -1.
+fn tls_kx_server(group: i64, rnd: u8[], cshare: u8[], cshare_len: i64, sshare: u8[], secret: u8[]) -> i64 {
+    if cshare_len > cshare.len { return 0 - 1 }
+    if group == TLS_GROUP_X25519 {
+        if cshare_len != 32 || rnd.len < 32 || sshare.len < 32 || secret.len < 32 { return 0 - 1 }
+        tls_kx_x25519_pub(rnd, 0, sshare, 0)
+        if tls_kx_x25519_shared(rnd, 0, cshare, 0, secret, 0) == 0 { return 0 - 1 }
+        return 32
+    }
+    if group == TLS_GROUP_X25519MLKEM768 {
+        if cshare_len != MLKEM768_EK_BYTES + 32 || rnd.len < 64 { return 0 - 1 }
+        if sshare.len < MLKEM768_CT_BYTES + 32 || secret.len < 64 { return 0 - 1 }
+        if mlkem768_ek_check(cshare) == 0 { return 0 - 1 }
+        let m: u8[] = rnd[32:64]
+        if mlkem768_encaps_internal(cshare, m, secret, sshare) != 0 { return 0 - 1 }
+        tls_kx_x25519_pub(rnd, 0, sshare, MLKEM768_CT_BYTES)
+        if tls_kx_x25519_shared(rnd, 0, cshare, MLKEM768_EK_BYTES, secret, 32) == 0 { return 0 - 1 }
+        return MLKEM768_CT_BYTES + 32
+    }
+    0 - 1
+}

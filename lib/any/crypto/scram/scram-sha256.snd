@@ -1,0 +1,60 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// lib/any/crypto/scram/scram-sha256.snd: the client-side cryptographic core of
+// SCRAM-SHA-256 (RFC 5802, with the SHA-256 registration in RFC 7677). This module is
+// pure and socket-free: it does not touch the network, parse SASL messages, or manage
+// any state. The caller drives the SASL exchange, assembles the exact ASCII AuthMessage,
+// and provides every output buffer; these functions only perform the fixed key schedule
+// (SaltedPassword, ClientKey, StoredKey, ClientSignature, ClientProof, ServerKey,
+// ServerSignature) on top of primitives already verified elsewhere.
+//
+// All digests are 32 bytes (SHA-256 output). Output buffers are caller-provided in the
+// no-allocator style.
+
+include "any/crypto/kdf/pbkdf2-sha256.snd"
+include "any/crypto/kdf/hkdf-sha256.snd"
+include "any/crypto/hash/sha256.snd"
+include "any/text.snd"
+
+// The two fixed HMAC labels of the SCRAM key schedule, each exactly 10 ASCII bytes.
+let SCRAM_CLIENT_KEY_LABEL: string = "Client Key"
+let SCRAM_SERVER_KEY_LABEL: string = "Server Key"
+
+// SaltedPassword := PBKDF2-HMAC-SHA256(password, salt, iterations, dkLen = 32).
+// out32 receives the 32-byte salted password.
+fn scram_salted_password(pw: u8[pwlen], pwlen: i64, salt: u8[saltlen], saltlen: i64, iters: i64, out32: u8[32]) {
+    pbkdf2_sha256(pw, pwlen, salt, saltlen, iters, out32, 32)
+}
+
+// ClientKey := HMAC(SaltedPassword, "Client Key").
+fn scram_client_key(salted32: u8[32], out32: u8[32]) {
+    hmac_sha256(salted32, 32, text_view(SCRAM_CLIENT_KEY_LABEL), 10, out32)
+}
+
+// StoredKey := SHA256(ClientKey).
+fn scram_stored_key(clientkey32: u8[32], out32: u8[32]) {
+    sha256_hash(clientkey32, 32, out32)
+}
+
+// ClientSignature := HMAC(StoredKey, AuthMessage).
+fn scram_client_signature(storedkey32: u8[32], authmsg: u8[authlen], authlen: i64, out32: u8[32]) {
+    hmac_sha256(storedkey32, 32, authmsg, authlen, out32)
+}
+
+// ClientProof := ClientKey XOR ClientSignature (byte-wise over 32 bytes).
+fn scram_client_proof(clientkey32: u8[32], clientsig32: u8[32], out32: u8[32]) {
+    for i in 0..32 {
+        out32[i] = clientkey32[i] ^ clientsig32[i]
+    }
+}
+
+// ServerKey := HMAC(SaltedPassword, "Server Key").
+fn scram_server_key(salted32: u8[32], out32: u8[32]) {
+    hmac_sha256(salted32, 32, text_view(SCRAM_SERVER_KEY_LABEL), 10, out32)
+}
+
+// ServerSignature := HMAC(ServerKey, AuthMessage).
+fn scram_server_signature(serverkey32: u8[32], authmsg: u8[authlen], authlen: i64, out32: u8[32]) {
+    hmac_sha256(serverkey32, 32, authmsg, authlen, out32)
+}

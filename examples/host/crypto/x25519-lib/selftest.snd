@@ -1,0 +1,101 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+// Self-test for the X25519 library: includes it and checks RFC 7748 5.2 vector 1.
+//
+// Note: field operations (fe_add, fe_sub, fe_mul, fe_sq, fe_invert) are tested
+// in lib/any/crypto/dh/x25519_test.snd with algebraic properties. This file
+// exercises the public x25519(ptr) interface against the RFC test vector.
+
+include "any/crypto/dh/x25519.snd"
+
+// The byte of `b` at `i`, or 0 outside it.
+fn b_at(b: u8[], i: i64) -> i64 {
+    if i < 0 || i >= b.len { return 0 }
+    b[i]
+}
+
+// Writes the byte `v` at `i` of `b`; outside it, nothing.
+fn b_put(b: u8[], i: i64, v: i64) {
+    if i >= 0 && i < b.len { b[i] = v }
+}
+
+// ── RFC 7748 §5.2 Test Vectors ──
+
+let SCALAR_VEC: i64[32] = {
+    0xa5, 0x46, 0xe3, 0x6b, 0xf0, 0x52, 0x7c, 0x9d,
+    0x3b, 0x16, 0x15, 0x4b, 0x82, 0x46, 0x5e, 0xdd,
+    0x62, 0x14, 0x4c, 0x0a, 0xc1, 0xfc, 0x5a, 0x18,
+    0x50, 0x6a, 0x22, 0x44, 0xba, 0x44, 0x9a, 0xc4
+}
+
+let U_VEC: i64[32] = {
+    0xe6, 0xdb, 0x68, 0x67, 0x58, 0x30, 0x30, 0xdb,
+    0x35, 0x94, 0xc1, 0xa4, 0x24, 0xb1, 0x5f, 0x7c,
+    0x72, 0x66, 0x24, 0xec, 0x26, 0xb3, 0x35, 0x3b,
+    0x10, 0xa9, 0x03, 0xa6, 0xd0, 0xab, 0x1c, 0x4c
+}
+
+let EXPECTED_VEC: i64[32] = {
+    0xc3, 0xda, 0x55, 0x37, 0x9d, 0xe9, 0xc6, 0x90,
+    0x8e, 0x94, 0xea, 0x4d, 0xf2, 0x8d, 0x08, 0x4f,
+    0x32, 0xec, 0xcf, 0x03, 0x49, 0x1c, 0x71, 0xf7,
+    0x54, 0xb4, 0x07, 0x55, 0x77, 0xa2, 0x85, 0x52
+}
+
+fn main() -> i64 {
+    print("=== X25519 RFC 7748 self-test (x25519(ptr) library) ===")
+
+    print("=== RFC 7748 §5.2 Test Vector 1 ===")
+
+    // build packed-byte scalar/u from the module-level word-per-byte vectors
+    let scalar_b: u8[256]
+    let u_b: u8[256]
+    let mut i = 0
+    for i < 32 {
+        b_put(scalar_b, i, SCALAR_VEC[i])
+        b_put(u_b, i, U_VEC[i])
+        i = i + 1
+    }
+
+    // call the LIBRARY function with packed-byte buffers (peek8/poke8 convention)
+    let out_bytes: u8[256]
+    x25519(scalar_b, u_b, out_bytes)
+
+    // print output bytes (each 0-255) via peek8
+    print("output bytes: ")
+    i = 0
+    for i < 32 {
+        print_int(b_at(out_bytes, i))
+        if i < 31 { print(" ") }
+        i = i + 1
+    }
+    print("")
+
+    // print expected bytes (each 0-255)
+    print("expected bytes: ")
+    i = 0
+    for i < 32 {
+        print_int(EXPECTED_VEC[i])
+        if i < 31 { print(" ") }
+        i = i + 1
+    }
+    print("")
+
+    // compare word-by-word
+    let mut ok = 1
+    i = 0
+    for i < 32 {
+        if b_at(out_bytes, i) != EXPECTED_VEC[i] {
+            ok = 0
+        }
+        i = i + 1
+    }
+
+    if ok != 0 {
+        print("PASS: output matches RFC 7748 test vector 1")
+        0
+    } else {
+        print("FAIL")
+        1
+    }
+}

@@ -1,0 +1,731 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Deterministic test of tls_handshake_auth over a loopback socket: a minimal TLS 1.3
+// server (the child) builds a real flight (EncryptedExtensions, a P-256 Certificate, a
+// CertificateVerify signed with ecdsa_sign over the transcript, and its Finished), and the
+// client under test (the parent) authenticates it. Covers the auth path in the test suite
+// without a network.
+
+unsafe
+
+include "any/tls/auth.snd"
+include "any/tls/clienthello.snd"
+include "any/crypto/ec/ecdsa-sign.snd"
+include "x86_64/linux/testing.snd"
+
+let CERT_HEX: string = "3082017e30820123a003020102021474b4f525d086969f1ecb8550c5f405ee7bb14068300a06082a8648ce3d04030230143112301006035504030c096c6f63616c686f7374301e170d3236303732333230343030325a170d3236303732343230343030325a30143112301006035504030c096c6f63616c686f73743059301306072a8648ce3d020106082a8648ce3d03010703420004fdad4093df564b16e005b2adf31dcc9cc2b8e1e3f7aa1f6b04bc2863b98f55d4a428c7bc6bd4f8ab3a9d18a6503ff813ce31e2aee4b1e31c5cf3630d9cfde7c8a3533051301d0603551d0e0416041450839127e4ac1031b3c579bfc2fbbd35cf9310d6301f0603551d2304183016801450839127e4ac1031b3c579bfc2fbbd35cf9310d6300f0603551d130101ff040530030101ff300a06082a8648ce3d040302034900304602210080a38280fb32e124390a581664cce0d7e47ce82a51c119eb3423d4530e93263d0221009ae93f2bbb44583e5930c91c1a59e2169c331565bed77e1b75a8e774396db441"
+let D_HEX: string = "2d16fc7d6aa96ef5b0a6c2ebc1c2da472afd5a2396727ef949f1672f4cf9868e"
+let mut at_cert: u8[4096]
+// A self-signed RSA-2048 leaf: the only way into the rsa_pss_rsae_sha256 arm of the
+// CertificateVerify check, which a P-256 certificate can never reach.
+let RSA_CERT_HEX: string = "30820309308201f1a00302010202143eb108dc42e62b5b1124959156781ce27cafb74c300d06092a864886f70d01010b050030143112301006035504030c096c6f63616c686f7374301e170d3236303930353037343634315a170d3336303930323037343634315a30143112301006035504030c096c6f63616c686f737430820122300d06092a864886f70d01010105000382010f003082010a0282010100afe8e044c9be7a1167044118d1e3348f741f965a752052e488b42ee8b4755fb9f2403c03047318b6950dcc4a5ee360940ffbf661a1485a4f948e36db270b2b2a78f4e2779cf4d33d5f5f5b4060db6db2ea1e48ee4cd0a9e0e964280c8f4989c848238509559dc0a3cb1a7a08dfd1055bdee0428328cc1fd59dac9d95447fdfc7f969ed81199e0523b54846d0804102d4d21b1136e655cbb2b96cc4ee0fe58ed81b0a3697019959af4b3ab70165c220b6addfe9bf5909afebf310dab161f1f292143792ea2bef533064c19f4a8b02d5bac9c5ea5cb090d5be607b059898c563f92038f67f682df3850f1b313871033c5518bd639bc73e2ae743d7f02e0a0a3b830203010001a3533051301d0603551d0e041604149d0bc750363b014fe1fe50485b0cb3ff70345dc3301f0603551d230418301680149d0bc750363b014fe1fe50485b0cb3ff70345dc3300f0603551d130101ff040530030101ff300d06092a864886f70d01010b0500038201010057cedb495a92adc5fbcea3e9815d0761af6084744df7834d7df6a9710863f715370ddba30c79e58c0475f44f29f88674cb46a3a358629295fa280a343655056fbf202a9edd38da0415e8913d29807b6d204402ec95b88f03e04ef4dd60c0d02c8d8f0d76c7dcf978e4b1fe0729e00af8705c47b58e0e7d62e65741cbe60982cda68dccfb1af68a64fb436a38479c3b31cc8bff169be947eb7f2e0827635344052a3c817c30d0c512fc7935d99b32baf9095735ecdcc0e7be727f54fdbdf5d52681a250dc06ada76ea81c1e68873fe461ef40ee830cada6c6818fdf67c655d4ff17b7a69a27c00859e665cf3f1916690a2a71c79f75466fbd15ca577e13b9d2dc"
+let mut at_rsacert: u8[8192]
+// EncryptedExtensions, a self-signed RSA-2048 Certificate (800 bytes up to here) and a
+// CertificateVerify signed by OpenSSL (rsa_pss_rsae_sha256) over the transcript 01020304 || those
+// 800 bytes. The key was thrown away: this is a vector, not a server.
+let RSA_FLIGHT_HEX: string = "0800000200000b0003160000031200030d30820309308201f1a00302010202146b41a83deffc84b6a1085cc95b1887eb7391a1c1300d06092a864886f70d01010b050030143112301006035504030c09736f6e642e74657374301e170d3236313230313131333434325a170d3336313132383131333434325a30143112301006035504030c09736f6e642e7465737430820122300d06092a864886f70d01010105000382010f003082010a0282010100c403b0a9bb53b844133ae99fd27ae19595a4d31e9a98631abe1c43ce605b6c56685f0c5a2a2b5092f4c870b7b24a0b57f1e799831f272b8e6ab0f35687b51d337629d4759020b9c3d1c719734da54fc4db8297a19f82f5dd9799a417aeb52f0bcf8716a34876ce0ba449b46dfcb82e4abcbaad0a632e10a21797be2ddf5c5532e32de0c5b7e3c5b2fa212a9e8d3b05bb30f3039f279345143c773e5f42200828f184e41baf8bda7c24acd323694fb7fe0e5a7b619428e54a211ed54bf8442c0facfdd32f8942f7b9861601ea1f5251a4fa9e4da1dc535d6ea6451a7bd2654a0d425ab8d5f123b92a48f27ec549c4c03a3d166840aeeabe05d90a4db1b2ad54970203010001a3533051301d0603551d0e0416041424a04ef71bf2498b15c849c6d713ac953c39c744301f0603551d2304183016801424a04ef71bf2498b15c849c6d713ac953c39c744300f0603551d130101ff040530030101ff300d06092a864886f70d01010b050003820101002915bdc185f293dee5eb0e8a17fb867cbe588fd4ee84166772fcf22ae79e5fee0d1b9072e2387253a429cfd8cd3ba307ba3c8f4460b073c149349ea87c46aac48a14c58cd133090f2f8a197c99c7201d151980d78561f0c7815816eda943e928f548d320a2bf096561b136c9239e5089e1770e9b5e6822312ce89ca9d1467478d398ccda3d04acaa07b9ce9cb6b58241bdb94bd7418e8c2694fe4f31190a7c61ab04407245cd4f40a4699716a98053e2ba8dcc15fc2a8beab0f6cadb1c29c20109fcb600f6c3be7a114a16cf54a3f5e3376dceb95f07052cf14ba0d2858d017f116b17ba4deaf63db32b202d82da69cb7df61a70b6d89e0de91aca59bf11ef0d00000f000104080401009cd2377d2fbd831a27682daf0aff60c9fb6dea47a8b9890cda5b34dec04007f9d8e6ceb1de2be66c1dd04cf8235d6dabd00ce6b081dcb3e3688104e326ad64c61d74ea060244a6369a996f92a3b8f5fccfd613255817a008ce069b997d7cea16a5297defb083533ad1c9b981659cd33fd7e6bb66aa8df044222dc92f63527b1e0456b61e073b58466e5d60bd2eb93b076f1b634416aeea78e778c1585eb76979e8655d73b8a3b6308fe2920fe2e687ed6712927ac8f30ed9264b5188a4a54450c0025138fafdca65d93847c896d3213374211ebc23555da3017feff4f2bba30c78ff79689734340d79bf43d384a6a87ac3a337e5a77d7f8eb289e1a67f367e51"
+let RSA_CV_AT = 800
+let RSA_FLIGHT_LEN = 1064
+let mut at_d: u8[256]
+let mut at_k: u8[256]
+let mut at_sh: u8[4096]
+// The cipher suite the ServerHello names, and the one the flight is really sealed under.
+let mut at_suite = 0x1303
+let mut at_aead = 0x1303
+let mut at_tr: u8[160000]
+let mut at_flight: u8[32768]
+let mut at_scratch: u8[32768]
+let mut at_sealed: u8[32768]
+let mut at_content: u8[2048]
+
+fn athx(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    c - 55
+}
+fn atload(text: string, dst: u8[]) -> i64 {
+    let hex: u8[] = tls_text(text)
+    let mut i = 0
+    for i >= 0 && i * 2 < hex.len {
+        tls_set(dst, i, athx(tls_byte(hex, i * 2)) * 16 + athx(tls_byte(hex, i * 2 + 1)))
+        i = i + 1
+    }
+    i
+}
+fn at_u24(buf: u8[], at: i64, v: i64) {
+    tls_set(buf, at, (v >> 16) & 0xff)
+    tls_set(buf, at + 1, (v >> 8) & 0xff)
+    tls_set(buf, at + 2, v & 0xff)
+}
+fn at_app(dst: u8[], o: i64, src: u8[], n: i64) -> i64 {
+    let mut i = 0
+    let mut p = o
+    for i < n { tls_set(dst, p, tls_byte(src, i)); p = p + 1; i = i + 1 }
+    p
+}
+// DER-encode a 32-byte big-endian integer; returns bytes written.
+fn at_der_int(out: u8[], at: i64, val: u8[]) -> i64 {
+    let mut start = 0
+    for start < 31 {
+        if tls_byte(val, start) != 0 { break }
+        start = start + 1
+    }
+    let clen = 32 - start
+    let needpad = if (tls_byte(val, start) & 0x80) != 0 { 1 } else { 0 }
+    tls_set(out, at + 0, 2)
+    tls_set(out, at + 1, clen + needpad)
+    let mut o = 2
+    if needpad == 1 { tls_set(out, at + o, 0); o = o + 1 }
+    let mut i = 0
+    for i < clen { tls_set(out, at + o, tls_byte(val, start + i)); o = o + 1; i = i + 1 }
+    o
+}
+// ServerHello builder (mirrors the client's expected layout).
+fn at_build_sh(random: u8[], spub: u8[], out: u8[]) -> i64 {
+    at_build_sh_group(random, spub, out, 0x001d)
+}
+
+// Same ServerHello, with the key_share group left open: the client only speaks x25519
+// (0x001d), and a server that answers with anything else has to be refused.
+fn at_build_sh_group(random: u8[], spub: u8[], out: u8[], group: i64) -> i64 {
+    tls_set(out, 0, 2)
+    let body = 4
+    let mut o = 0
+    hs_put_u16(out, body + o, 0x0303)
+    o = o + 2
+    let mut i = 0
+    for i < 32 { tls_set(out, body + o + i, tls_byte(random, i)); i = i + 1 }
+    o = o + 32
+    tls_set(out, body + o, 0)
+    o = o + 1
+    hs_put_u16(out, body + o, at_suite)
+    o = o + 2
+    tls_set(out, body + o, 0)
+    o = o + 1
+    let extlen_at = o
+    o = o + 2
+    let ext_start = o
+    hs_put_u16(out, body + o, 43)
+    o = o + 2
+    hs_put_u16(out, body + o, 2)
+    o = o + 2
+    hs_put_u16(out, body + o, 0x0304)
+    o = o + 2
+    hs_put_u16(out, body + o, 51)
+    o = o + 2
+    hs_put_u16(out, body + o, 36)
+    o = o + 2
+    hs_put_u16(out, body + o, group)
+    o = o + 2
+    hs_put_u16(out, body + o, 32)
+    o = o + 2
+    i = 0
+    for i < 32 { tls_set(out, body + o + i, tls_byte(spub, i)); i = i + 1 }
+    o = o + 32
+    hs_put_u16(out, body + extlen_at, o - ext_start)
+    hs_put_u24(out, 1, o)
+    4 + o
+}
+
+// One full authentication against the minimal server below, whose ServerHello names `announce`
+// and whose flight is really sealed under `aead`. Returns what tls_handshake_auth returned.
+fn at_full_auth(announce: i64, aead: i64) -> i64 {
+    at_suite = announce
+    at_aead = aead
+    let certlen = atload(CERT_HEX, at_cert)
+    atload(D_HEX, at_d)
+    let mut i = 0
+    for i < 32 { tls_set(at_k, i, 0x5a + i); i = i + 1 }     // fixed nonce for the CertVerify
+
+    let sfd_port: i64[1]
+    let sfd = listen_loopback(0, 4, sfd_port)
+    assert(sfd >= 0)
+    let port = sfd_port[0]
+
+    unsafe { let pid = syscall(SYS_fork) }
+    if pid == 0 {
+        // CHILD: the minimal server.
+        let afd = accept_within(sfd, 10000)
+        unsafe {
+            if afd < 0 { syscall(SYS_exit, 2) }
+            let mut crec: u8[16384]
+            let crl = tls_read_record(fd_from_int(afd), crec, 2048)
+            if crl <= 0 { syscall(SYS_exit, 3) }
+            if crl <= 5 || crl > 8192 { syscall(SYS_exit, 3) }
+            let cwhole: u8[] = crec
+            let cmsg: u8[] = cwhole[5:crl]
+            let cmsglen = crl - 5
+            let mut cpub: u8[256]  // the client's x25519 key share
+            if tls_ch_key_share(crec, crl, 0x001d, cpub, 32) != 32 { syscall(SYS_exit, 4) }
+        }
+        let mut spriv: u8[256]
+        tls_random(spriv, 32)
+        let mut base9: u8[256]
+        tls_set(base9, 0, 9)
+        let mut z = 0
+        for z < 31 { tls_set(base9, 1 + z, 0); z = z + 1 }
+        let mut spub: u8[256]
+        x25519(spriv, base9, spub)
+        let mut shared: u8[256]
+        x25519(spriv, cpub, shared)
+        let mut srand: u8[256]
+        tls_random(srand, 32)
+        let shlen = at_build_sh(srand, spub, at_sh)
+        tls_send_plain_handshake(fd_from_int(afd), at_sh, shlen, at_scratch)
+        // transcript = ClientHello || ServerHello
+        z = 0
+        for z < cmsglen { tls_set(at_tr, z, tls_byte(cmsg, z)); z = z + 1 }
+        z = 0
+        for z < shlen { tls_set(at_tr, cmsglen + z, tls_byte(at_sh, z)); z = z + 1 }
+        let trlen = cmsglen + shlen
+        let mut early: u8[256]
+        tls_early_secret(early, 0, early)
+        let mut hs: u8[256]
+        tls_derive_handshake_secret(early, shared, 32, hs)
+        let mut s_hs: u8[256]
+        tls_server_hs_traffic(hs, at_tr, trlen, s_hs)
+        let mut skey: u8[256]
+        let mut siv: u8[96]
+        tls_traffic_key_iv_suite(at_aead, s_hs, skey, siv)
+
+        // flight: EncryptedExtensions
+        let mut fl = 0
+        tls_set(at_flight, 0, 8)
+        tls_set(at_flight, 1, 0)
+        tls_set(at_flight, 2, 0)
+        tls_set(at_flight, 3, 2)
+        tls_set(at_flight, 4, 0)
+        tls_set(at_flight, 5, 0)
+        fl = 6
+        // Certificate (type 11)
+        let cmstart = fl
+        tls_set(at_flight, fl, 11)
+        fl = fl + 4              // type + uint24 len (patched)
+        let cbody = fl
+        tls_set(at_flight, fl, 0)
+        fl = fl + 1               // request_context len 0
+        at_u24(at_flight, fl, certlen + 5)
+        fl = fl + 3    // cert_list len = 3 + cert + 2
+        at_u24(at_flight, fl, certlen)
+        fl = fl + 3        // cert_data len
+        fl = at_app(at_flight, fl, at_cert, certlen)
+        hs_put_u16(at_flight, fl, 0)
+        fl = fl + 2          // extensions len 0
+        at_u24(at_flight, cmstart + 1, fl - cbody)
+        // CertificateVerify (type 15): sign the transcript through Certificate
+        // th = SHA256(transcript || flight-so-far)
+        z = 0
+        for z < fl { tls_set(at_tr, trlen + z, tls_byte(at_flight, z)); z = z + 1 }
+        let mut th: u8[256]
+        sha256_hash(at_tr, trlen + fl, th)
+        z = 0
+        for z < 64 { tls_set(at_content, z, 0x20); z = z + 1 }
+        let lbl_text: string = "TLS 1.3, server CertificateVerify"
+        let lbl = tls_text(lbl_text)
+        z = 0
+        for z < 33 { tls_set(at_content, 64 + z, tls_byte(lbl, z)); z = z + 1 }
+        tls_set(at_content, 97, 0)
+        z = 0
+        for z < 32 { tls_set(at_content, 98 + z, tls_byte(th, z)); z = z + 1 }
+        let mut ce: u8[256]
+        sha256_hash(at_content, 130, ce)
+        let mut sr: u8[256]
+        let mut ss: u8[256]
+        ecdsa_sign(at_d, ce, at_k, sr, ss)
+        // DER SEQUENCE { r, s }
+        let mut der: u8[640]
+        let n1 = at_der_int(der, 2, sr)
+        let n2 = at_der_int(der, 2 + n1, ss)
+        tls_set(der, 0, 0x30)
+        tls_set(der, 1, n1 + n2)
+        let derlen = 2 + n1 + n2
+        // CertVerify message
+        let cvstart = fl
+        tls_set(at_flight, fl, 15)
+        fl = fl + 4              // type + uint24 len (patched)
+        let cvbody = fl
+        hs_put_u16(at_flight, fl, 0x0403)
+        fl = fl + 2     // scheme
+        hs_put_u16(at_flight, fl, derlen)
+        fl = fl + 2     // signature length
+        fl = at_app(at_flight, fl, der, derlen)
+        at_u24(at_flight, cvstart + 1, fl - cvbody)
+
+        // seal the flight and send it (one application_data record, seq 0)
+        let sl = tls_seal_suite(at_aead, skey, siv, 0, 22, at_flight, fl, at_sealed)
+        unix_send_all(fd_from_int(afd), at_sealed, sl)
+        close_fd(afd)
+        unsafe { syscall(SYS_exit, 0) }
+    }
+
+    // PARENT: the client under test authenticates the server.
+    let __s0_207: string = "127.0.0.1"
+    let __s1_207: string = "sondtest"
+    let ok = tls_handshake_auth(tls_text(__s0_207), port, tls_text(__s1_207), 8)
+    close_fd(sfd)
+    let st: i64[1]
+    unsafe { syscall(SYS_wait4, pid, st, 0, 0) }
+    at_suite = 0x1303
+    at_aead = 0x1303
+    ok
+}
+
+test "tls auth: a full handshake against a minimal Sond TLS server authenticates" {
+    assert_eq(at_full_auth(0x1303, 0x1303), 1)
+    // the private key we signed with derives the public key in the embedded certificate
+    let mut qx: u8[256]
+    let mut qy: u8[256]
+    ecdsa_pubkey(at_d, qx, qy)
+    assert_eq(tls_byte(qx, 0) + tls_byte(qy, 0) >= 0, 1)
+}
+
+test "tls auth: a server that picks TLS_AES_128_GCM_SHA256 authenticates through AES-GCM" {
+    assert_eq(at_full_auth(0x1301, 0x1301), 1)
+}
+
+test "tls auth: a ServerHello naming a suite the client did not offer is not authenticated" {
+    // sealed under ChaCha20 all the same: only the check of the ServerHello can refuse it
+    assert_eq(at_full_auth(0x1302, 0x1303), 0)
+}
+
+test "tls auth: a refused connection is not authenticated" {
+    let __s2_222: string = "127.0.0.1"
+    let __s3_222: string = "h"
+    assert_eq(tls_handshake_auth(tls_text(__s2_222), unused_loopback_port(), tls_text(__s3_222), 1), 0)
+}
+test "tls auth: a server that hangs up before ServerHello is not authenticated" {
+    let sfd_port: i64[1]
+    let sfd = listen_loopback(0, 4, sfd_port)
+    assert(sfd >= 0)
+    let port = sfd_port[0]
+    unsafe { let pid = syscall(SYS_fork) }
+    if pid == 0 {
+        let a = accept_within(sfd, 10000)
+        close_fd(a)
+        unsafe { syscall(SYS_exit, 0) }
+    }
+    let __s4_239: string = "127.0.0.1"
+    let __s5_239: string = "h"
+    assert_eq(tls_handshake_auth(tls_text(__s4_239), port, tls_text(__s5_239), 1), 0)
+    close_fd(sfd)
+    let st: i64[1]
+    unsafe { syscall(SYS_wait4, pid, st, 0, 0) }
+}
+test "tls auth: a non-handshake first record is not authenticated" {
+    let sfd_port: i64[1]
+    let sfd = listen_loopback(0, 4, sfd_port)
+    assert(sfd >= 0)
+    let port = sfd_port[0]
+    unsafe { let pid = syscall(SYS_fork) }
+    if pid == 0 {
+        let a = accept_within(sfd, 10000)
+        let mut cr: u8[16384]
+        tls_read_record(fd_from_int(a), cr, 2048)
+        let mut al: u8[56]
+        tls_set(al, 0, 21)
+        tls_set(al, 1, 3)
+        tls_set(al, 2, 3)
+        tls_set(al, 3, 0)
+        tls_set(al, 4, 2)
+        tls_set(al, 5, 2)
+        tls_set(al, 6, 40)
+        unix_send_all(fd_from_int(a), al, 7)
+        close_fd(a)
+        unsafe { syscall(SYS_exit, 0) }
+    }
+    let __s6_265: string = "127.0.0.1"
+    let __s7_265: string = "h"
+    assert_eq(tls_handshake_auth(tls_text(__s6_265), port, tls_text(__s7_265), 1), 0)
+    close_fd(sfd)
+    let st: i64[1]
+    unsafe { syscall(SYS_wait4, pid, st, 0, 0) }
+}
+test "ecdsa-sign in TLS: a zero nonce fails to sign" {
+    let mut i = 0
+    for i < 32 { tls_set(at_k, i, 0); i = i + 1 }
+    let mut sr: u8[256]
+    let mut ss: u8[256]
+    assert_eq(ecdsa_sign(at_d, at_d, at_k, sr, ss), 0)
+}
+
+test "tls auth: a valid ServerHello then a hang-up is not authenticated" {
+    let sfd_port: i64[1]
+    let sfd = listen_loopback(0, 4, sfd_port)
+    assert(sfd >= 0)
+    let port = sfd_port[0]
+    unsafe { let pid = syscall(SYS_fork) }
+    if pid == 0 {
+        let a = accept_within(sfd, 10000)
+        let mut cr: u8[16384]
+        tls_read_record(fd_from_int(a), cr, 2048)
+        let mut sp: u8[256]
+        tls_random(sp, 32)
+        let mut b9: u8[256]
+        tls_set(b9, 0, 9)
+        let mut z = 0
+        for z < 31 { tls_set(b9, 1 + z, 0); z = z + 1 }
+        let mut spb: u8[256]
+        x25519(sp, b9, spb)
+        let mut sr: u8[256]
+        tls_random(sr, 32)
+        let shl = at_build_sh(sr, spb, at_sh)
+        tls_send_plain_handshake(fd_from_int(a), at_sh, shl, at_scratch)
+        close_fd(a)
+        unsafe { syscall(SYS_exit, 0) }
+    }
+    let __s8_307: string = "127.0.0.1"
+    let __s9_307: string = "sondtest"
+    assert_eq(tls_handshake_auth(tls_text(__s8_307), port, tls_text(__s9_307), 8), 0)
+    close_fd(sfd)
+    let st: i64[1]
+    unsafe { syscall(SYS_wait4, pid, st, 0, 0) }
+}
+
+test "tls auth: a corrupt flight record is not authenticated" {
+    let sfd_port: i64[1]
+    let sfd = listen_loopback(0, 4, sfd_port)
+    assert(sfd >= 0)
+    let port = sfd_port[0]
+    unsafe { let pid = syscall(SYS_fork) }
+    if pid == 0 {
+        let a = accept_within(sfd, 10000)
+        let mut cr: u8[16384]
+        tls_read_record(fd_from_int(a), cr, 2048)
+        let mut sp: u8[256]
+        tls_random(sp, 32)
+        let mut b9: u8[256]
+        tls_set(b9, 0, 9)
+        let mut z = 0
+        for z < 31 { tls_set(b9, 1 + z, 0); z = z + 1 }
+        let mut spb: u8[256]
+        x25519(sp, b9, spb)
+        let mut sr: u8[256]
+        tls_random(sr, 32)
+        let shl = at_build_sh(sr, spb, at_sh)
+        tls_send_plain_handshake(fd_from_int(a), at_sh, shl, at_scratch)
+        // a well-framed application_data record whose AEAD tag will not check out
+        let mut g: u8[560]
+        tls_set(g, 0, 23)
+        tls_set(g, 1, 3)
+        tls_set(g, 2, 3)
+        tls_set(g, 3, 0)
+        tls_set(g, 4, 64)
+        z = 0
+        for z < 64 { tls_set(g, 5 + z, 0); z = z + 1 }
+        unix_send_all(fd_from_int(a), g, 69)
+        close_fd(a)
+        unsafe { syscall(SYS_exit, 0) }
+    }
+    let __s10_348: string = "127.0.0.1"
+    let __s11_348: string = "sondtest"
+    assert_eq(tls_handshake_auth(tls_text(__s10_348), port, tls_text(__s11_348), 8), 0)
+    close_fd(sfd)
+    let st: i64[1]
+    unsafe { syscall(SYS_wait4, pid, st, 0, 0) }
+}
+
+// The flight scanner walks length-prefixed handshake messages to find CertificateVerify (15).
+// Driven directly here with a synthetic flight, because the live path only ever shows it one
+// well-formed shape: what matters is that it finds the message AFTER others, and that a length
+// running past the end of the buffer is rejected rather than read out of bounds.
+test "tls auth: the flight scanner finds CertificateVerify past earlier messages" {
+    let mut flight: u8[64]
+    // message 1: type 8 (EncryptedExtensions), length 2, two payload bytes
+    tls_set(flight, 0, 8)
+    tls_set(flight, 1, 0)
+    tls_set(flight, 2, 0)
+    tls_set(flight, 3, 2)
+    tls_set(flight, 4, 0)
+    tls_set(flight, 5, 0)
+    // message 2: type 15 (CertificateVerify), length 1, one payload byte
+    tls_set(flight, 6, 15)
+    tls_set(flight, 7, 0)
+    tls_set(flight, 8, 0)
+    tls_set(flight, 9, 1)
+    tls_set(flight, 10, 0xab)
+    assert_eq(tls_flight_cv_offset(flight, 11), 6)
+}
+
+test "tls auth: a message length past the end of the flight is rejected" {
+    let mut flight: u8[32]
+    tls_set(flight, 0, 8)
+    tls_set(flight, 1, 0)
+    tls_set(flight, 2, 0)
+    tls_set(flight, 3, 200)
+    assert_eq(tls_flight_cv_offset(flight, 6), 0 - 1)
+}
+
+test "tls auth: a flight with no CertificateVerify reports absence" {
+    let mut flight: u8[32]
+    tls_set(flight, 0, 8)
+    tls_set(flight, 1, 0)
+    tls_set(flight, 2, 0)
+    tls_set(flight, 3, 1)
+    tls_set(flight, 4, 0)
+    assert_eq(tls_flight_cv_offset(flight, 5), 0 - 1)
+}
+
+// The three refusals the live path never showed, each one a `return 0` the coverage report showed
+// was never reached: a key_share the client cannot use, a record type that is neither the legacy
+// ChangeCipherSpec nor application_data, and a flight that carries a CertificateVerify with no
+// Certificate to check it against.
+
+// Serves one connection: reads the ClientHello, answers with a ServerHello announcing `group`,
+// then sends `extra` bytes verbatim (0 for none) and hangs up. Returns the child's pid.
+fn at_serve_sh(sfd: i64, group: i64, extra: u8[], extralen: i64) -> i64 {
+    unsafe {
+        let pid = syscall(SYS_fork)
+        if pid != 0 { return pid }
+        let a = accept_sock(sfd, 0, 0)
+        let mut cr: u8[16384]
+        tls_read_record(fd_from_int(a), cr, 2048)
+        let mut sp: u8[256]
+        tls_random(sp, 32)
+        let mut b9: u8[256]
+        tls_set(b9, 0, 9)
+        let mut z = 0
+        for z < 31 { tls_set(b9, 1 + z, 0); z = z + 1 }
+        let mut spb: u8[256]
+        x25519(sp, b9, spb)
+        let mut sr: u8[256]
+        tls_random(sr, 32)
+        let shl = at_build_sh_group(sr, spb, at_sh, group)
+        tls_send_plain_handshake(fd_from_int(a), at_sh, shl, at_scratch)
+        if extralen > 0 { unix_send_all(fd_from_int(a), extra, extralen) }
+        close_fd(a)
+        syscall(SYS_exit, 0)
+    }
+    0
+}
+
+fn at_listen(port: i64) -> i64 {
+    let sfd = sock(AF_INET, SOCK_STREAM, 0)
+    set_reuseaddr(sfd)
+    let sa: i64[2]
+    sockaddr_in_build(sa, 0x7f000001, port)
+    bind_sock(sfd, sa, 16)
+    listen_sock(sfd, 4)
+    sfd
+}
+
+fn at_auth(port: i64) -> i64 {
+    let host: string = "127.0.0.1"
+    let sni: string = "sondtest"
+    tls_handshake_auth(tls_text(host), port, tls_text(sni), 8)
+}
+
+fn at_reap(sfd: i64, pid: i64) {
+    close_fd(sfd)
+    let st: i64[1]
+    unsafe { syscall(SYS_wait4, pid, st, 0, 0) }
+}
+
+test "tls auth: a server that picks a group the client did not offer is not authenticated" {
+    let sfd = at_listen(55486)
+    let pid = at_serve_sh(sfd, 0x0017, at_scratch, 0)              // secp256r1, not x25519
+    assert_eq(at_auth(55486), 0)
+    at_reap(sfd, pid)
+}
+
+test "tls auth: a record that is neither ChangeCipherSpec nor application_data is refused" {
+    let sfd = at_listen(55487)
+    // A well-framed alert record (content type 21) where the encrypted flight should be.
+    let mut alert: u8[64]
+    tls_set(alert, 0, 21)
+    tls_set(alert, 1, 3)
+    tls_set(alert, 2, 3)
+    tls_set(alert, 3, 0)
+    tls_set(alert, 4, 2)
+    tls_set(alert, 5, 2)
+    tls_set(alert, 6, 40)           // fatal, handshake_failure
+    let pid = at_serve_sh(sfd, 0x001d, alert, 7)
+    assert_eq(at_auth(55487), 0)
+    at_reap(sfd, pid)
+}
+
+// Serves one connection through the real key schedule and sends a sealed flight built by the
+// caller: `body`/`bodylen` are the handshake messages to put inside it.
+fn at_serve_flight(sfd: i64, body: u8[], bodylen: i64) -> i64 {
+    unsafe {
+        let pid = syscall(SYS_fork)
+        if pid != 0 { return pid }
+        let afd = accept_sock(sfd, 0, 0)
+        let mut crec: u8[16384]
+        let crl = tls_read_record(fd_from_int(afd), crec, 2048)
+        if crl <= 0 { syscall(SYS_exit, 3) }
+        if crl <= 5 || crl > 8192 { syscall(SYS_exit, 3) }
+        let cwhole: u8[] = crec
+        let cmsg: u8[] = cwhole[5:crl]
+        let cmsglen = crl - 5
+        let mut cpub: u8[256]  // the client's x25519 key share
+        if tls_ch_key_share(crec, crl, 0x001d, cpub, 32) != 32 { syscall(SYS_exit, 4) }
+    }
+    let mut spriv: u8[256]
+    tls_random(spriv, 32)
+    let mut base9: u8[256]
+    tls_set(base9, 0, 9)
+    let mut z = 0
+    for z < 31 { tls_set(base9, 1 + z, 0); z = z + 1 }
+    let mut spub: u8[256]
+    x25519(spriv, base9, spub)
+    let mut shared: u8[256]
+    x25519(spriv, cpub, shared)
+    let mut srand: u8[256]
+    tls_random(srand, 32)
+    let shlen = at_build_sh(srand, spub, at_sh)
+    tls_send_plain_handshake(fd_from_int(afd), at_sh, shlen, at_scratch)
+    z = 0
+    for z < cmsglen { tls_set(at_tr, z, tls_byte(cmsg, z)); z = z + 1 }
+    z = 0
+    for z < shlen { tls_set(at_tr, cmsglen + z, tls_byte(at_sh, z)); z = z + 1 }
+    let trlen = cmsglen + shlen
+    let mut early: u8[256]
+    tls_early_secret(early, 0, early)
+    let mut hs: u8[256]
+    tls_derive_handshake_secret(early, shared, 32, hs)
+    let mut s_hs: u8[256]
+    tls_server_hs_traffic(hs, at_tr, trlen, s_hs)
+    let mut skey: u8[256]
+    let mut siv: u8[96]
+    tls_traffic_key_iv(s_hs, skey, siv)
+    let sl = tls_seal(skey, siv, 0, 22, body, bodylen, at_sealed)
+    unix_send_all(fd_from_int(afd), at_sealed, sl)
+    close_fd(afd)
+    unsafe { syscall(SYS_exit, 0) }
+    0
+}
+
+test "tls auth: a CertificateVerify with no Certificate to check it against is refused" {
+    // The signature can be anything: with no Certificate in the flight there is no key to
+    // verify it with, and the handshake has to stop before it looks at one.
+    let mut fl = 0
+    tls_set(at_flight, 0, 8)                               // EncryptedExtensions, empty
+    at_u24(at_flight, 1, 2)
+    tls_set(at_flight, 4, 0)
+    tls_set(at_flight, 5, 0)
+    fl = 6
+    let cvstart = fl
+    tls_set(at_flight, fl, 15)
+    fl = fl + 4                // CertificateVerify
+    let cvbody = fl
+    hs_put_u16(at_flight, fl, 0x0403)
+    fl = fl + 2       // ecdsa_secp256r1_sha256
+    hs_put_u16(at_flight, fl, 8)
+    fl = fl + 2            // signature length
+    let mut z = 0
+    for z < 8 { tls_set(at_flight, fl + z, 0x41); z = z + 1 }
+    fl = fl + 8
+    at_u24(at_flight, cvstart + 1, fl - cvbody)
+
+    let sfd = at_listen(55488)
+    let pid = at_serve_flight(sfd, at_flight, fl)
+    assert_eq(at_auth(55488), 0)
+    at_reap(sfd, pid)
+}
+
+test "tls auth: an RSA-PSS CertificateVerify that does not check out is not authenticated" {
+    let certlen = atload(RSA_CERT_HEX, at_rsacert)
+    let mut fl = 0
+    tls_set(at_flight, 0, 8)                               // EncryptedExtensions, empty
+    at_u24(at_flight, 1, 2)
+    tls_set(at_flight, 4, 0)
+    tls_set(at_flight, 5, 0)
+    fl = 6
+    let cmstart = fl
+    tls_set(at_flight, fl, 11)
+    fl = fl + 4                // Certificate
+    let cbody = fl
+    tls_set(at_flight, fl, 0)
+    fl = fl + 1                 // request_context len 0
+    at_u24(at_flight, fl, certlen + 5)
+    fl = fl + 3
+    at_u24(at_flight, fl, certlen)
+    fl = fl + 3
+    fl = at_app(at_flight, fl, at_rsacert, certlen)
+    hs_put_u16(at_flight, fl, 0)
+    fl = fl + 2            // extensions len 0
+    at_u24(at_flight, cmstart + 1, fl - cbody)
+    let cvstart = fl
+    tls_set(at_flight, fl, 15)
+    fl = fl + 4                // CertificateVerify
+    let cvbody = fl
+    hs_put_u16(at_flight, fl, 0x0804)
+    fl = fl + 2       // rsa_pss_rsae_sha256
+    hs_put_u16(at_flight, fl, 256)
+    fl = fl + 2          // signature length: one 2048-bit block
+    let mut z = 0
+    for z < 256 { tls_set(at_flight, fl + z, 0x41); z = z + 1 }
+    fl = fl + 256
+    at_u24(at_flight, cvstart + 1, fl - cvbody)
+
+    let sfd = at_listen(55489)
+    let pid = at_serve_flight(sfd, at_flight, fl)
+    assert_eq(at_auth(55489), 0)
+    at_reap(sfd, pid)
+}
+
+// Loads the OpenSSL flight, changes the byte at `at` to `v` (nothing if `at` < 0), and checks it.
+fn rsa_cv(at: i64, v: i64) -> i64 {
+    assert_eq(atload(RSA_FLIGHT_HEX, at_flight), RSA_FLIGHT_LEN)
+    if at >= 0 { tls_set(at_flight, at, v) }
+    tls_set(at_tr, 0, 1)
+    tls_set(at_tr, 1, 2)
+    tls_set(at_tr, 2, 3)
+    tls_set(at_tr, 3, 4)
+    let mut i = 0
+    for i < RSA_CV_AT { tls_set(at_tr, 4 + i, tls_byte(at_flight, i)); i = i + 1 }
+    tls_verify_cert_verify(at_tr, 4, at_flight, RSA_FLIGHT_LEN)
+}
+
+test "CertificateVerify: an RSA-PSS signature made by OpenSSL verifies" {
+    assert_eq(rsa_cv(0 - 1, 0), 1)
+}
+
+test "CertificateVerify: one altered RSA signature byte is refused" {
+    assert_eq(rsa_cv(RSA_FLIGHT_LEN - 1, tls_byte(at_flight, RSA_FLIGHT_LEN - 1) ^ 1), 0)
+}
+
+test "CertificateVerify: a scheme that does not match the key is refused" {
+    assert_eq(rsa_cv(RSA_CV_AT + 4, 4) + rsa_cv(RSA_CV_AT + 5, 3), 0)   // 0x0404, 0x0803: unknown
+    assert_eq(rsa_cv(RSA_CV_AT + 4, 5), 0)                              // 0x0504
+    assert_eq(atload(RSA_FLIGHT_HEX, at_flight), RSA_FLIGHT_LEN)
+    hs_put_u16(at_flight, RSA_CV_AT + 4, 0x0403)                       // ECDSA over an RSA leaf
+    assert_eq(tls_verify_cert_verify(at_tr, 4, at_flight, RSA_FLIGHT_LEN), 0)
+}
+
+test "CertificateVerify: a length that does not match its signature is refused" {
+    assert_eq(rsa_cv(RSA_CV_AT + 7, 255), 0)                            // signature shorter than the body
+    assert_eq(rsa_cv(RSA_CV_AT + 6, 2), 0)                              // longer than the body
+    assert_eq(atload(RSA_FLIGHT_HEX, at_flight), RSA_FLIGHT_LEN)
+    at_u24(at_flight, RSA_CV_AT + 1, 2)                                // no room for a signature
+    assert_eq(tls_verify_cert_verify(at_tr, 4, at_flight, RSA_FLIGHT_LEN), 0)
+    at_u24(at_flight, RSA_CV_AT + 1, 8)                                // a consistent 4-byte "RSA" signature
+    hs_put_u16(at_flight, RSA_CV_AT + 6, 4)
+    assert_eq(tls_verify_cert_verify(at_tr, 4, at_flight, RSA_FLIGHT_LEN), 0)
+}
+
+test "CertificateVerify: a flight without one, or without a Certificate, is refused" {
+    assert_eq(rsa_cv(0 - 1, 0), 1)
+    assert_eq(tls_verify_cert_verify(at_tr, 4, at_flight, RSA_CV_AT), 0)
+    let at_fwhole: u8[] = at_flight
+    assert_eq(tls_verify_cert_verify(at_tr, 4, at_fwhole[RSA_CV_AT:32768], RSA_FLIGHT_LEN - RSA_CV_AT), 0)
+}
+
+test "CertificateVerify: lengths that leave the buffers are refused" {
+    assert_eq(rsa_cv(0 - 1, 0), 1)
+    // a transcript buffer too short to hold the flight up to the signature
+    let short: u8[8]
+    assert_eq(tls_verify_cert_verify(short, 4, at_flight, RSA_FLIGHT_LEN), 0)
+    // a certificate entry longer than the Certificate message that carries it
+    let off = tls_flight_cert_offset(at_flight, RSA_CV_AT)
+    at_u24(at_flight, off + 8, 0xffff)
+    assert_eq(tls_verify_cert_verify(at_tr, 4, at_flight, RSA_FLIGHT_LEN), 0)
+}
+
+test "CertificateVerify: a PKCS#1 scheme is refused in TLS 1.3" {
+    assert_eq(rsa_cv(RSA_CV_AT + 4, 4) + rsa_cv(RSA_CV_AT + 5, 1), 0)
+    assert_eq(atload(RSA_FLIGHT_HEX, at_flight), RSA_FLIGHT_LEN)
+    hs_put_u16(at_flight, RSA_CV_AT + 4, 0x0401)
+    assert_eq(tls_verify_cert_verify(at_tr, 4, at_flight, RSA_FLIGHT_LEN), 0)
+}

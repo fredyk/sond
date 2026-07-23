@@ -1,0 +1,68 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+// Self-test for the SHA-256 library: includes it and checks FIPS 180-4 vectors.
+
+include "any/crypto/hash/sha256.snd"
+include "x86_64/linux/bytes.snd"
+include "any/text.snd"
+
+fn hex_digit(v: i64) -> i64 {
+    if v < 10 { 48 + v } else { 87 + v }
+}
+
+// The digest as 64 lowercase hex characters.
+fn hex_of(hash: u8[32]) -> *Bytes {
+    let out = bytes_new()
+    for i in 0..32 {
+        bytes_push(out, hex_digit((hash[i] >> 4) & 0xF))
+        bytes_push(out, hex_digit(hash[i] & 0xF))
+    }
+    out
+}
+
+// 1 when the digest of `msg` is the expected hex, else 0 (printing what came out).
+fn test_vector(msg: u8[n], n: i64, want: string) -> i64 {
+    let hash: u8[32]
+    sha256_hash(msg, n, hash)
+    let got = hex_of(hash)
+    if bytes_eq(got, bytes_from_str(want)) == 0 {
+        print("got ")
+        for i in 0..bytes_len(got) { print_char(bytes_get(got, i)) }
+        print("")
+        return 0
+    }
+    1
+}
+
+fn main() -> i64 {
+    let empty: u8[1]
+    if test_vector(empty[0:0], 0, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855") != 0 {
+        print("PASS: empty string")
+    } else {
+        print("FAIL: empty string")
+        return 1
+    }
+
+    let abc: u8[3]
+    abc[0] = 0x61
+    abc[1] = 0x62
+    abc[2] = 0x63
+    if test_vector(abc, 3, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") != 0 {
+        print("PASS: abc")
+    } else {
+        print("FAIL: abc")
+        return 1
+    }
+
+    let a100: u8[100]
+    for j in 0..100 { a100[j] = 0x61 }
+    if test_vector(a100, 100, "2816597888e4a0d3a36b82b83316ab32680eb8f00f8cd3b904d681246d285a0e") != 0 {
+        print("PASS: a*100")
+    } else {
+        print("FAIL: a*100")
+        return 1
+    }
+
+    print("All tests passed")
+    0
+}

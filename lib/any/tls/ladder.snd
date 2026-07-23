@@ -1,0 +1,121 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// lib/any/tls/ladder.snd: the TLS 1.3 key-schedule ladder (RFC 8446 section 7.1) over the hash
+// the cipher suite names. Every secret is Hash.length bytes: 32 for the SHA-256 suites
+// (TLS_AES_128_GCM_SHA256 0x1301, TLS_CHACHA20_POLY1305_SHA256 0x1303) and 48 for
+// TLS_AES_256_GCM_SHA384 (0x1302).
+//
+// The ladder chains three Extract stages, each preceded by a Derive-Secret "derived"
+// step, and then peels traffic secrets and per-record key/iv off with Expand-Label:
+//
+//   0 -> HKDF-Extract(0, PSK)           = Early-Secret
+//        Derive-Secret(., "derived", "")
+//   (EC)DHE -> HKDF-Extract(., (EC)DHE) = Handshake-Secret
+//        Derive-Secret(., "c hs traffic"/"s hs traffic", transcript) = traffic secrets
+//        Derive-Secret(., "derived", "")
+//   0 -> HKDF-Extract(., 0)             = Master-Secret
+//
+// The `_suite` functions take the negotiated suite and pick the hash; the un-suffixed ones are
+// the SHA-256 ladder as it always was, kept for the callers (the 0x1303-only auth probe) that
+// never negotiate 0x1302. Labels are passed WITHOUT the "tls13 " prefix; hkdf_expand_label
+// adds it. The empty transcript / empty context is any view with length 0.
+
+include "any/tls/keyschedule.snd"
+
+// Early-Secret = HKDF-Extract(salt = 0^Hash.length, IKM = PSK). With no PSK (psklen == 0) the
+// IKM is 0^Hash.length, per RFC 8446 section 7.1.
+fn tls_early_secret_suite(suite: i64, psk: u8[], psklen: i64, out: u8[]) {
+    let hlen = tls_suite_hlen(suite)
+    let mut zeros: u8[48]
+    if psklen == 0 {
+        tls_suite_hkdf_extract(suite, zeros[0:48], hlen, zeros[0:48], hlen, out)
+    } else {
+        tls_suite_hkdf_extract(suite, zeros[0:48], hlen, psk, psklen, out)
+    }
+}
+
+// Handshake-Secret = HKDF-Extract(salt = Derive-Secret(Early, "derived", ""), IKM = (EC)DHE).
+fn tls_derive_handshake_secret_suite(suite: i64, early: u8[], ecdhe: u8[], ecdhelen: i64, out: u8[]) {
+    let hlen = tls_suite_hlen(suite)
+    let mut derived: u8[48]
+    let mut empty: u8[1]
+    let __lit0: string = "derived"
+    derive_secret_suite(suite, early, tls_text(__lit0), 7, empty[0:0], 0, derived[0:48])
+    tls_suite_hkdf_extract(suite, derived[0:48], hlen, ecdhe, ecdhelen, out)
+}
+
+// Master-Secret = HKDF-Extract(salt = Derive-Secret(Handshake, "derived", ""), IKM = 0^Hash.length).
+fn tls_derive_master_secret_suite(suite: i64, handshake: u8[], out: u8[]) {
+    let hlen = tls_suite_hlen(suite)
+    let mut derived: u8[48]
+    let mut zeros: u8[48]
+    let mut empty: u8[1]
+    let __lit1: string = "derived"
+    derive_secret_suite(suite, handshake, tls_text(__lit1), 7, empty[0:0], 0, derived[0:48])
+    tls_suite_hkdf_extract(suite, derived[0:48], hlen, zeros[0:48], hlen, out)
+}
+
+// client_handshake_traffic_secret = Derive-Secret(Handshake, "c hs traffic", transcript).
+fn tls_client_hs_traffic_suite(suite: i64, handshake: u8[], transcript: u8[], tlen: i64, out: u8[]) {
+    let __lit2: string = "c hs traffic"
+    derive_secret_suite(suite, handshake, tls_text(__lit2), 12, transcript, tlen, out)
+}
+
+// server_handshake_traffic_secret = Derive-Secret(Handshake, "s hs traffic", transcript).
+fn tls_server_hs_traffic_suite(suite: i64, handshake: u8[], transcript: u8[], tlen: i64, out: u8[]) {
+    let __lit3: string = "s hs traffic"
+    derive_secret_suite(suite, handshake, tls_text(__lit3), 12, transcript, tlen, out)
+}
+
+// The per-record key and iv of a traffic secret for cipher suite `suite`: the key is as long
+// as the suite's AEAD key (16 bytes for TLS_AES_128_GCM_SHA256 = 0x1301, 32 for AES-256-GCM and
+// ChaCha20-Poly1305), expanded under the suite's hash. The length is part of the HkdfLabel, so a
+// 16-byte key is NOT the first half of the 32-byte one: it has to be expanded at its own length.
+fn tls_traffic_key_iv_suite(suite: i64, secret: u8[], key_out: u8[], iv_out: u8[]) {
+    let mut empty: u8[1]
+    let klen = if suite == 0x1301 { 16 } else { 32 }
+    let __lit6: string = "key"
+    hkdf_expand_label_suite(suite, secret, tls_text(__lit6), 3, empty[0:0], 0, key_out, klen)
+    let __lit7: string = "iv"
+    hkdf_expand_label_suite(suite, secret, tls_text(__lit7), 2, empty[0:0], 0, iv_out, 12)
+}
+
+// ---- The SHA-256 ladder (0x1301/0x1303), as it always was. --------------------------------
+
+// Early-Secret = HKDF-Extract(salt = 0^32, IKM = PSK). With no PSK (psklen == 0) the IKM
+// is 0^32, per RFC 8446 section 7.1.
+fn tls_early_secret(psk: u8[], psklen: i64, out: u8[]) {
+    tls_early_secret_suite(0x1301, psk, psklen, out)
+}
+
+// Handshake-Secret = HKDF-Extract(salt = Derive-Secret(Early, "derived", ""), IKM = (EC)DHE).
+fn tls_derive_handshake_secret(early: u8[], ecdhe: u8[], ecdhelen: i64, out: u8[]) {
+    tls_derive_handshake_secret_suite(0x1301, early, ecdhe, ecdhelen, out)
+}
+
+// Master-Secret = HKDF-Extract(salt = Derive-Secret(Handshake, "derived", ""), IKM = 0^32).
+fn tls_derive_master_secret(handshake: u8[], out: u8[]) {
+    tls_derive_master_secret_suite(0x1301, handshake, out)
+}
+
+// client_handshake_traffic_secret = Derive-Secret(Handshake, "c hs traffic", transcript).
+fn tls_client_hs_traffic(handshake: u8[], transcript: u8[], tlen: i64, out: u8[]) {
+    tls_client_hs_traffic_suite(0x1301, handshake, transcript, tlen, out)
+}
+
+// server_handshake_traffic_secret = Derive-Secret(Handshake, "s hs traffic", transcript).
+fn tls_server_hs_traffic(handshake: u8[], transcript: u8[], tlen: i64, out: u8[]) {
+    tls_server_hs_traffic_suite(0x1301, handshake, transcript, tlen, out)
+}
+
+// Per-record key and iv for a traffic secret: HKDF-Expand-Label(secret, "key", "", 32)
+// and HKDF-Expand-Label(secret, "iv", "", 12). The 32-byte key feeds ChaCha20 and the
+// 12-byte iv is the ChaCha20-Poly1305 nonce base.
+fn tls_traffic_key_iv(secret: u8[], key_out: u8[], iv_out: u8[]) {
+    let mut empty: u8[1]
+    let __lit4: string = "key"
+    hkdf_expand_label(secret, tls_text(__lit4), 3, empty[0:0], 0, key_out, 32)
+    let __lit5: string = "iv"
+    hkdf_expand_label(secret, tls_text(__lit5), 2, empty[0:0], 0, iv_out, 12)
+}

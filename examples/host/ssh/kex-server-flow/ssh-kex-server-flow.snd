@@ -1,0 +1,244 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Server KEX flow (RFC 5656) end to end with the REAL crypto: receive a
+// KEX_ECDH_INIT, extract the client ephemeral Q_C, run server_kex() from the
+// ssh-kex library (X25519 Q_S + shared secret K + SHA-256 exchange hash H +
+// Ed25519 signature over H), and build a KEX_ECDH_REPLY carrying the real K_S,
+// Q_S and signature. Test vectors: RFC 7748 section 6.1 (server = "Alice", client
+// sends "Bob"'s public) so Q_S and K are checked against the standard; H and the
+// signature are computed for real (what pins those is lib/any/crypto/ssh-kex_test.snd,
+// against the RFCs). Host-verified.
+
+include "any/crypto/ssh-kex.snd"
+include "x86_64/linux/bytes.snd"
+include "any/text.snd"
+
+// The byte of `b` at `i`, or 0 outside it.
+fn at(b: u8[], i: i64) -> i64 {
+    if i < 0 || i >= b.len { return 0 }
+    b[i]
+}
+
+// Extract Q_C from a KEX_ECDH_INIT packet into `out`; return Q_C length or -1.
+fn parse_kex_ecdh_init(pkt: u8[], out: *Bytes) -> i64 {
+    if at(pkt, 5) != 30 { return -1 }
+    let qc_len = (at(pkt, 6) << 24) | (at(pkt, 7) << 16) | (at(pkt, 8) << 8) | at(pkt, 9)
+    if qc_len < 0 || qc_len > 32 { return -1 }
+    for i in 0..qc_len { bytes_push(out, at(pkt, 10 + i)) }
+    qc_len
+}
+
+fn any_nonzero(p: u8[n], n: i64) -> i64 {
+    let mut acc = 0
+    for i in 0..n { acc = acc | p[i] }
+    acc
+}
+
+fn same32(a: u8[32], b: u8[32]) -> i64 {
+    let mut diff = 0
+    for i in 0..32 { diff = diff | (a[i] ^ b[i]) }
+    if diff == 0 { 1 } else { 0 }
+}
+
+fn main() -> i64 {
+    // Server ephemeral private (RFC 7748 section 6.1 Alice).
+    let eph: u8[32]
+    eph[0] = 0x77
+    eph[1] = 0x07
+    eph[2] = 0x6d
+    eph[3] = 0x0a
+    eph[4] = 0x73
+    eph[5] = 0x18
+    eph[6] = 0xa5
+    eph[7] = 0x7d
+    eph[8] = 0x3c
+    eph[9] = 0x16
+    eph[10] = 0xc1
+    eph[11] = 0x72
+    eph[12] = 0x51
+    eph[13] = 0xb2
+    eph[14] = 0x66
+    eph[15] = 0x45
+    eph[16] = 0xdf
+    eph[17] = 0x4c
+    eph[18] = 0x2f
+    eph[19] = 0x87
+    eph[20] = 0xeb
+    eph[21] = 0xc0
+    eph[22] = 0x99
+    eph[23] = 0x2a
+    eph[24] = 0xb1
+    eph[25] = 0x77
+    eph[26] = 0xfb
+    eph[27] = 0xa5
+    eph[28] = 0x1d
+    eph[29] = 0xb9
+    eph[30] = 0x2c
+    eph[31] = 0x2a
+    // Client ephemeral public Q_C (RFC 7748 section 6.1 Bob's public).
+    let qc_in: u8[32]
+    qc_in[0] = 0xde
+    qc_in[1] = 0x9e
+    qc_in[2] = 0xdb
+    qc_in[3] = 0x7d
+    qc_in[4] = 0x7b
+    qc_in[5] = 0x7d
+    qc_in[6] = 0xc1
+    qc_in[7] = 0xb4
+    qc_in[8] = 0xd3
+    qc_in[9] = 0x5b
+    qc_in[10] = 0x61
+    qc_in[11] = 0xc2
+    qc_in[12] = 0xec
+    qc_in[13] = 0xe4
+    qc_in[14] = 0x35
+    qc_in[15] = 0x37
+    qc_in[16] = 0x3f
+    qc_in[17] = 0x83
+    qc_in[18] = 0x43
+    qc_in[19] = 0xc8
+    qc_in[20] = 0x5b
+    qc_in[21] = 0x78
+    qc_in[22] = 0x67
+    qc_in[23] = 0x4d
+    qc_in[24] = 0xad
+    qc_in[25] = 0xfc
+    qc_in[26] = 0x7e
+    qc_in[27] = 0x14
+    qc_in[28] = 0x6f
+    qc_in[29] = 0x88
+    qc_in[30] = 0x2b
+    qc_in[31] = 0x4f
+    // Host key + transcript fields (test values; what pins H and the signature is
+    // lib/any/crypto/ssh-kex_test.snd, here they just have to compute for real).
+    let hpub: u8[32]
+    let hsk: u8[32]
+    for i in 0..32 {
+        hpub[i] = 0x20 + i
+        hsk[i] = i
+    }
+    let ic: u8[1]
+    ic[0] = 0x14
+    let is: u8[1]
+    is[0] = 0x14
+
+    // Server side: the client sends KEX_ECDH_INIT, the server extracts Q_C.
+    // A KEX_ECDH_INIT packet carrying Q_C = `qc`.
+    let make_init = fn(qc: u8[32]) -> *Bytes {
+        let pkt = bytes_new()
+        sshkex_put_u32be(pkt, 44)
+        bytes_push(pkt, 6)   // padding_length
+        bytes_push(pkt, 30)  // SSH_MSG_KEX_ECDH_INIT
+        sshkex_put_str(pkt, qc)
+        pkt
+    }
+    let pkt = make_init(qc_in)
+    let qc = bytes_new()
+    let qc_len = parse_kex_ecdh_init(bytes_data(pkt), qc)
+    let qc32: u8[32]
+    for i in 0..32 { qc32[i] = bytes_get(qc, i) }
+
+    let qs: u8[32]
+    let k: u8[32]
+    let h: u8[32]
+    let sig: u8[64]
+    server_kex(eph, qc32, hsk, hpub, "SSH-2.0-c", "SSH-2.0-s", ic, is, "ssh-ed25519", qs, k, h, sig)
+
+    let rep = bytes_new()
+    // Build KEX_ECDH_REPLY: byte(31) string(K_S) string(Q_S) string(signature), where K_S is itself
+    // string("ssh-ed25519") string(host key).
+    let build_reply = fn(out: *Bytes, edname: string, hpub: u8[32], qs: u8[32], sig: u8[64]) {
+        bytes_push(out, 31)
+        let ks = bytes_new()
+        sshkex_put_str(ks, text_view(edname))
+        sshkex_put_str(ks, hpub)
+        sshkex_put_str(out, bytes_data(ks))
+        sshkex_put_str(out, qs)
+        let sg = bytes_new()
+        sshkex_put_str(sg, text_view(edname))
+        sshkex_put_str(sg, sig)
+        sshkex_put_str(out, bytes_data(sg))
+    }
+    build_reply(rep, "ssh-ed25519", hpub, qs, sig)
+
+    // Expected Q_S = Alice public, K = RFC 7748 shared secret.
+    let qs_exp: u8[32]
+    qs_exp[0] = 0x85
+    qs_exp[1] = 0x20
+    qs_exp[2] = 0xf0
+    qs_exp[3] = 0x09
+    qs_exp[4] = 0x89
+    qs_exp[5] = 0x30
+    qs_exp[6] = 0xa7
+    qs_exp[7] = 0x54
+    qs_exp[8] = 0x74
+    qs_exp[9] = 0x8b
+    qs_exp[10] = 0x7d
+    qs_exp[11] = 0xdc
+    qs_exp[12] = 0xb4
+    qs_exp[13] = 0x3e
+    qs_exp[14] = 0xf7
+    qs_exp[15] = 0x5a
+    qs_exp[16] = 0x0d
+    qs_exp[17] = 0xbf
+    qs_exp[18] = 0x3a
+    qs_exp[19] = 0x0d
+    qs_exp[20] = 0x26
+    qs_exp[21] = 0x38
+    qs_exp[22] = 0x1a
+    qs_exp[23] = 0xf4
+    qs_exp[24] = 0xeb
+    qs_exp[25] = 0xa4
+    qs_exp[26] = 0xa9
+    qs_exp[27] = 0x8e
+    qs_exp[28] = 0xaa
+    qs_exp[29] = 0x9b
+    qs_exp[30] = 0x4e
+    qs_exp[31] = 0x6a
+    let k_exp: u8[32]
+    k_exp[0] = 0x4a
+    k_exp[1] = 0x5d
+    k_exp[2] = 0x9d
+    k_exp[3] = 0x5b
+    k_exp[4] = 0xa4
+    k_exp[5] = 0xce
+    k_exp[6] = 0x2d
+    k_exp[7] = 0xe1
+    k_exp[8] = 0x72
+    k_exp[9] = 0x8e
+    k_exp[10] = 0x3b
+    k_exp[11] = 0xf4
+    k_exp[12] = 0x80
+    k_exp[13] = 0x35
+    k_exp[14] = 0x0f
+    k_exp[15] = 0x25
+    k_exp[16] = 0xe0
+    k_exp[17] = 0x7e
+    k_exp[18] = 0x21
+    k_exp[19] = 0xc9
+    k_exp[20] = 0x47
+    k_exp[21] = 0xd1
+    k_exp[22] = 0x9e
+    k_exp[23] = 0x33
+    k_exp[24] = 0x76
+    k_exp[25] = 0xf0
+    k_exp[26] = 0x9b
+    k_exp[27] = 0x3c
+    k_exp[28] = 0x1e
+    k_exp[29] = 0x16
+    k_exp[30] = 0x17
+    k_exp[31] = 0x42
+    let mut ok = 1
+    if qc_len != 32 { ok = 0 }
+    if same32(qc32, qc_in) == 0 { ok = 0 }   // parsed Q_C matches what was sent
+    if same32(qs, qs_exp) == 0 { ok = 0 }    // real Q_S matches RFC 7748
+    if same32(k, k_exp) == 0 { ok = 0 }      // real K matches RFC 7748
+    if any_nonzero(h, 32) == 0 { ok = 0 }    // H computed
+    if any_nonzero(sig, 64) == 0 { ok = 0 }  // signature computed
+    if bytes_get(rep, 0) != 31 { ok = 0 }
+    if bytes_len(rep) != 179 { ok = 0 }
+    if ok == 1 { print("PASS kex-flow: server_kex() real crypto, INIT -> KEX_ECDH_REPLY") }
+    else { print("FAIL kex-flow") }
+    0
+}

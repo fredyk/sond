@@ -1,0 +1,334 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// lib/any/tls/handshake.snd: building the TLS 1.3 ClientHello (RFC 8446 §4.1.2). A
+// handshake message is HandshakeType(1) | uint24 length | body, carried as the fragment
+// of a handshake record. The ClientHello offers exactly what the rest of this client can
+// do: TLS 1.3 only, the TLS_CHACHA20_POLY1305_SHA256 cipher, the x25519 group with our
+// key share, the ecdsa_secp256r1_sha256 and rsa_pkcs1_sha256 signature algorithms, and
+// the server name (SNI). Lengths are back-patched once each section is written. A message that
+// does not fit `out` is cut at its end, never written past it.
+
+include "any/tls/wire.snd"
+
+// Big-endian scalar writes.
+fn hs_put_u16(buf: u8[], at: i64, v: i64) {
+    tls_set(buf, at, v >> 8)
+    tls_set(buf, at + 1, v)
+}
+fn hs_put_u24(buf: u8[], at: i64, v: i64) {
+    tls_set(buf, at, v >> 16)
+    tls_set(buf, at + 1, v >> 8)
+    tls_set(buf, at + 2, v)
+}
+
+// Builds a ClientHello handshake message into `out` for `sni`/`snilen`, using the caller's
+// 32-byte ClientHello `random` and 32-byte x25519 public key `pub`, offering the single ALPN
+// protocol `alpn`/`alpnlen` (e.g. "http/1.1" for HTTPS, "postgresql" for PostgreSQL direct
+// TLS). Returns the total message length (including the 4-byte handshake header).
+fn tls_build_client_hello(random: u8[], pubkey: u8[], sni: u8[], snilen: i64,
+                          alpn: u8[], alpnlen: i64, out: u8[]) -> i64 {
+    tls_build_client_hello_kx(random, 0x001d, pubkey, 32, sni, snilen, alpn, alpnlen, out)
+}
+
+// Builds a ClientHello like tls_build_client_hello, offering the single named `group` in
+// supported_groups and one key share for it (`share`, `sharelen` bytes): 0x001d with a
+// 32-byte x25519 key, or 0x11ec (X25519MLKEM768) with its 1216-byte hybrid share. Offering
+// one group only is deliberate: a server that does not speak it cannot pick a weaker one, it
+// can only fail the handshake (or ask for a retry, which the client refuses). `out` must hold
+// 4 + 113 + sharelen + snilen + alpnlen bytes; a shorter one is cut, never written past.
+fn tls_build_client_hello_kx(random: u8[], group: i64, share: u8[], sharelen: i64, sni: u8[], snilen: i64,
+                             alpn: u8[], alpnlen: i64, out: u8[]) -> i64 {
+    // out[0] = handshake type 1 (ClientHello); out[1..4] = uint24 body length (patched last).
+    tls_set(out, 0, 1)
+    let body = 4                                     // the body starts after type and uint24 length
+    let mut o = 0
+    hs_put_u16(out, body + o, 0x0303)                     // legacy_version = TLS 1.2
+    o = o + 2
+    tls_copy(out, body + o, random, 0, 32)   // 32-byte random
+    o = o + 32
+    tls_set(out, body + o, 0)                               // legacy_session_id: empty
+    o = o + 1
+    hs_put_u16(out, body + o, 2)                          // cipher_suites length = 2 (one suite)
+    hs_put_u16(out, body + o + 2, 0x1303)                 // TLS_CHACHA20_POLY1305_SHA256
+    o = o + 4
+    tls_set(out, body + o, 1); tls_set(out, body + o + 1, 0)       // compression: 1 method, null(0)
+    o = o + 2
+
+    // extensions: a 2-byte length prefix, then each extension.
+    let ext_len_at = o
+    o = o + 2
+    let ext_start = o
+
+    // supported_versions (43): list of 1 version, TLS 1.3 (0x0304).
+    hs_put_u16(out, body + o, 43); o = o + 2
+    hs_put_u16(out, body + o, 3); o = o + 2               // ext body length
+    tls_set(out, body + o, 2); o = o + 1                    // list length
+    hs_put_u16(out, body + o, 0x0304); o = o + 2
+
+    // supported_groups (10): list of 1 group, the one offered.
+    hs_put_u16(out, body + o, 10); o = o + 2
+    hs_put_u16(out, body + o, 4); o = o + 2
+    hs_put_u16(out, body + o, 2); o = o + 2               // list length
+    hs_put_u16(out, body + o, group); o = o + 2
+
+    // signature_algorithms (13): ecdsa_secp256r1_sha256 (0x0403), rsa_pss_rsae_sha256
+    // (0x0804, required for RSA CertificateVerify in TLS 1.3), rsa_pkcs1_sha256 (0x0401,
+    // for PKCS#1-signed certificate chains).
+    hs_put_u16(out, body + o, 13); o = o + 2
+    hs_put_u16(out, body + o, 8); o = o + 2               // ext body: 2 + 3 algorithms
+    hs_put_u16(out, body + o, 6); o = o + 2               // list length (3 algorithms)
+    hs_put_u16(out, body + o, 0x0403); o = o + 2
+    hs_put_u16(out, body + o, 0x0804); o = o + 2
+    hs_put_u16(out, body + o, 0x0401); o = o + 2
+
+    // key_share (51): one KeyShareEntry { group, sharelen-byte key }.
+    hs_put_u16(out, body + o, 51); o = o + 2
+    hs_put_u16(out, body + o, sharelen + 6); o = o + 2    // ext body: 2 + (2 + 2 + sharelen)
+    hs_put_u16(out, body + o, sharelen + 4); o = o + 2    // client_shares length
+    hs_put_u16(out, body + o, group); o = o + 2           // group
+    hs_put_u16(out, body + o, sharelen); o = o + 2        // key length
+    tls_copy(out, body + o, share, 0, sharelen)
+    o = o + sharelen
+
+    // server_name (0): a single host_name entry (SNI).
+    hs_put_u16(out, body + o, 0); o = o + 2
+    hs_put_u16(out, body + o, snilen + 5); o = o + 2      // ext body: 2 + 1 + 2 + snilen
+    hs_put_u16(out, body + o, snilen + 3); o = o + 2      // server_name_list length
+    tls_set(out, body + o, 0); o = o + 1                    // name_type = host_name(0)
+    hs_put_u16(out, body + o, snilen); o = o + 2
+    tls_copy(out, body + o, sni, 0, snilen)
+    o = o + snilen
+
+    // application_layer_protocol_negotiation (16): offer the single protocol alpn/alpnlen
+    // (kept last so the earlier extension offsets do not shift).
+    hs_put_u16(out, body + o, 16); o = o + 2
+    hs_put_u16(out, body + o, alpnlen + 3); o = o + 2     // ext body: 2 list-length + 1 + alpnlen
+    hs_put_u16(out, body + o, alpnlen + 1); o = o + 2     // ALPN protocol_name_list length
+    tls_set(out, body + o, alpnlen); o = o + 1              // protocol name length
+    tls_copy(out, body + o, alpn, 0, alpnlen)
+    o = o + alpnlen
+
+    hs_put_u16(out, body + ext_len_at, o - ext_start)     // back-patch extensions length
+    hs_put_u24(out, 1, o)                           // back-patch handshake body length
+    4 + o
+}
+
+// The 1.3 cipher suites this client implements, in offer order: AES-128-GCM first (the most
+// common server choice), ChaCha20-Poly1305 second, AES-256-GCM-SHA384 third. All three can
+// be sealed by the record layer, so all three are named; 0x1302 goes LAST so appending it
+// cannot turn an existing AES-128 or ChaCha20 session into an AES-256 one.
+let TLS_CH_SUITES: i64[3] = {0x1301, 0x1303, 0x1302}
+// ECDHE AES-128-GCM and ChaCha20 first (what almost every real server picks), then the
+// AES-256-GCM-SHA384 suites LAST: appended, never prepended, so adding a suite cannot turn an
+// existing AES-128 session into an AES-256 one.
+let TLS_CH_SUITES_12: i64[6] = {0xC02B, 0xC02F, 0xCCA8, 0xCCA9, 0xC02C, 0xC030}
+let TLS_N_CH_SUITES = 3
+let TLS_N_CH_SUITES_12 = 6
+
+// The `i`-th suite offered: the 1.3 ones, then the 1.2 ones.
+
+// Writes the part of a ClientHello that is shared by both builders: version, random, empty
+// session id, the suites, compression. Returns the offset where the extensions length goes.
+fn hs_ch_preamble(random: u8[], nsuites: i64, out: u8[], o0: i64) -> i64 {
+    tls_set(out, o0, 1)
+    let body = 4                                     // the body starts after type and uint24 length
+    let mut o = 0
+    hs_put_u16(out, body + o, 0x0303)                     // legacy_version = TLS 1.2
+    o = o + 2
+    let mut i = 0
+    tls_copy(out, body + o, random, 0, 32)   // 32-byte random
+    o = o + 32
+    tls_set(out, body + o, 0)                               // legacy_session_id: empty
+    o = o + 1
+    hs_put_u16(out, body + o, 2 * nsuites)
+    i = 0
+    for i < nsuites {
+        let hs_offered_suite = fn(i: i64) -> i64 {
+            if i >= 0 && i < 3 { return TLS_CH_SUITES[i] }
+            if i >= 3 && i < 9 { return TLS_CH_SUITES_12[i - 3] }
+            0
+        }
+        hs_put_u16(out, body + o + 2 + 2 * i, hs_offered_suite(i))
+        i = i + 1
+    }
+    o = o + 2 + 2 * nsuites
+    tls_set(out, body + o, 1); tls_set(out, body + o + 1, 0)       // compression: 1 method, null(0)
+    o = o + 2
+    o                                                 // offset of the extensions length, in body
+}
+
+// Writes the tail of a ClientHello at body offset `o` (where the caller's extension writes
+// stopped): server_name and ALPN, then back-patches the extensions length (which sits at
+// body offset `o0`, two bytes before the first extension) and the handshake body length.
+// Returns the total message length.
+fn hs_ch_finish(out: u8[], o: i64, o0: i64, sni: u8[], snilen: i64, alpn: u8[], alpnlen: i64) -> i64 {
+    let body = 4                                     // the body starts after type and uint24 length
+    // server_name (0): a single host_name entry (SNI).
+    hs_put_u16(out, body + o, 0); o = o + 2
+    hs_put_u16(out, body + o, snilen + 5); o = o + 2      // ext body: 2 + 1 + 2 + snilen
+    hs_put_u16(out, body + o, snilen + 3); o = o + 2      // server_name_list length
+    tls_set(out, body + o, 0); o = o + 1                    // name_type = host_name(0)
+    hs_put_u16(out, body + o, snilen); o = o + 2
+    let mut i = 0
+    tls_copy(out, body + o, sni, 0, snilen)
+    o = o + snilen
+
+    // application_layer_protocol_negotiation (16): offer the single protocol alpn/alpnlen.
+    hs_put_u16(out, body + o, 16); o = o + 2
+    hs_put_u16(out, body + o, alpnlen + 3); o = o + 2     // ext body: 2 list-length + 1 + alpnlen
+    hs_put_u16(out, body + o, alpnlen + 1); o = o + 2     // ALPN protocol_name_list length
+    tls_set(out, body + o, alpnlen); o = o + 1              // protocol name length
+    tls_copy(out, body + o, alpn, 0, alpnlen)
+    o = o + alpnlen
+
+    hs_put_u16(out, body + o0, o - o0 - 2)                // back-patch extensions length
+    hs_put_u24(out, 1, o)                           // back-patch handshake body length
+    4 + o
+}
+
+// The dual-offer ClientHello the session client sends (RFC 8446 4.1.2 + RFC 5246): it can be
+// answered as TLS 1.3 (supported_versions 0x0304, one of the 1.3 suites, key_share) or as
+// TLS 1.2 (0x0303, one of the 1.2 ECDHE suites, no key exchange extension needed). Both
+// groups are offered with a share for each, so only a HelloRetryRequest for a group this
+// client does not know can fail. The 1.2-only legacy extensions (extended master secret,
+// empty renegotiation_info) ride along: 1.3 servers ignore them.
+fn tls_build_client_hello_full(random: u8[], pub25519: u8[], pub256: u8[], sni: u8[], snilen: i64,
+                               alpn: u8[], alpnlen: i64, out: u8[]) -> i64 {
+    let o0 = hs_ch_preamble(random, TLS_N_CH_SUITES + TLS_N_CH_SUITES_12, out, 0)
+    let body = 4                                     // the body starts after type and uint24 length
+    let mut o = o0 + 2
+    let ext_start = o
+
+    // supported_versions (43): 1.3 first, then 1.2: a 1.3-capable server that must answer
+    // 0x0303 marks its random with the downgrade sentinel, which the 1.2 path aborts on.
+    hs_put_u16(out, body + o, 43); o = o + 2
+    hs_put_u16(out, body + o, 5); o = o + 2               // ext body: 1 list length + 4 bytes of versions
+    tls_set(out, body + o, 4); o = o + 1                    // list length
+    hs_put_u16(out, body + o, 0x0304); o = o + 2
+    hs_put_u16(out, body + o, 0x0303); o = o + 2
+
+    // supported_groups (10): x25519 and secp256r1 carry a share below. secp384r1 is listed
+    // so a TLS 1.2 server that only speaks P-384 picks it (RFC 8422 5.1): the 1.2
+    // ClientKeyExchange carries our point itself, so no 1.3 key_share is offered for it:
+    // a 1.3 server keeps selecting one of the shares below, and the 1.3 path never has to
+    // complete a P-384 secret it cannot run.
+    hs_put_u16(out, body + o, 10); o = o + 2
+    hs_put_u16(out, body + o, 8); o = o + 2               // ext body: 2 list length + 6 bytes of groups
+    hs_put_u16(out, body + o, 6); o = o + 2               // list length
+    hs_put_u16(out, body + o, 0x001d); o = o + 2
+    hs_put_u16(out, body + o, 0x0017); o = o + 2
+    hs_put_u16(out, body + o, 0x0018); o = o + 2
+
+    // signature_algorithms (13): ecdsa P-256/384 with SHA-256/384, rsa_pss and rsa_pkcs1
+    // with SHA-256/384/512: the eight schemes the auth layer verifies. Written out: the
+    // suites below ride a parameter, but a table read in a loop hits a toolchain
+    // miscompile (a global array in a nested call passes its first element, not its
+    // address), and eight writes are cheaper than that trap.
+    hs_put_u16(out, body + o, 13); o = o + 2
+    hs_put_u16(out, body + o, 18); o = o + 2
+    hs_put_u16(out, body + o, 16); o = o + 2
+    hs_put_u16(out, body + o, 0x0403); o = o + 2
+    hs_put_u16(out, body + o, 0x0503); o = o + 2
+    hs_put_u16(out, body + o, 0x0804); o = o + 2
+    hs_put_u16(out, body + o, 0x0805); o = o + 2
+    hs_put_u16(out, body + o, 0x0806); o = o + 2
+    hs_put_u16(out, body + o, 0x0401); o = o + 2
+    hs_put_u16(out, body + o, 0x0501); o = o + 2
+    hs_put_u16(out, body + o, 0x0601); o = o + 2
+
+    // extended_master_secret (23), empty: RFC 7627, so a 1.2 server that supports it gives
+    // the master secret the session_hash binding instead of the raw randoms.
+    hs_put_u16(out, body + o, 23); o = o + 2
+    hs_put_u16(out, body + o, 0); o = o + 2
+
+    // renegotiation_info (0xff01), empty: the RFC 5746 marker a strict 1.2 server looks for.
+    hs_put_u16(out, body + o, 0xff01); o = o + 2
+    hs_put_u16(out, body + o, 1); o = o + 2
+    tls_set(out, body + o, 0); o = o + 1
+
+    // key_share (51): one share per offered group, x25519 (32 bytes) then secp256r1 (65
+    // bytes, an uncompressed point).
+    let mut i = 0
+    hs_put_u16(out, body + o, 51); o = o + 2
+    hs_put_u16(out, body + o, 2 + 36 + 69); o = o + 2
+    hs_put_u16(out, body + o, 2 + 36 + 69 - 2); o = o + 2 // client_shares length
+    hs_put_u16(out, body + o, 0x001d); o = o + 2
+    hs_put_u16(out, body + o, 32); o = o + 2
+    i = 0
+    tls_copy(out, body + o, pub25519, 0, 32)
+    o = o + 32
+    hs_put_u16(out, body + o, 0x0017); o = o + 2
+    hs_put_u16(out, body + o, 65); o = o + 2
+    i = 0
+    tls_copy(out, body + o, pub256, 0, 65)
+    o = o + 65
+
+    hs_ch_finish(out, o, o0, sni, snilen, alpn, alpnlen)
+}
+
+// The retry ClientHello (RFC 8446 4.1.4): the same offer, but the key_share carries ONLY the
+// group the server's HelloRetryRequest asked for: a second ClientHello must not re-offer a
+// share the server just refused.
+fn tls_build_client_hello_retry(random: u8[], pub25519: u8[], pub256: u8[], group: i64,
+                                sni: u8[], snilen: i64, alpn: u8[], alpnlen: i64, out: u8[]) -> i64 {
+    let o0 = hs_ch_preamble(random, TLS_N_CH_SUITES + TLS_N_CH_SUITES_12, out, 0)
+    let body = 4                                     // the body starts after type and uint24 length
+    let mut o = o0 + 2
+    let mut i = 0
+
+    hs_put_u16(out, body + o, 43); o = o + 2
+    hs_put_u16(out, body + o, 5); o = o + 2
+    tls_set(out, body + o, 4); o = o + 1
+    hs_put_u16(out, body + o, 0x0304); o = o + 2
+    hs_put_u16(out, body + o, 0x0303); o = o + 2
+
+    // supported_groups: the same list as the first ClientHello (RFC 8446 4.1.2).
+    hs_put_u16(out, body + o, 10); o = o + 2
+    hs_put_u16(out, body + o, 8); o = o + 2
+    hs_put_u16(out, body + o, 6); o = o + 2
+    hs_put_u16(out, body + o, 0x001d); o = o + 2
+    hs_put_u16(out, body + o, 0x0017); o = o + 2
+    hs_put_u16(out, body + o, 0x0018); o = o + 2
+
+    hs_put_u16(out, body + o, 13); o = o + 2
+    hs_put_u16(out, body + o, 18); o = o + 2
+    hs_put_u16(out, body + o, 16); o = o + 2
+    hs_put_u16(out, body + o, 0x0403); o = o + 2
+    hs_put_u16(out, body + o, 0x0503); o = o + 2
+    hs_put_u16(out, body + o, 0x0804); o = o + 2
+    hs_put_u16(out, body + o, 0x0805); o = o + 2
+    hs_put_u16(out, body + o, 0x0806); o = o + 2
+    hs_put_u16(out, body + o, 0x0401); o = o + 2
+    hs_put_u16(out, body + o, 0x0501); o = o + 2
+    hs_put_u16(out, body + o, 0x0601); o = o + 2
+
+    hs_put_u16(out, body + o, 23); o = o + 2
+    hs_put_u16(out, body + o, 0); o = o + 2
+
+    hs_put_u16(out, body + o, 0xff01); o = o + 2
+    hs_put_u16(out, body + o, 1); o = o + 2
+    tls_set(out, body + o, 0); o = o + 1
+
+    // key_share (51): the ONE group the server asked to retry with.
+    hs_put_u16(out, body + o, 51); o = o + 2
+    if group == 0x001d {
+        hs_put_u16(out, body + o, 2 + 36); o = o + 2
+        hs_put_u16(out, body + o, 2 + 36 - 2); o = o + 2
+        hs_put_u16(out, body + o, 0x001d); o = o + 2
+        hs_put_u16(out, body + o, 32); o = o + 2
+        i = 0
+        tls_copy(out, body + o, pub25519, 0, 32)
+        o = o + 32
+    } else {
+        hs_put_u16(out, body + o, 2 + 69); o = o + 2
+        hs_put_u16(out, body + o, 2 + 69 - 2); o = o + 2
+        hs_put_u16(out, body + o, 0x0017); o = o + 2
+        hs_put_u16(out, body + o, 65); o = o + 2
+        i = 0
+        tls_copy(out, body + o, pub256, 0, 65)
+        o = o + 65
+    }
+
+    hs_ch_finish(out, o, o0, sni, snilen, alpn, alpnlen)
+}

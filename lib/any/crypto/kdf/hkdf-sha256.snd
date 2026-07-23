@@ -1,0 +1,90 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// HMAC-SHA256 (RFC 2104) + HKDF-SHA256 (RFC 5869, extract + expand).
+// Uses lib/any/crypto/hash/sha256.snd for the underlying SHA-256.
+
+include "../hash/sha256.snd"
+
+// HMAC-SHA256 lives in any/crypto/mac/hmac-sha256.snd (typed, no length cap).
+include "../mac/hmac-sha256.snd"
+
+// ---- HKDF-SHA256 (RFC 5869) ----
+
+// HKDF-Extract: PRK = HMAC(salt, IKM)
+// If salt is empty (slen == 0), use a pointer to 32 zero bytes as salt.
+fn hkdf_extract(salt: u8[slen], slen: i64, ikm: u8[ilen], ilen: i64, prk: u8[32]) {
+    if slen == 0 {
+        // no salt is HashLen zero bytes (RFC 5869 2.2)
+        let zeros: u8[32]
+        for i in 0..32 { zeros[i] = 0 }
+        hmac_sha256(zeros, 32, ikm, ilen, prk)
+    } else {
+        hmac_sha256(salt, slen, ikm, ilen, prk)
+    }
+}
+
+// HKDF-Expand: PRK + info + L -> OKM
+// T(0) = empty
+// T(1) = HMAC-Hash(PRK, T(0) || info || 0x01)
+// T(i) = HMAC-Hash(PRK, T(i-1) || info || i)
+// OKM = first L bytes of T(1) || T(2) || ...
+fn hkdf_expand(prk: u8[32], info: u8[ilen], ilen: i64, okm: u8[olen], olen: i64) {
+    // n = ceil(olen / 32)
+    let mut n = olen / 32
+    if olen % 32 > 0 {
+        n = n + 1
+    }
+
+    // Buffer for all T blocks: max olen can be 255*32 but for test cases we need less.
+    // We use a large enough stack buffer. Each T block is 32 bytes.
+    // For olen up to 255*32 = 8160 bytes, we need 255*32 = 8160 bytes.
+    // But stack is limited, so we'll compute iteratively and write directly to okm.
+    // We still need to store previous T block (32 bytes) for the next iteration.
+    let prev_t: u8[32]
+
+    let mut c = 1
+    let mut okm_written = 0
+
+    for {
+        if c > n {
+            break
+        }
+
+        // Build HMAC input: prev_T (32 bytes if c>1, else empty) || info || counter_byte
+        let input_buf: u8[288] // 32 + 255 + 1
+        let mut input_len = 0
+
+        if c > 1 {
+            // Copy previous T block (32 bytes)
+            for j in 0..32 { input_buf[j] = prev_t[j] }
+            input_len = 32
+        }
+
+        // Copy info
+        for j in 0..ilen {
+            let at = input_len + j
+            if at >= 0 && at < 288 { input_buf[at] = info[j] }
+        }
+        input_len = input_len + ilen
+        if input_len > 287 { input_len = 287 }
+
+        // Counter byte
+        if input_len >= 0 && input_len < 288 { input_buf[input_len] = c & 0xff }
+        input_len = input_len + 1
+
+        // HMAC-SHA256(prk, input_buf, input_len) -> T[c-1]
+        // We write T to prev_t (reused each iteration)
+        hmac_sha256(prk, 32, input_buf, input_len, prev_t)
+
+        // Copy T into okm (up to olen bytes)
+        let to_copy = 32
+        for j in 0..to_copy {
+            let at = okm_written + j
+            if at >= 0 && at < olen { okm[at] = prev_t[j] }
+        }
+        okm_written = okm_written + to_copy
+
+        c = c + 1
+    }
+}

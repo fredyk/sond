@@ -1,0 +1,822 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Deterministic test of tls_get (https.snd) over loopback: a forked child runs the whole
+// server side of one TLS 1.3 exchange (`tlssrv_serve`, from any/tls/testserver.snd) and the
+// client under test fetches from it. This gives the GET path test coverage without a network.
+//
+// The server lives in testserver.snd because session_test.snd needs the same handshake: two
+// copies of a test server drift, and the one that drifts keeps passing while the code it is
+// meant to check does not.
+
+unsafe
+
+include "any/tls/https.snd"
+include "any/tls/testserver.snd"
+include "any/crypto/ec/ecdsa-sign.snd"
+include "x86_64/linux/testing.snd"
+
+let NOBODY: string = ""
+
+// The trust anchor the loopback server's certificate chains to.
+fn h_rootlist() -> *DerList {
+    let n = tlssrv_setup()
+    let l = x509_list_new()
+    x509_list_add(l, tlssrv_cert(), n)
+    l
+}
+let mut h_resp: u8[20000]
+
+// Buffers for the tests below that drive one piece of a server by hand, deliberately apart from
+// the ones `tlssrv_serve` works in: a half-built exchange here must not be able to disturb a
+// complete one there.
+let mut hs_sh: u8[512]
+let mut hs_scratch: u8[4096]
+let mut hs_d: u8[32]
+let mut hs_k: u8[32]
+
+
+test "tls https: a full verified GET against a minimal Sond TLS server returns the response" {
+    let certlen = tlssrv_setup()
+
+    let sfd_port: i64[1]
+    let sfd = listen_loopback(0, 4, sfd_port)
+    assert(sfd >= 0)
+    let port = sfd_port[0]
+
+    unsafe { let pid = syscall(SYS_fork) }
+    if pid == 0 {
+        let afd = accept_within(sfd, 10000)
+        unsafe {
+            if afd < 0 { syscall(SYS_exit, 2) }
+            tlssrv_serve(afd, certlen)
+            close_fd(afd)
+            syscall(SYS_exit, 0)
+        }
+    }
+
+    // PARENT: the client validates the chain (leaf names sond.test, anchors to h_roots) and GETs.
+    let __s0_302: string = "127.0.0.1"
+    let __s1_302: string = "sond.test"
+    let __s2_302: string = "/"
+    let __s3_302: string = "20270101000000"
+    let n = tls_get(tls_text(__s0_302), port, tls_text(__s1_302), 9, tls_text(__s2_302), 1, h_resp, 20000, h_rootlist(), 1, tls_text(__s3_302))
+    assert_eq(n, 40)
+    assert_eq(tls_byte(h_resp, 0), 72)                  // 'H'
+    assert_eq(tls_byte(h_resp, 9), 50)                  // '2' of 200
+    close_fd(sfd)
+    let st: i64[1]
+    unsafe { syscall(SYS_wait4, pid, st, 0, 0) }
+}
+
+test "tls https: an untrusted server (certificate names another host) is rejected before the GET" {
+    let certlen = tlssrv_setup()
+
+    let sfd_port: i64[1]
+    let sfd = listen_loopback(0, 4, sfd_port)
+    assert(sfd >= 0)
+    let port = sfd_port[0]
+
+    unsafe { let pid = syscall(SYS_fork) }
+    if pid == 0 {
+        let afd = accept_within(sfd, 10000)
+        unsafe {
+            if afd < 0 { syscall(SYS_exit, 2) }
+            tlssrv_serve(afd, certlen)
+            close_fd(afd)
+            syscall(SYS_exit, 0)
+        }
+    }
+
+    // the certificate names sond.test, not wrong.test: the client must reject the chain and
+    // return an error (-4) without sending the GET.
+    let __s4_341: string = "127.0.0.1"
+    let __s5_341: string = "wrong.test"
+    let __s6_341: string = "/"
+    let __s7_341: string = "20270101000000"
+    let n = tls_get(tls_text(__s4_341), port, tls_text(__s5_341), 10, tls_text(__s6_341), 1, h_resp, 20000, h_rootlist(), 1, tls_text(__s7_341))
+    assert(n < 0)
+    close_fd(sfd)
+    let st: i64[1]
+    unsafe { syscall(SYS_wait4, pid, st, 0, 0) }
+}
+
+let mut h_eb: u8[128]
+
+test "tls https: a refused connection returns a failure" {
+    let __s8_355: string = "127.0.0.1"
+    let __s9_355: string = "h"
+    let __s10_355: string = "/"
+    let __s11_355: string = "20270101000000"
+    assert(tls_get(tls_text(__s8_355), unused_loopback_port(), tls_text(__s9_355), 1, tls_text(__s10_355), 1, h_eb, 128, h_rootlist(), 1, tls_text(__s11_355)) <= 0)
+}
+test "tls https: a server that hangs up before ServerHello returns a failure" {
+    let sfd_port: i64[1]
+    let sfd = listen_loopback(0, 4, sfd_port)
+    assert(sfd >= 0)
+    let port = sfd_port[0]
+    unsafe { let pid = syscall(SYS_fork) }
+    if pid == 0 {
+        let a = accept_within(sfd, 10000)
+        close_fd(a)
+        unsafe { syscall(SYS_exit, 0) }
+    }
+    let __s12_374: string = "127.0.0.1"
+    let __s13_374: string = "h"
+    let __s14_374: string = "/"
+    let __s15_374: string = "20270101000000"
+    assert(tls_get(tls_text(__s12_374), port, tls_text(__s13_374), 1, tls_text(__s14_374), 1, h_eb, 128, h_rootlist(), 1, tls_text(__s15_374)) <= 0)
+    close_fd(sfd)
+    let st: i64[1]
+    unsafe { syscall(SYS_wait4, pid, st, 0, 0) }
+}
+test "tls https: a non-handshake first record returns a failure" {
+    let sfd_port: i64[1]
+    let sfd = listen_loopback(0, 4, sfd_port)
+    assert(sfd >= 0)
+    let port = sfd_port[0]
+    unsafe { let pid = syscall(SYS_fork) }
+    if pid == 0 {
+        let a = accept_within(sfd, 10000)
+        let mut cr: u8[2100]
+        tls_read_record(fd_from_int(a), cr, 2048)
+        let mut al: u8[56]
+        tls_set(al, 0, 21)
+        tls_set(al, 1, 3)
+        tls_set(al, 2, 3)
+        tls_set(al, 3, 0)
+        tls_set(al, 4, 2)
+        tls_set(al, 5, 2)
+        tls_set(al, 6, 40)
+        tls_send_all(fd_from_int(a), al, 7)
+        close_fd(a)
+        unsafe { syscall(SYS_exit, 0) }
+    }
+    let __s16_402: string = "127.0.0.1"
+    let __s17_402: string = "h"
+    let __s18_402: string = "/"
+    let __s19_402: string = "20270101000000"
+    assert(tls_get(tls_text(__s16_402), port, tls_text(__s17_402), 1, tls_text(__s18_402), 1, h_eb, 128, h_rootlist(), 1, tls_text(__s19_402)) <= 0)
+    close_fd(sfd)
+    let st: i64[1]
+    unsafe { syscall(SYS_wait4, pid, st, 0, 0) }
+}
+test "ecdsa in https context: pubkey derivation and a zero nonce" {
+    // The same private scalar the loopback server signs with, loaded into buffers of this
+    // file's own: a nonce of zero is written over it here, and the server's copy must not be
+    // the one that gets zeroed.
+    tlssrv_hex_load(TLSSRV_D_HEX, hs_d)
+    let mut qx: u8[256]
+    let mut qy: u8[256]
+    ecdsa_pubkey(hs_d, qx, qy)
+    assert_eq(tls_byte(qx, 0) + tls_byte(qy, 0) >= 0, 1)
+    let mut i = 0
+    for i < 32 { tls_set(hs_k, i, 0); i = i + 1 }
+    let mut sr: u8[256]
+    let mut ss: u8[256]
+    assert_eq(ecdsa_sign(hs_d, hs_d, hs_k, sr, ss), 0)
+}
+
+test "tls https: a non-application record in the flight returns a failure" {
+    let sfd_port: i64[1]
+    let sfd = listen_loopback(0, 4, sfd_port)
+    assert(sfd >= 0)
+    let port = sfd_port[0]
+    unsafe { let pid = syscall(SYS_fork) }
+    if pid == 0 {
+        let a = accept_within(sfd, 10000)
+        let mut cr: u8[2100]
+        tls_read_record(fd_from_int(a), cr, 2048)
+        let mut sp: u8[256]
+        tls_random(sp, 32)
+        let mut b9: u8[256]
+        tls_set(b9, 0, 9)
+        let mut z = 0
+        for z < 31 { tls_set(b9, 1 + z, 0); z = z + 1 }
+        let mut spb: u8[256]
+        x25519(sp, b9, spb)
+        let mut srnd: u8[256]
+        tls_random(srnd, 32)
+        let shl = tlssrv_build_sh(srnd, spb, hs_sh)
+        tls_send_plain_handshake(fd_from_int(a), hs_sh, shl, hs_scratch)
+        // a plaintext alert (type 21) where the client expects the encrypted flight
+        let mut al: u8[56]
+        tls_set(al, 0, 21)
+        tls_set(al, 1, 3)
+        tls_set(al, 2, 3)
+        tls_set(al, 3, 0)
+        tls_set(al, 4, 2)
+        tls_set(al, 5, 2)
+        tls_set(al, 6, 40)
+        tls_send_all(fd_from_int(a), al, 7)
+        close_fd(a)
+        unsafe { syscall(SYS_exit, 0) }
+    }
+    let __s20_455: string = "127.0.0.1"
+    let __s21_455: string = "sondtest"
+    let __s22_455: string = "/"
+    let __s23_455: string = "20270101000000"
+    assert(tls_get(tls_text(__s20_455), port, tls_text(__s21_455), 8, tls_text(__s22_455), 1, h_eb, 128, h_rootlist(), 1, tls_text(__s23_455)) <= 0)
+    close_fd(sfd)
+    let st: i64[1]
+    unsafe { syscall(SYS_wait4, pid, st, 0, 0) }
+}
+
+// The request builder copied each literal with a hand-written length, and two of them were short
+// by one: " HTTP/1.1\r\nHost: " is 17 characters and 16 were copied, dropping the space after the
+// colon, and "\r\nConnection: close\r\n\r\n" is 23 and 22 were copied, dropping the FINAL newline.
+// A request that ends in "\r\n\r" is never terminated, so a strict server waits for the missing
+// blank line until the client gives up, or closes the connection without a word. A lenient one
+// such as `openssl s_server -www` answers anyway, because it replies to the request line alone,
+// and a test against it alone never sees the bug.
+//
+// The assertion is on the BYTES, not on the length, so the next literal edited by hand cannot
+// pass by being the wrong string of the right size.
+let mut hr_buf: u8[64]
+let mut hr_want: u8[64]
+
+
+test "tls https: the GET request is a complete, terminated HTTP request" {
+    let __s0_488: string = "example.com"
+    let __s1_488: string = "/a"
+    let n = tls_http_req(tls_text(__s0_488), 11, tls_text(__s1_488), 2, hr_buf)
+    let want_text: string = "GET /a HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"
+    let want: u8[] = tls_text(want_text)
+    // The length is taken FROM the literal, not counted by hand: writing 56 here instead of 57
+    // is the very mistake under test.
+    for k in 0..want.len { tls_set(hr_want, k, tls_byte(want, k)) }
+    let i = want.len
+    assert_eq(n, i)
+    let hr_eq = fn(want: u8[], got: u8[], n: i64) -> i64 {
+        let mut i = 0
+        for i < n {
+            if tls_byte(want, i) != tls_byte(got, i) { return 0 }
+            i = i + 1
+        }
+        1
+    }
+    assert_eq(hr_eq(hr_want, hr_buf, i), 1)
+    // and it ends with the blank line that terminates the headers
+    assert_eq(tls_byte(hr_buf, n - 4), 13)
+    assert_eq(tls_byte(hr_buf, n - 3), 10)
+    assert_eq(tls_byte(hr_buf, n - 2), 13)
+    assert_eq(tls_byte(hr_buf, n - 1), 10)
+}
+
+// `tls_read` returning 0 says "no more data", which is true both when the peer finishes politely
+// and when it refuses. Those mean opposite things to a caller: one is a completed response, the
+// other is a rejection to report. The session now records the alert it saw, so the two can be
+// told apart; the loopback server ends with a close_notify, exactly as a real one does.
+test "tls https: a close_notify is distinguishable from a bare end of data" {
+    let certlen = tlssrv_setup()
+
+    let sfd_port: i64[1]
+    let sfd = listen_loopback(0, 4, sfd_port)
+    assert(sfd >= 0)
+    let port = sfd_port[0]
+
+    unsafe { let pid = syscall(SYS_fork) }
+    if pid == 0 {
+        let afd = accept_within(sfd, 10000)
+        unsafe {
+            if afd < 0 { syscall(SYS_exit, 2) }
+            tlssrv_serve(afd, certlen)
+            close_fd(afd)
+            syscall(SYS_exit, 0)
+        }
+    }
+
+    let __s0_508: string = "127.0.0.1"
+    let __s1_508: string = "sond.test"
+    let __s2_508: string = "http/1.1"
+    let __s3_508: string = "20270101000000"
+    let sess = tls_connect(tls_text(__s0_508), port, tls_text(__s1_508), 9, tls_text(__s2_508), 8, h_rootlist(), 1, tls_text(__s3_508))
+    assert_eq(tls_sess_ok(sess), 1)
+    assert_eq(tls_sess_alert(sess), 0 - 1)            // nothing has gone wrong yet
+    let mut req: u8[4096]
+    let __s2_542: string = "sond.test"
+    let __s3_542: string = "/"
+    let rq = tls_http_req(tls_text(__s2_542), 9, tls_text(__s3_542), 1, req)
+    tls_write(sess, req, rq)
+    let mut rbuf: u8[32768]
+    let mut n = tls_read(sess, rbuf, 20000)
+    for n > 0 { n = tls_read(sess, rbuf, 20000) }
+    // The read ended at 0, and the session says WHY: the server's close_notify, level 1
+    // (warning), description 0. A fatal alert would read level 2 here, and a peer that simply
+    // vanished would leave -1.
+    assert_eq(tls_sess_alert(sess), 256)
+    tls_close(sess)
+    close_fd(sfd)
+    let st: i64[1]
+    unsafe { syscall(SYS_wait4, pid, st, 0, 0) }
+}
+
+// ── HTTP/1.1 request builder ─────────────────────────────────────────────────────────────
+// Every assertion below compares the BYTES of the request that was built, never its length
+// alone: a correct length over the wrong string passes a length check and still puts a
+// broken request on the wire, which is the class of bug that once sent a request without
+// its final blank line.
+
+let mut r_buf: u8[2048]
+let mut r_body: u8[64]
+
+// 1 if buf[0..n] is byte for byte the cstr `want`, INCLUDING its length: a request that
+// merely starts with the expected text is not the expected request.
+fn r_is(buf: u8[], n: i64, want: u8[]) -> i64 {
+    if want.len != n { return 0 }
+    let mut i = 0
+    for i < n {
+        if tls_byte(buf, i) != tls_byte(want, i) { return 0 }
+        i = i + 1
+    }
+    1
+}
+
+test "http request: a GET carries the request line, Host and the terminating blank line" {
+    let __s0_582: string = "GET"
+    let __s1_582: string = "/alive"
+    let __s2_582: string = "example.test"
+    let n = tls_req_end(r_buf, tls_req_start(r_buf, tls_text(__s0_582), tls_text(__s1_582), tls_text(__s2_582)), r_body, 0)
+    let __q0_587: string = "GET /alive HTTP/1.1\r\nHost: example.test\r\nConnection: close\r\n\r\n"
+    assert_eq(r_is(r_buf, n,
+        tls_text(__q0_587)), 1)
+}
+
+test "http request: the header block ends with a blank line, not with one CRLF" {
+    let __s3_591: string = "GET"
+    let __s4_591: string = "/"
+    let __s5_591: string = "h"
+    let n = tls_req_end(r_buf, tls_req_start(r_buf, tls_text(__s3_591), tls_text(__s4_591), tls_text(__s5_591)), r_body, 0)
+    assert_eq(tls_byte(r_buf, n - 4), 13)
+    assert_eq(tls_byte(r_buf, n - 3), 10)
+    assert_eq(tls_byte(r_buf, n - 2), 13)
+    assert_eq(tls_byte(r_buf, n - 1), 10)
+}
+
+test "http request: headers are appended in order, each on its own line" {
+    let __s6_602: string = "GET"
+    let __s7_602: string = "/x"
+    let __s8_602: string = "api.test"
+    let mut o = tls_req_start(r_buf, tls_text(__s6_602), tls_text(__s7_602), tls_text(__s8_602))
+    let __lit5: string = "Accept"
+    let __lit6: string = "application/json"
+    o = tls_req_header(r_buf, o, tls_text(__lit5), tls_text(__lit6))
+    let __lit7: string = "Authorization"
+    let __lit8: string = "Basic dXNlcjpwYXNz"
+    o = tls_req_header(r_buf, o, tls_text(__lit7), tls_text(__lit8))
+    let n = tls_req_end(r_buf, o, r_body, 0)
+    let __q1_615: string = "GET /x HTTP/1.1\r\nHost: api.test\r\nAccept: application/json\r\nAuthorization: Basic dXNlcjpwYXNz\r\nConnection: close\r\n\r\n"
+    assert_eq(r_is(r_buf, n,
+        tls_text(__q1_615)), 1)
+}
+
+test "http request: a body gets a computed Content-Length, never one the caller supplies" {
+    let __s9_618: string = "POST"
+    let __s10_618: string = "/set"
+    let __s11_618: string = "api.test"
+    let __s12_618: string = "{\"a\":1}"
+    let n = tls_req_end(r_buf, tls_req_start(r_buf, tls_text(__s9_618), tls_text(__s10_618), tls_text(__s11_618)), tls_text(__s12_618), 7)
+    let __q2_626: string = "POST /set HTTP/1.1\r\nHost: api.test\r\nContent-Length: 7\r\nConnection: close\r\n\r\n{\"a\":1}"
+    assert_eq(r_is(r_buf, n,
+        tls_text(__q2_626)), 1)
+}
+
+test "http request: Content-Length counts the bytes given, not the text of the body" {
+    // 128 bytes of body would be three digits; the length must follow bodylen, not a guess.
+    let mut i = 0
+    for i < 40 { tls_set(r_body, i, 65); i = i + 1 }
+    let __s13_631: string = "PUT"
+    let __s14_631: string = "/f"
+    let __s15_631: string = "h"
+    let n = tls_req_end(r_buf, tls_req_start(r_buf, tls_text(__s13_631), tls_text(__s14_631), tls_text(__s15_631)), r_body, 40)
+    let __q3_639: string = "PUT /f HTTP/1.1\r\nHost: h\r\nContent-Length: 40\r\nConnection: close\r\n\r\nAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    assert_eq(r_is(r_buf, n,
+        tls_text(__q3_639)), 1)
+}
+
+test "http request: the body may hold arbitrary bytes, NUL included" {
+    // A PDF upload is binary: a NUL is data, and stopping there would truncate the body.
+    tls_set(r_body, 0, 37)                            // '%'
+    tls_set(r_body, 1, 0)                             // NUL in the middle
+    tls_set(r_body, 2, 80)                            // 'P'
+    let __s16_644: string = "PUT"
+    let __s17_644: string = "/u"
+    let __s18_644: string = "h"
+    let start = tls_req_start(r_buf, tls_text(__s16_644), tls_text(__s17_644), tls_text(__s18_644))
+    let n = tls_req_end(r_buf, start, r_body, 3)
+    assert_eq(tls_byte(r_buf, n - 3), 37)
+    assert_eq(tls_byte(r_buf, n - 2), 0)
+    assert_eq(tls_byte(r_buf, n - 1), 80)
+    // ...and the length announced is the one that was passed, so the peer reads all three.
+    let __s0_653: string = "PUT /u HTTP/1.1\r\nHost: h\r\nContent-Length: 3\r\nConnection: close\r\n\r\n"
+    assert_eq(r_is(r_buf, n - 3, tls_text(__s0_653)), 1)
+}
+
+test "http request: an empty body carries no Content-Length at all" {
+    let __s19_657: string = "GET"
+    let __s20_657: string = "/"
+    let __s21_657: string = "h"
+    let n = tls_req_end(r_buf, tls_req_start(r_buf, tls_text(__s19_657), tls_text(__s20_657), tls_text(__s21_657)), r_body, 0)
+    let __s1_662: string = "GET / HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n"
+    assert_eq(r_is(r_buf, n, tls_text(__s1_662)), 1)
+}
+
+test "http request: a long body announces every digit of its length" {
+    let __s22_665: string = "POST"
+    let __s23_665: string = "/"
+    let __s24_665: string = "h"
+    let n = tls_req_end(r_buf, tls_req_start(r_buf, tls_text(__s22_665), tls_text(__s23_665), tls_text(__s24_665)), r_body, 1024)
+    // Only the header block is checked here; the body bytes come from r_body's 64 bytes.
+    let mut i = 0
+    let want_text: string = "POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 1024\r\nConnection: close\r\n\r\n"
+    let want: u8[] = tls_text(want_text)
+    for k in 0..want.len {
+        assert_eq(tls_byte(r_buf, k), tls_byte(want, k))
+    }
+    assert_eq(n, want.len + 1024)
+}
+
+test "http request: the decimal writer handles zero and a many-digit value" {
+    // Content-Length never asks for zero (an empty body carries no header at all), but the
+    // helper is reachable on its own and zero is the case a digit loop silently drops.
+    let n0 = tls_put_uint(r_buf, 0, 0)
+    assert_eq(n0, 1)
+    assert_eq(tls_byte(r_buf, 0), 48)
+    let n1 = tls_put_uint(r_buf, 0, 1048576)
+    assert_eq(n1, 7)
+    let __s2_689: string = "1048576"
+    assert_eq(r_is(r_buf, n1, tls_text(__s2_689)), 1)
+}
+
+let __q4_704: string = "X"
+let __q5_704: string = "a\r\nX-Injected: yes"
+test "http request: a CRLF in a header value is refused, not smuggled through" {
+    // The value of Authorization is computed at run time from a config file, so a stray
+    // newline in that file would otherwise decide which headers go out on the wire.
+    let __s25_693: string = "GET"
+    let __s26_693: string = "/"
+    let __s27_693: string = "h"
+    let o = tls_req_start(r_buf, tls_text(__s25_693), tls_text(__s26_693), tls_text(__s27_693))
+    assert_eq(tls_req_header(r_buf, o, tls_text(__q4_704), tls_text(__q5_704)) < 0, true)
+}
+
+let __q6_714: string = "X"
+let __q7_714: string = "a\rb"
+let __q8_717: string = "X\nY"
+let __q9_717: string = "ok"
+test "http request: a lone CR is refused too, since some servers split on it" {
+    let __s28_701: string = "GET"
+    let __s29_701: string = "/"
+    let __s30_701: string = "h"
+    let o = tls_req_start(r_buf, tls_text(__s28_701), tls_text(__s29_701), tls_text(__s30_701))
+    assert_eq(tls_req_header(r_buf, o, tls_text(__q6_714), tls_text(__q7_714)) < 0, true)
+    assert_eq(tls_req_header(r_buf, o, tls_text(__q8_717), tls_text(__q9_717)) < 0, true)
+}
+
+test "http request: the method and the host are checked too, not only the path" {
+    let __s31_710: string = "GET\r\nX: y"
+    let __s32_710: string = "/"
+    let __s33_710: string = "h"
+    assert_eq(tls_req_start(r_buf, tls_text(__s31_710), tls_text(__s32_710), tls_text(__s33_710)) < 0, true)
+    let __s34_714: string = "GET"
+    let __s35_714: string = "/"
+    let __s36_714: string = "h\r\nX: y"
+    assert_eq(tls_req_start(r_buf, tls_text(__s34_714), tls_text(__s35_714), tls_text(__s36_714)) < 0, true)
+    let __s37_718: string = "GET"
+    let __s38_718: string = "/"
+    let __s39_718: string = "h"
+    assert_eq(tls_req_start(r_buf, tls_text(__s37_718), tls_text(__s38_718), tls_text(__s39_718)) > 0, true)
+}
+
+let __q10_745: string = "Accept"
+let __q11_745: string = "text/plain"
+test "http request: a refusal is refused all the way out, and writes nothing" {
+    tls_set(r_buf, 0, 90)                             // a sentinel where the request starts
+    let __s40_726: string = "GET"
+    let __s41_726: string = "/bad\r\n"
+    let __s42_726: string = "h"
+    assert_eq(tls_req_start(r_buf, tls_text(__s40_726), tls_text(__s41_726), tls_text(__s42_726)) < 0, true)
+    assert_eq(tls_byte(r_buf, 0), 90)                      // the buffer was left untouched
+    assert_eq(tls_req_end(r_buf, 0 - 1, r_body, 0), 0 - 1)
+    assert_eq(tls_req_header(r_buf, 0 - 1, tls_text(__q10_745), tls_text(__q11_745)), 0 - 1)
+}
+
+test "http request: a negative body length is refused, not turned into no body at all" {
+    // A caller computing the length from a file size can land on a negative one; producing a
+    // valid-looking request without the body it asked for is the CRLF mistake again, doing
+    // something other than what was asked without saying so.
+    tls_set(r_buf, 0, 90)
+    let __s43_740: string = "PUT"
+    let __s44_740: string = "/f"
+    let __s45_740: string = "h"
+    let o = tls_req_start(r_buf, tls_text(__s43_740), tls_text(__s44_740), tls_text(__s45_740))
+    assert_eq(tls_req_end(r_buf, o, r_body, 0 - 5), 0 - 1)
+}
+
+test "http request: the body is NOT checked, because a body may hold anything" {
+    // CRLF is data inside a body; only header lines are structure.
+    let __s46_749: string = "POST"
+    let __s47_749: string = "/"
+    let __s48_749: string = "h"
+    let __s49_749: string = "a\r\nb"
+    let n = tls_req_end(r_buf, tls_req_start(r_buf, tls_text(__s46_749), tls_text(__s47_749), tls_text(__s48_749)), tls_text(__s49_749), 4)
+    let __s3_757: string = "POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 4\r\nConnection: close\r\n\r\na\r\nb"
+    assert_eq(r_is(r_buf, n, tls_text(__s3_757)), 1)
+}
+
+let __q12_774: string = "Wiki"
+let __q13_774: string = "pedia"
+test "chunked: a body split across chunks is joined back exactly" {
+    // tls_text(__q12_774) + tls_text(__q13_774) in two chunks, then the zero chunk that ends the body.
+    let __s0_681: string = "4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n"
+    let n = tls_put_str(r_buf, 0, tls_text(__s0_681))
+    let len = tls_dechunk(r_buf, 0, n)
+    assert_eq(len, 9)
+    let __s4_767: string = "Wikipedia"
+    assert_eq(r_is(r_buf, len, tls_text(__s4_767)), 1)
+}
+
+test "chunked: the size is hexadecimal, not decimal" {
+    // 0x10 is sixteen bytes; reading it as ten would truncate the body.
+    let __s1_690: string = "10\r\n0123456789abcdef\r\n0\r\n\r\n"
+    let n = tls_put_str(r_buf, 0, tls_text(__s1_690))
+    assert_eq(tls_dechunk(r_buf, 0, n), 16)
+    let __s5_776: string = "0123456789abcdef"
+    assert_eq(r_is(r_buf, 16, tls_text(__s5_776)), 1)
+}
+
+test "chunked: a chunk may carry arbitrary bytes, NUL included" {
+    tls_set(r_body, 0, 65)
+    tls_set(r_body, 1, 0)
+    tls_set(r_body, 2, 66)
+    let __s2_700: string = "3\r\n"
+    let mut o = tls_put_str(r_buf, 0, tls_text(__s2_700))
+    o = o + 0
+    tls_set(r_buf, o, 65)
+    tls_set(r_buf, o + 1, 0)
+    tls_set(r_buf, o + 2, 66)
+    let __s3_706: string = "\r\n0\r\n\r\n"
+    let n = tls_put_str(r_buf, o + 3, tls_text(__s3_706))
+    assert_eq(tls_dechunk(r_buf, 0, n), 3)
+    assert_eq(tls_byte(r_buf, 0), 65)
+    assert_eq(tls_byte(r_buf, 1), 0)
+    assert_eq(tls_byte(r_buf, 2), 66)
+}
+
+test "chunked: chunk extensions after the size are ignored" {
+    let __s4_715: string = "4;name=value\r\nWiki\r\n0\r\n\r\n"
+    let n = tls_put_str(r_buf, 0, tls_text(__s4_715))
+    assert_eq(tls_dechunk(r_buf, 0, n), 4)
+    let __s6_802: string = "Wiki"
+    assert_eq(r_is(r_buf, 4, tls_text(__s6_802)), 1)
+}
+
+test "chunked: decoding starts where the caller says, leaving the headers alone" {
+    let __s5_722: string = "HTTP/1.1 200 OK\r\n\r\n"
+    let head = tls_put_str(r_buf, 0, tls_text(__s5_722))
+    let __s6_724: string = "4\r\nWiki\r\n0\r\n\r\n"
+    let n = tls_put_str(r_buf, head, tls_text(__s6_724))
+    let len = tls_dechunk(r_buf, head, n)
+    assert_eq(len, 4)
+    let __s7_813: string = "HTTP/1.1 200 OK\r\n\r\n"
+    assert_eq(r_is(r_buf, head, tls_text(__s7_813)), 1)   // headers intact
+    assert_eq(tls_byte(r_buf, head), 87)                           // 'W'
+}
+
+test "chunked: a truncated body yields what actually arrived, not past the end" {
+    // The peer announced eight bytes and sent four before dying.
+    let __s7_734: string = "8\r\nWiki"
+    let n = tls_put_str(r_buf, 0, tls_text(__s7_734))
+    assert_eq(tls_dechunk(r_buf, 0, n), 4)
+}
+
+test "chunked: an empty body decodes to nothing" {
+    let __s8_740: string = "0\r\n\r\n"
+    let n = tls_put_str(r_buf, 0, tls_text(__s8_740))
+    assert_eq(tls_dechunk(r_buf, 0, n), 0)
+}
+
+test "chunked: a chunked body is recognised from the headers, a plain one is not" {
+    let __s9_746: string = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+    let h1 = tls_put_str(r_buf, 0, tls_text(__s9_746))
+    assert_eq(tls_is_chunked(r_buf, h1), 1)
+    let __s10_749: string = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n"
+    let h2 = tls_put_str(r_buf, 0, tls_text(__s10_749))
+    assert_eq(tls_is_chunked(r_buf, h2), 0)
+}
+
+test "chunked: an upper-case hex size is read the same as a lower-case one" {
+    let __s11_755: string = "A\r\n0123456789\r\n0\r\n\r\n"
+    let n = tls_put_str(r_buf, 0, tls_text(__s11_755))
+    assert_eq(tls_dechunk(r_buf, 0, n), 10)
+    let __s8_844: string = "0123456789"
+    assert_eq(r_is(r_buf, 10, tls_text(__s8_844)), 1)
+}
+
+test "chunked: a body with no size line at all decodes to nothing" {
+    let __s12_762: string = "\r\nWiki"
+    let n = tls_put_str(r_buf, 0, tls_text(__s12_762))
+    assert_eq(tls_dechunk(r_buf, 0, n), 0)
+}
+
+let __q14_870: string = "chunked"
+test "chunked: a filename that merely contains the word is NOT a chunked body" {
+    // An API delivering a document sends Content-Disposition with a filename, and reading
+    // tls_text(__q14_870) there would decode a body that was never chunked: tls_dechunk returns 0 on
+    // it, so the caller writes an EMPTY file and nothing complains.
+    let __m0: string = "HTTP/1.1 200 OK\r\nContent-Disposition: attachment; filename=report-chunked.pdf\r\nContent-Length: 9\r\n\r\n"
+    let h = tls_put_str(r_buf, 0,
+        tls_text(__m0))
+    assert_eq(tls_is_chunked(r_buf, h), 0)
+}
+
+test "chunked: the header name is matched without regard to case, anywhere in the block" {
+    let __m1: string = "HTTP/1.1 200 OK\r\nServer: x\r\nTrAnSfEr-EnCoDiNg: Chunked\r\nDate: today\r\n\r\n"
+    let h = tls_put_str(r_buf, 0,
+        tls_text(__m1))
+    assert_eq(tls_is_chunked(r_buf, h), 1)
+}
+
+test "chunked: a list of encodings ending in chunked still counts" {
+    let __s13_783: string = "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n"
+    let h = tls_put_str(r_buf, 0, tls_text(__s13_783))
+    assert_eq(tls_is_chunked(r_buf, h), 1)
+}
+
+test "chunked: the search stops at the end of the Transfer-Encoding line" {
+    // The word sits in a LATER header, so a search that runs past the end of the line it
+    // belongs to would find it and decode a body that is not chunked.
+    let __m2: string = "HTTP/1.1 200 OK\r\nTransfer-Encoding: identity\r\nX-Note: chunked\r\n\r\n"
+    let h = tls_put_str(r_buf, 0,
+        tls_text(__m2))
+    assert_eq(tls_is_chunked(r_buf, h), 0)
+    // ...and the reverse order too: the word before the header must not count either.
+    let __m3: string = "HTTP/1.1 200 OK\r\nX-Note: chunked\r\nTransfer-Encoding: identity\r\n\r\n"
+    let h2 = tls_put_str(r_buf, 0,
+        tls_text(__m3))
+    assert_eq(tls_is_chunked(r_buf, h2), 0)
+}
+
+let __q15_907: string = "chunked"
+let __q16_914: string = "chunked"
+test "chunked: nothing is read past the end of the header block" {
+    // hdrend falls INSIDE the word tls_text(__q15_907): what comes after it is the next response in
+    // the buffer, not this one's headers, and comparing into it would answer with somebody
+    // else's data.
+    let __s14_804: string = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+    let full = tls_put_str(r_buf, 0, tls_text(__s14_804))
+    assert_eq(tls_is_chunked(r_buf, full), 1)
+    assert_eq(tls_is_chunked(r_buf, 40), 0)          // cut halfway through tls_text(__q16_914)
+}
+
+test "chunked: an upper-case hex letter is a digit too" {
+    let __s15_811: string = "F\r\n123456789012345\r\n0\r\n\r\n"
+    let n = tls_put_str(r_buf, 0, tls_text(__s15_811))
+    assert_eq(tls_dechunk(r_buf, 0, n), 15)
+}
+
+// ── Response parsing: status line, headers and body ──────────────────────────────────────
+//
+// The fixture follows a REAL response from example.com over TLS, fetched with a client that has
+// nothing to do with this code (only the Server header is made generic): the header casing is
+// theirs (`Content-Type` capitalised, `last-modified` not), the body is chunked because that is
+// what they send, and the header list is theirs too. A fixture written to match the parser
+// proves only that the author was consistent with themselves.
+let R_REAL: string = "HTTP/1.1 200 OK\r\nDate: Tue, 11 Aug 2026 06:23:03 GMT\r\nContent-Type: text/html\r\nTransfer-Encoding: chunked\r\nConnection: close\r\nServer: edge\r\nlast-modified: Sat, 08 Aug 2026 20:05:49 GMT\r\nAge: 9047\r\n\r\nc\r\nhold, world!\r\n0\r\n\r\n"
+let R_LEN: string = "HTTP/1.1 404 Not Found\r\nContent-Length: 5\r\nContent-Type: text/plain\r\n\r\nnope!"
+let R_NOHDR: string = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
+let R_BADSTATUS: string = "not-http at all\r\n\r\n"
+let H_CTYPE: string = "content-type"
+let H_AGE: string = "age"
+let H_ABSENT: string = "x-not-there"
+let H_CT_PREFIX: string = "content-t"
+let BODY_REAL: string = "hold, world!"
+let BODY_LEN: string = "nope!"
+
+let mut rp_len: i64[1]
+
+test "response: the status code is read off the status line" {
+    let n = tls_put_str(r_buf, 0, tls_text(R_REAL))
+    assert_eq(http_status(r_buf, n), 200)
+    let n2 = tls_put_str(r_buf, 0, tls_text(R_LEN))
+    assert_eq(http_status(r_buf, n2), 404)
+}
+
+test "response: something that is not a status line is not a status" {
+    let n = tls_put_str(r_buf, 0, tls_text(R_BADSTATUS))
+    assert(http_status(r_buf, n) < 0)
+    assert(http_status(r_buf, 3) < 0)
+}
+
+test "response: headers end at the blank line, and an unterminated block has no end" {
+    let n = tls_put_str(r_buf, 0, tls_text(R_REAL))
+    assert_eq(tls_byte(r_buf, http_headers_end(r_buf, n) - 1), 10)
+    let n2 = tls_put_str(r_buf, 0, tls_text(R_NOHDR))
+    assert(http_headers_end(r_buf, n2) < 0)
+}
+
+test "response: a header is found whatever its case, by its whole name" {
+    let n = tls_put_str(r_buf, 0, tls_text(R_REAL))
+    let v = http_header(r_buf, n, tls_text(H_CTYPE), rp_len)
+    assert(v != 0)
+    assert_eq(rp_len[0], 9)
+    assert_eq(tls_byte(r_buf, v), 116)  // 't' of "text/html"
+    // A name the response does not carry is absent, and a PREFIX of a real name is not a match:
+    // "content-t" must not answer with Content-Type's value.
+    assert_eq(http_header(r_buf, n, tls_text(H_ABSENT), rp_len), 0)
+    assert_eq(http_header(r_buf, n, tls_text(H_CT_PREFIX), rp_len), 0)
+}
+
+test "response: a header's value stops at its own line" {
+    let n = tls_put_str(r_buf, 0, tls_text(R_REAL))
+    let v = http_header(r_buf, n, tls_text(H_AGE), rp_len)
+    assert(v != 0)
+    assert_eq(rp_len[0], 4)   // "9047", not the rest of the block
+}
+
+test "response: a declared Content-Length is read, and its absence says so" {
+    let n = tls_put_str(r_buf, 0, tls_text(R_LEN))
+    assert_eq(http_content_length(r_buf, n), 5)
+    let n2 = tls_put_str(r_buf, 0, tls_text(R_REAL))
+    assert(http_content_length(r_buf, n2) < 0)
+}
+
+test "response: a chunked body comes back decoded" {
+    let n = tls_put_str(r_buf, 0, tls_text(R_REAL))
+    let b = http_body(r_buf, n, rp_len)
+    assert(b != 0)
+    assert_eq(rp_len[0], 12)
+    assert_eq(tls_word_at(r_buf, b, b + 64, tls_text(BODY_REAL)), 1)
+}
+
+test "response: a Content-Length body is returned as it stands" {
+    let n = tls_put_str(r_buf, 0, tls_text(R_LEN))
+    let b = http_body(r_buf, n, rp_len)
+    assert(b != 0)
+    assert_eq(rp_len[0], 5)
+    assert_eq(tls_word_at(r_buf, b, b + 64, tls_text(BODY_LEN)), 1)
+}
+
+test "response: a body shorter than Content-Length announces what ARRIVED" {
+    // The header is a promise about a body that may have been cut off. Returning the declared
+    // length would hand the caller bytes that were never received (whatever the buffer held
+    // there before), and it would look like a complete document.
+    let n = tls_put_str(r_buf, 0, tls_text(R_LEN))
+    let b = http_body(r_buf, n - 3, rp_len)
+    assert(b != 0)
+    assert_eq(rp_len[0], 2)
+}
+
+test "response: a body with no end to its headers is not a body" {
+    let n = tls_put_str(r_buf, 0, tls_text(R_NOHDR))
+    assert_eq(http_body(r_buf, n, rp_len), 0)
+}
+
+let REQ_METHOD: string = "GET"
+let REQ_PATH: string = "/"
+let REQ_HOSTHDR: string = "sond.test"
+let REQ_AUTHNAME: string = "Authorization"
+let REQ_AUTHVAL: string = "Bearer sk-test-token"
+let REQ_IP: string = "127.0.0.1"
+let REQ_NOW: string = "20270101000000"
+
+test "tls https: a request with its own headers goes out and its BODY comes back" {
+    // What tls_get cannot do: an authenticated call. The request is built with the header
+    // builder that already existed, and tls_send does the connection, the read and the split,
+    // so the caller never sees the status line or the headers it did not ask for.
+    let certlen = tlssrv_setup()
+
+    let sfd_port: i64[1]
+    let sfd = listen_loopback(0, 4, sfd_port)
+    assert(sfd >= 0)
+    let port = sfd_port[0]
+
+    unsafe { let pid = syscall(SYS_fork) }
+    if pid == 0 {
+        let afd = accept_within(sfd, 10000)
+        unsafe {
+            if afd < 0 { syscall(SYS_exit, 2) }
+            tlssrv_serve(afd, certlen)
+            close_fd(afd)
+            syscall(SYS_exit, 0)
+        }
+    }
+
+    let req: u8[] = heap_alloc(512)
+    let mut o = tls_req_start(req, tls_text(REQ_METHOD), tls_text(REQ_PATH), tls_text(REQ_HOSTHDR))
+    o = tls_req_header(req, o, tls_text(REQ_AUTHNAME), tls_text(REQ_AUTHVAL))
+    o = tls_req_end(req, o, r_body, 0)
+
+    let n = tls_send(tls_text(REQ_IP), port, tls_text(REQ_HOSTHDR), 9, req, o,
+                     h_resp, 20000, h_rootlist(), 1, tls_text(REQ_NOW))
+    // The server's canned response is "HTTP/1.1 200 OK" + headers + a body; what comes back is
+    // the body alone, at the start of the buffer, with no status line in front of it.
+    // The server answers "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi": exactly two bytes of
+    // body, checked as bytes rather than as "something came back".
+    assert_eq(n, 2)
+    assert_eq(tls_byte(h_resp, 0), 104)   // 'h'
+    assert_eq(tls_byte(h_resp, 1), 105)   // 'i'
+    close_fd(sfd)
+    let st: i64[1]
+    unsafe { syscall(SYS_wait4, pid, st, 0, 0) }
+}

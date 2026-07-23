@@ -1,0 +1,373 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Test of tls/client.snd. The client handshake is exercised end to end over a real
+// loopback socket against a minimal TLS 1.3 server written here with the same primitives:
+// the server completes the x25519 exchange, runs the same key schedule, and seals an
+// EncryptedExtensions with the server handshake key. If the client (the parent, under
+// test) opens it back to the byte 0x08, then ClientHello, ServerHello parsing, ECDHE, the
+// ladder and the record layer all agree. (A separate live probe against a public server
+// confirms the same flow on the wire; that one is not in the test suite because it needs the
+// network.)
+
+unsafe
+
+include "any/tls/client.snd"
+include "any/tls/clienthello.snd"
+include "x86_64/linux/testing.snd"
+
+let mut srv_sh: u8[4096]
+// The cipher suite the ServerHello names; t_full_probe sets it (and the AEAD it really uses).
+let mut srv_suite = 0x1303
+let mut srv_tr: u8[16384]
+let mut srv_rec: u8[4096]
+
+// A minimal ServerHello builder: version, random, empty session id, the chosen cipher, no
+// compression, and the supported_versions + key_share extensions the client needs.
+fn t_build_sh(random: u8[], spub: u8[], grp: i64, out: u8[]) -> i64 {
+    tls_set(out, 0, 2)                                    // ServerHello
+    let body = 4
+    let mut o = 0
+    hs_put_u16(out, body + o, 0x0303)
+    o = o + 2
+    let mut i = 0
+    for i < 32 { tls_set(out, body + o + i, tls_byte(random, i)); i = i + 1 }
+    o = o + 32
+    tls_set(out, body + o, 0)
+    o = o + 1                    // empty session id
+    hs_put_u16(out, body + o, srv_suite)
+    o = o + 2       // cipher suite
+    tls_set(out, body + o, 0)
+    o = o + 1                    // compression null
+    let extlen_at = o
+    o = o + 2
+    let ext_start = o
+    hs_put_u16(out, body + o, 43)
+    o = o + 2              // supported_versions
+    hs_put_u16(out, body + o, 2)
+    o = o + 2
+    hs_put_u16(out, body + o, 0x0304)
+    o = o + 2
+    hs_put_u16(out, body + o, 51)
+    o = o + 2              // key_share
+    hs_put_u16(out, body + o, 36)
+    o = o + 2
+    hs_put_u16(out, body + o, grp)
+    o = o + 2             // named group
+    hs_put_u16(out, body + o, 32)
+    o = o + 2
+    i = 0
+    for i < 32 { tls_set(out, body + o + i, tls_byte(spub, i)); i = i + 1 }
+    o = o + 32
+    hs_put_u16(out, body + extlen_at, o - ext_start)
+    hs_put_u24(out, 1, o)
+    4 + o
+}
+
+// Accepts, optionally reads the ClientHello, then behaves per `mode`, and exits: mode 0 =
+// hang up immediately; 1 = send a non-handshake (alert) record; 2 = send a ServerHello with
+// a non-x25519 group; 3 = send a valid ServerHello then hang up (no encrypted flight).
+fn t_bad_server(sfd: i64, mode: i64) {
+    let afd = accept_within(sfd, 10000)
+    unsafe {
+        if afd < 0 { syscall(SYS_exit, 2) }
+        if mode == 0 { close_fd(afd); syscall(SYS_exit, 0) }
+    }
+    let mut crec: u8[8192]
+    tls_read_record(fd_from_int(afd), crec, 1024)
+    if mode == 1 {
+        let mut alert: u8[56]
+        tls_set(alert, 0, 21)
+        tls_set(alert, 1, 3)
+        tls_set(alert, 2, 3)
+        tls_set(alert, 3, 0)
+        tls_set(alert, 4, 2)
+        tls_set(alert, 5, 2)
+        tls_set(alert, 6, 40)
+        unix_send_all(fd_from_int(afd), alert, 7)
+        close_fd(afd)
+        unsafe { syscall(SYS_exit, 0) }
+    }
+    let mut srand: u8[256]
+    tls_random(srand, 32)
+    let mut spub: u8[256]
+    tls_random(spub, 32)
+    let grp = 0x001d
+    if mode == 2 { tls_set(srv_sh, 0, 0) }            // marker unused
+    let g = if mode == 2 { 0x0017 } else { 0x001d }
+    let shlen = t_build_sh(srand, spub, g, srv_sh)
+    tls_send_plain_handshake(fd_from_int(afd), srv_sh, shlen, srv_rec)
+    if mode == 4 {
+        // a well-framed application_data record whose AEAD tag will not check out
+        let mut garbage: u8[512]
+        tls_set(garbage, 0, 23)
+        tls_set(garbage, 1, 3)
+        tls_set(garbage, 2, 3)
+        tls_set(garbage, 3, 0)
+        tls_set(garbage, 4, 40)
+        let mut gi = 0
+        for gi < 40 { tls_set(garbage, 5 + gi, 0); gi = gi + 1 }
+        unix_send_all(fd_from_int(afd), garbage, 45)
+    }
+    close_fd(afd)
+    unsafe { syscall(SYS_exit, 0) }
+}
+
+// Listens on a kernel-chosen loopback port, written to port_out; a failure fails the test.
+fn t_listen(port_out: i64[1]) -> i64 {
+    let fd = listen_loopback(0, 4, port_out)
+    assert(fd >= 0)
+    fd
+}
+
+// One full handshake probe against the minimal server below, whose ServerHello names `announce`
+// and whose flight is really sealed under `aead`. Returns what tls_handshake_probe returned;
+// on success ebuf holds the opened flight.
+fn t_full_probe(announce: i64, aead: i64) -> i64 {
+    srv_suite = announce
+    let sfd_port: i64[1]
+    let sfd = listen_loopback(0, 4, sfd_port)
+    assert(sfd >= 0)
+    let port = sfd_port[0]
+    let ip = 0x7f000001
+
+    unsafe { let pid = syscall(SYS_fork) }
+    if pid == 0 {
+        // CHILD: the minimal server.
+        let afd = accept_within(sfd, 10000)
+        unsafe {
+            if afd < 0 { syscall(SYS_exit, 2) }
+            // read the ClientHello record; its fragment is the ClientHello message.
+            let mut crec: u8[8192]
+            let crl = tls_read_record(fd_from_int(afd), crec, 1024)
+            if crl <= 0 { syscall(SYS_exit, 3) }
+            if crl <= 5 || crl > 8192 { syscall(SYS_exit, 3) }
+            let cwhole: u8[] = crec
+            let cmsg: u8[] = cwhole[5:crl]
+            let cmsglen = crl - 5
+            let mut cpub: u8[256]  // the client's x25519 key share
+            if tls_ch_key_share(crec, crl, 0x001d, cpub, 32) != 32 { syscall(SYS_exit, 4) }
+        }
+        // server keypair and shared secret
+        let mut spriv: u8[256]
+        tls_random(spriv, 32)
+        let mut base9: u8[256]
+        tls_set(base9, 0, 9)
+        let mut z = 0
+        for z < 31 { tls_set(base9, 1 + z, 0); z = z + 1 }
+        let mut spub: u8[256]
+        x25519(spriv, base9, spub)
+        let mut shared: u8[256]
+        x25519(spriv, cpub, shared)
+        // ServerHello
+        let mut srand: u8[256]
+        tls_random(srand, 32)
+        let shlen = t_build_sh(srand, spub, 0x001d, srv_sh)
+        tls_send_plain_handshake(fd_from_int(afd), srv_sh, shlen, srv_rec)
+        // transcript = ClientHello || ServerHello, server handshake traffic key
+        z = 0
+        for z < cmsglen { tls_set(srv_tr, z, tls_byte(cmsg, z)); z = z + 1 }
+        z = 0
+        for z < shlen { tls_set(srv_tr, cmsglen + z, tls_byte(srv_sh, z)); z = z + 1 }
+        let trlen = cmsglen + shlen
+        let mut early: u8[256]
+        tls_early_secret_suite(aead, early, 0, early)
+        let mut hs: u8[256]
+        tls_derive_handshake_secret_suite(aead, early, shared, 32, hs)
+        let mut s_hs: u8[256]
+        tls_server_hs_traffic_suite(aead, hs, srv_tr, trlen, s_hs)
+        let mut skey: u8[256]
+        let mut siv: u8[96]
+        tls_traffic_key_iv_suite(aead, s_hs, skey, siv)
+        // seal a minimal EncryptedExtensions (type 8, empty extensions) as one record
+        let mut ee: u8[48]
+        tls_set(ee, 0, 8)
+        tls_set(ee, 1, 0)
+        tls_set(ee, 2, 0)
+        tls_set(ee, 3, 2)
+        tls_set(ee, 4, 0)
+        tls_set(ee, 5, 0)
+        let mut sealed: u8[1024]
+        let sl = tls_seal_suite(aead, skey, siv, 0, 22, ee, 6, sealed)
+        // a legacy ChangeCipherSpec before the encrypted flight (the client must skip it)
+        let mut ccs: u8[48]
+        tls_set(ccs, 0, 20)
+        tls_set(ccs, 1, 3)
+        tls_set(ccs, 2, 3)
+        tls_set(ccs, 3, 0)
+        tls_set(ccs, 4, 1)
+        tls_set(ccs, 5, 1)
+        unix_send_all(fd_from_int(afd), ccs, 6)
+        unix_send_all(fd_from_int(afd), sealed, sl)
+        close_fd(afd)
+        unsafe { syscall(SYS_exit, 0) }
+    }
+
+    // PARENT: the client under test.
+    let __s0_169: string = "127.0.0.1"
+    let __s1_169: string = "sond.example"
+    let n = tls_handshake_probe(tls_text(__s0_169), port, tls_text(__s1_169), 12, ebuf)
+    close_fd(sfd)
+    let st: i64[1]
+    unsafe { syscall(SYS_wait4, pid, st, 0, 0) }
+    assert_eq((st[0] >> 8) & 255, 0)
+    srv_suite = 0x1303
+    n
+}
+
+let mut ebuf: u8[32768]
+
+test "tls client: a full handshake probe against a matching Sond server" {
+    assert(t_full_probe(0x1303, 0x1303) > 0)
+    assert_eq(tls_byte(ebuf, 0), 8)                         // EncryptedExtensions
+}
+
+test "tls client: a server that picks TLS_AES_128_GCM_SHA256 is followed into AES-GCM" {
+    assert(t_full_probe(0x1301, 0x1301) > 0)
+    assert_eq(tls_byte(ebuf, 0), 8)
+}
+
+test "tls client: a server that picks TLS_AES_256_GCM_SHA384 is followed into AES-256" {
+    assert(t_full_probe(0x1302, 0x1302) > 0)
+    assert_eq(tls_byte(ebuf, 0), 8)
+}
+
+test "tls client: a ServerHello naming a suite the client did not offer fails" {
+    // sealed under ChaCha20 all the same: only the check of the ServerHello can refuse it
+    assert_eq(t_full_probe(0x1304, 0x1303), 0 - 1)
+}
+
+test "tls client: a refused connection fails" {
+    let __s2_183: string = "127.0.0.1"
+    let __s3_183: string = "h"
+    assert_eq(tls_handshake_probe(tls_text(__s2_183), unused_loopback_port(), tls_text(__s3_183), 1, ebuf), 0 - 1)
+}
+test "tls client: a server that hangs up before ServerHello fails" {
+    let sport: i64[1]
+    let sfd = t_listen(sport)
+    unsafe {
+        let pid = syscall(SYS_fork)
+        if pid == 0 { t_bad_server(sfd, 0) }
+        let __s4_191: string = "127.0.0.1"
+        let __s5_191: string = "h"
+        assert_eq(tls_handshake_probe(tls_text(__s4_191), sport[0], tls_text(__s5_191), 1, ebuf), 0 - 1)
+        close_fd(sfd)
+        let st: i64[1]
+        syscall(SYS_wait4, pid, st, 0, 0)
+    }
+}
+test "tls client: a non-handshake first record fails" {
+    let sport: i64[1]
+    let sfd = t_listen(sport)
+    unsafe {
+        let pid = syscall(SYS_fork)
+        if pid == 0 { t_bad_server(sfd, 1) }
+        let __s6_200: string = "127.0.0.1"
+        let __s7_200: string = "h"
+        assert_eq(tls_handshake_probe(tls_text(__s6_200), sport[0], tls_text(__s7_200), 1, ebuf), 0 - 1)
+        close_fd(sfd)
+        let st: i64[1]
+        syscall(SYS_wait4, pid, st, 0, 0)
+    }
+}
+test "tls client: a ServerHello with a non-x25519 group fails" {
+    let sport: i64[1]
+    let sfd = t_listen(sport)
+    unsafe {
+        let pid = syscall(SYS_fork)
+        if pid == 0 { t_bad_server(sfd, 2) }
+        let __s8_209: string = "127.0.0.1"
+        let __s9_209: string = "h"
+        assert_eq(tls_handshake_probe(tls_text(__s8_209), sport[0], tls_text(__s9_209), 1, ebuf), 0 - 1)
+        close_fd(sfd)
+        let st: i64[1]
+        syscall(SYS_wait4, pid, st, 0, 0)
+    }
+}
+test "tls client: a hang-up after a valid ServerHello fails" {
+    let sport: i64[1]
+    let sfd = t_listen(sport)
+    unsafe {
+        let pid = syscall(SYS_fork)
+        if pid == 0 { t_bad_server(sfd, 3) }
+        let __s10_218: string = "127.0.0.1"
+        let __s11_218: string = "h"
+        assert_eq(tls_handshake_probe(tls_text(__s10_218), sport[0], tls_text(__s11_218), 1, ebuf), 0 - 1)
+        close_fd(sfd)
+        let st: i64[1]
+        syscall(SYS_wait4, pid, st, 0, 0)
+    }
+}
+
+test "tls client: a corrupt encrypted record fails the open" {
+    let sport: i64[1]
+    let sfd = t_listen(sport)
+    unsafe {
+        let pid = syscall(SYS_fork)
+        if pid == 0 { t_bad_server(sfd, 4) }
+        let __s12_228: string = "127.0.0.1"
+        let __s13_228: string = "h"
+        assert_eq(tls_handshake_probe(tls_text(__s12_228), sport[0], tls_text(__s13_228), 1, ebuf), 0 - 1)
+        close_fd(sfd)
+        let st: i64[1]
+        syscall(SYS_wait4, pid, st, 0, 0)
+    }
+}
+
+// A fill loop that retries a syscall without looking at WHY it failed is a spin waiting to
+// happen: a permanent failure must come back, and come back saying no. A buffer too short for
+// the request is the failure a typed caller can produce.
+test "tls_random reports a permanent failure instead of spinning" {
+    let none: u8[1]
+    assert_eq(tls_random(none, 32), 0)
+}
+
+test "tls_random fills the buffer and reports success" {
+    let mut buf: u8[32]
+    let mut i = 0
+    for i < 32 { tls_set(buf, i, 0); i = i + 1 }
+    assert_eq(tls_random(buf, 32), 1)
+    // 32 random bytes are all zero with probability 2^-256, so this reads as "it wrote".
+    let mut any = 0
+    i = 0
+    for i < 32 { any = any | tls_byte(buf, i); i = i + 1 }
+    assert_eq(any != 0, 1)
+}
+
+// Sends `n` bytes of `data` over a loopback connection, hangs up, and returns what
+// tls_read_record makes of them with the given cap.
+fn t_record_of(data: u8[], n: i64, cap: i64) -> i64 {
+    let port: i64[1]
+    let sfd = t_listen(port)
+    let f = tcp_connect_ipv4(0x7f000001, port[0])
+    let afd = accept_within(sfd, 10000)
+    unix_send_all(fd_from_int(afd), data, n)
+    close_fd(afd)
+    let got: u8[64]
+    let r = tls_read_record(f, got, cap)
+    unix_close(f)
+    close_fd(sfd)
+    r
+}
+
+test "tls client: a record that is cut short or does not fit is refused" {
+    let d: u8[16]
+    tls_fill(d, 0, 0, 16)
+    d[0] = 22; d[1] = 3; d[2] = 3; d[4] = 10
+    assert_eq(t_record_of(d, 15, 64), 15)            // whole
+    assert_eq(t_record_of(d, 2, 64), 0 - 1)          // cut inside the header
+    assert_eq(t_record_of(d, 8, 64), 0 - 1)          // cut inside the body
+    assert_eq(t_record_of(d, 15, 12), 0 - 1)         // over the cap
+}
+
+test "tls client: reading more than the buffer holds is refused" {
+    let small: u8[8]
+    assert_eq(tls_read_exact(fd_from_int(0), small, 100), 0 - 1)
+}
+
+test "tls client: an address ends at its first NUL byte" {
+    let host: u8[16]
+    tls_fill(host, 0, 0, 16)
+    tls_copy(host, 0, tls_text("10.0.0.1"), 0, 8)
+    assert_eq(tls_ipv4(host), 0x0a000001)
+}

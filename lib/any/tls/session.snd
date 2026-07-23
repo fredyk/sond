@@ -1,0 +1,531 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// lib/any/tls/session.snd: a reusable TLS 1.3 client session. tls_connect completes the
+// handshake (through the client Finished and the certificate-chain validation) and returns a
+// session handle carrying the application-traffic keys and record sequence numbers; tls_write
+// and tls_read then move arbitrary application data, sealing/opening one record at a time.
+// This is the streaming counterpart of the single-shot tls_get, and the basis of a TLS tunnel.
+//
+// A session is a TlsSession record (sesscore.snd). The scratch buffers live IN it, not in a
+// per-call allocation: this arena has no free, so a tunnel that read a million records used
+// to burn twenty gigabytes to hold one. Holding the decrypted record there is also what lets a
+// read that did not fit the caller's buffer be finished by the next one.
+
+include "any/strings.snd"
+include "any/tls/auth.snd"
+include "any/tls/chain.snd"
+include "any/tls/sesscore.snd"
+include "any/tls/tls12.snd"
+include "any/tls/p256ecdh.snd"
+include "any/tls/hybrid.snd"
+
+// Completes a TLS 1.3 handshake to `host`:`port` for server name `sni`, validating the
+// certificate chain against `roots` (nroots) at `now14`, and returns a session ready for
+// tls_write/tls_read. Returns the "no session" handle (tls_sess_ok is 0) on any failure
+// (connection, handshake, or an untrusted chain). The peer receives no application data
+// unless its chain validated.
+fn tls_connect(host: u8[], port: i64, sni: u8[], snilen: i64, alpn: u8[], alpnlen: i64, roots: DerList, nroots: i64, now14: u8[]) -> *TlsSession {
+    let f = tcp_connect_ipv4(tls_ipv4(host), port)
+    if !fd_is_valid(f) { return tls_sess_none() }
+    tls_connect_fd(f, sni, snilen, alpn, alpnlen, roots, nroots, now14)
+}
+
+// The group a HelloRetryRequest asks a share for: its key_share (51) extension carries ONE
+// KeyShareEntry with a group and NO key bytes. -1 when the message is not an HRR.
+fn tls13_hrr_group(shmsg: u8[]) -> i64 {
+    if tls13_is_hrr(shmsg) == 0 { return 0 - 1 }
+    let d = tls_sh_find_ext(shmsg, 51)
+    if d == 0 { return 0 - 1 }
+    sh_get_u16(shmsg, d)
+}
+
+// 1 when the group is one the ClientHello offered a share for.
+fn tls13_hrr_group_offered(group: i64) -> i64 {
+    if group == 0x001d { return 1 }
+    if group == 0x0017 { return 1 }
+    0
+}
+
+// The 32-byte ECDHE shared secret for the negotiated `group`, from the server's key share
+// (spub holds exactly its bytes) and this client's private keys for both groups. Returns the
+// secret length (32), or 0 for a group/point this client cannot work with: an x25519 share
+// is 32 bytes, a secp256r1 share a 65-byte uncompressed point (04 || X || Y) on the curve.
+fn tls13_shared_secret(group: i64, spub: u8[], cpriv: u8[32], cpriv256: u8[32], out: u8[]) -> i64 {
+    if group == 0x001d {
+        let mut share: u8[32]
+        tls_copy(share, 0, spub, 0, 32)
+        x25519(cpriv, share, out)
+        return 32
+    }
+    if group == 0x0017 {
+        // the point must be an uncompressed P-256 point: 65 bytes, leading 0x04
+        if tls_byte(spub, 0) != 4 || spub.len < 65 { return 0 }
+        let px: u8[] = spub[1:33]
+        let py: u8[] = spub[33:65]
+        return tls_p256_dh(cpriv256, px, py, out)
+    }
+    0
+}
+
+// Verifies the server CertificateVerify for a negotiated 1.3 `suite` (RFC 8446 4.4.3). The
+// transcript hash is the SUITE's hash (48 bytes for TLS_AES_256_GCM_SHA384, 32 otherwise), while
+// the SignatureScheme picks the signature's own hash. This is the suite-aware counterpart of
+// auth.snd's SHA-256-only tls_verify_cert_verify. Returns 1 if the signature verifies, 0
+// otherwise (a missing message or a forbidden PKCS#1 scheme included).
+fn tls13_verify_cert_verify_suite(suite: i64, tr: u8[], trlen: i64, flight: u8[], flen: i64) -> i64 {
+    let cvoff = tls_flight_cv_offset(flight, flen)
+    if cvoff < 0 { return 0 }
+    let certoff = tls_flight_cert_offset(flight, cvoff)
+    if certoff < 0 || certoff >= cvoff || cvoff > flight.len { return 0 }
+    let certmsg: u8[] = flight[certoff:cvoff]
+    let entry: i64[2]
+    tls_cert_entry(certmsg, 0, entry)          // out[0]=DER offset, out[1]=len
+    let from = entry[0]
+    let to = from + entry[1]
+    if from < 0 || to < from || to > certmsg.len { return 0 }
+    let leaf: u8[] = certmsg[from:to]
+
+    // transcript hash through Certificate, under the suite's hash
+    let hlen = tls_suite_hlen(suite)
+    let mut th: u8[48]
+    if trlen + cvoff > tr.len { return 0 }
+    tls_suite_hash(suite, tr, trlen + cvoff, th)
+
+    // 64 * 0x20 || "TLS 1.3, server CertificateVerify" || 0x00 || the transcript hash, then
+    // handed to tls_verify_scheme UNHASHED (the scheme applies its own hash).
+    let mut content: u8[146]
+    tls_fill(content, 0, 0x20, 64)
+    tls_copy(content, 64, tls_text("TLS 1.3, server CertificateVerify"), 0, 33)
+    content[97] = 0
+    tls_copy(content, 98, th, 0, hlen)
+
+    let body = cvoff + 4
+    let cvlen = tls_read_u24(flight, cvoff + 1)
+    if cvlen < 4 { return 0 }
+    let siglen = tls_read_u16(flight, body + 2)
+    if siglen + 4 != cvlen { return 0 }
+    let scheme = tls_read_u16(flight, body)
+    // rsa_pkcs1_* are forbidden in a TLS 1.3 CertificateVerify (RFC 8446 4.4.3).
+    if scheme == 0x0401 || scheme == 0x0501 || scheme == 0x0601 { return 0 }
+    let sigat = body + 4
+    let sigend = sigat + siglen
+    if sigat < 0 || sigend < sigat || sigend > flight.len { return 0 }
+    let sig: u8[] = flight[sigat:sigend]
+    tls_verify_scheme(leaf, scheme, content, 98 + hlen, sig, siglen)
+}
+
+// 1 when the ServerHello random is the HelloRetryRequest magic value
+// CF21AD74E59A6111BE1D8C021E65B891C2A211167ABB8C5E079E09E2C8A8339C (RFC 8446 4.1.3).
+fn tls13_is_hrr(shmsg: u8[]) -> i64 {
+    let mut hrrrandom: u8[32]
+    // The bytes of the HelloRetryRequest magic random, decoded from hex once.
+    let tls13_hrr_random_fill = fn(dst: u8[]) {
+        let mp: u8[] = tls_text("cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c")
+        for i in 0..64 {
+            let c = tls_byte(mp, i)
+            let mut v = c - 87
+            if c >= 48 && c <= 57 { v = c - 48 }
+            if i % 2 == 0 {
+                tls_set(dst, i / 2, v << 4)
+            } else {
+                tls_set(dst, i / 2, tls_byte(dst, i / 2) | v)
+            }
+        }
+    }
+    tls13_hrr_random_fill(hrrrandom)
+    for i in 0..32 {
+        if tls_byte(shmsg, 6 + i) != hrrrandom[i] { return 0 }
+    }
+    1
+}
+
+// Fails a handshake: closes `f` and returns the "no session" handle.
+fn tls13_fail(f: fd) -> *TlsSession {
+    unix_close(f)
+    tls_sess_none()
+}
+
+// Like tls_connect, but performs the handshake over an ALREADY-CONNECTED socket `f` (the
+// caller owns the TCP connect). This is what a STARTTLS-style upgrade needs, e.g. a PostgreSQL
+// SSLRequest where the plaintext negotiation happens before TLS on the same socket. Returns a
+// session, or the "no session" handle (closing `f`) on handshake failure or an untrusted chain.
+//
+// One ClientHello offers BOTH 1.3 and 1.2 (supported_versions 0x0304 and 0x0303); the
+// ServerHello's selected version decides the rest of the handshake. A 0x0303 answer runs the
+// RFC 5246 flow in tls12.snd, with the downgrade sentinel checked first, so a server that
+// COULD speak 1.3 and chose 1.2 is refused (RFC 8446 4.1.3). The 1.3 flow is here, including
+// a HelloRetryRequest round.
+fn tls_connect_fd(f: fd, sni: u8[], snilen: i64, alpn: u8[], alpnlen: i64, roots: DerList, nroots: i64, now14: u8[]) -> *TlsSession {
+    // keys for BOTH offered groups: x25519 and secp256r1, so either ServerHello answer can
+    // be turned into a shared secret without another round trip.
+    let mut cpriv: u8[32]
+    let mut cpriv256: u8[32]
+    let mut random: u8[32]
+    if tls_random(cpriv, 32) == 0 || tls_random(cpriv256, 32) == 0 || tls_random(random, 32) == 0 { return tls13_fail(f) }
+    let mut base9: u8[32]
+    tls_fill(base9, 0, 0, 32)
+    base9[0] = 9
+    let mut cpub: u8[32]
+    x25519(cpriv, base9, cpub)
+    let mut cpub256: u8[65]
+    tls_p256_pubkey(cpriv256, cpub256)
+
+    let ch: u8[] = heap_alloc(1024)
+    let chlen = tls_build_client_hello_full(random, cpub, cpub256, sni, snilen, alpn, alpnlen, ch)
+    let scratch: u8[] = heap_alloc(4096)
+    tls_send_plain_handshake(f, ch, chlen, scratch)
+
+    let rec: u8[] = heap_alloc(20000)
+    let rl = tls_read_record(f, rec, 20000)
+    if rl < 5 || rl > rec.len { return tls13_fail(f) }
+    if tls_byte(rec, 0) != 22 { return tls13_fail(f) }
+    let shlen = rl - 5
+    let sh: u8[] = rec[5:rl]
+
+    // the version the server picked decides the handshake
+    let version = tls_sh_version(sh)
+    if version == 0x0303 {
+        let s12 = tls_sess_new(f, 0, 0)
+        if tls12_connect(s12, f, ch, chlen, cpriv, cpriv256, sh, shlen, sni, snilen, roots, nroots, now14) == 0 { return tls_sess_none() }
+        return s12
+    }
+    if version != 0x0304 { return tls13_fail(f) }
+
+    // the suite must be one the ClientHello offered: the record layer of the whole session
+    // is sealed with it, so all three offered suites (0x1301, 0x1302, 0x1303) are negotiable
+    // and anything else ends the handshake here.
+    let suite = tls13_offered_suite(tls_sh_cipher(sh))
+    if suite == 0 - 1 { return tls13_fail(f) }
+
+    // the (EC)DHE secret is handed to tls13_finish, so it lives in the session's allocation
+    let ecdhe: u8[] = heap_alloc(48)
+    let mut ecdhelen = 0
+    let tr: u8[] = heap_alloc(20000)
+    let mut trlen = 0
+
+    if tls13_is_hrr(sh) == 1 {
+        // HelloRetryRequest: the server wants a different key share. Re-offer ONLY the
+        // requested group (RFC 8446 4.1.4) and recompute the transcript over a synthetic
+        // message_hash of the first ClientHello (RFC 8446 4.1.2/4.4.1). A second HRR is a
+        // server that will never be satisfied: it ends here. The HRR itself carries no key
+        // bytes (only the group to retry with), so nothing is multiplied yet.
+        let hrrgroup = tls13_hrr_group(sh)
+        if tls13_hrr_group_offered(hrrgroup) == 0 { return tls13_fail(f) }
+        // keep the HRR message for the transcript before `rec` is reused
+        let hrrmsg: u8[] = heap_alloc(256)
+        let hrrlen = rl - 5
+        if hrrlen > 256 { return tls13_fail(f) }
+        tls_copy(hrrmsg, 0, sh, 0, hrrlen)
+        let ch2: u8[] = heap_alloc(1024)
+        let ch2len = tls_build_client_hello_retry(random, cpub, cpub256, hrrgroup,
+                                                  sni, snilen, alpn, alpnlen, ch2)
+        tls_send_plain_handshake(f, ch2, ch2len, scratch)
+        let rl2 = tls_read_record(f, rec, 20000)
+        if rl2 < 5 || rl2 > rec.len { return tls13_fail(f) }
+        let sh2len = rl2 - 5
+        let sh2: u8[] = rec[5:rl2]
+        let suite2 = tls13_offered_suite(tls_sh_cipher(sh2))
+        let spub2: u8[] = heap_alloc(97)
+        let group2 = tls_sh_key_share_capped(sh2, spub2, 97)
+        // a handshake record, not another HelloRetryRequest, with the suite and the group the
+        // retry asked for
+        if tls_byte(rec, 0) != 22 || tls13_is_hrr(sh2) == 1 || suite2 != suite || group2 != hrrgroup { return tls13_fail(f) }
+        ecdhelen = tls13_shared_secret(group2, spub2, cpriv, cpriv256, ecdhe)
+        if ecdhelen == 0 { return tls13_fail(f) }
+
+        // transcript = message_hash(CH1) || HRR || CH2 || SH2: the synthetic message_hash
+        // is type 254 | uint24 Hash.length | Hash(CH1) under the suite's hash, hashed straight
+        // into the transcript.
+        let hlen = tls_suite_hlen(suite)
+        tls_set(tr, 0, 0xfe)
+        tls_set(tr, 1, 0); tls_set(tr, 2, 0); tls_set(tr, 3, hlen)
+        let mut mh: u8[48]
+        tls_suite_hash(suite, ch, chlen, mh)
+        tls_copy(tr, 4, mh, 0, hlen)
+        let mut p = 4 + hlen
+        tls_copy(tr, p, hrrmsg, 0, hrrlen)
+        p = p + hrrlen
+        tls_copy(tr, p, ch2, 0, ch2len)
+        p = p + ch2len
+        tls_copy(tr, p, sh2, 0, sh2len)
+        trlen = p + sh2len
+    } else {
+        // the server's key share: up to 97 bytes fit (a P-384 share), and the group decides
+        // the length it must actually have. Anything else cannot produce a secret.
+        let spub: u8[] = heap_alloc(97)
+        let group = tls_sh_key_share_capped(sh, spub, 97)
+        ecdhelen = tls13_shared_secret(group, spub, cpriv, cpriv256, ecdhe)
+        if ecdhelen == 0 { return tls13_fail(f) }
+
+        // transcript so far: ClientHello || ServerHello (handshake messages)
+        tls_copy(tr, 0, ch, 0, chlen)
+        tls_copy(tr, chlen, sh, 0, shlen)
+        trlen = chlen + shlen
+    }
+
+    tls13_finish(f, suite, rec, tr, trlen, ecdhe, ecdhelen, roots, nroots, sni, snilen, now14)
+}
+
+// The rest of a TLS 1.3 handshake once the ServerHello is in: from the (EC)DHE secret
+// (ecdhe, ecdhelen bytes) and the transcript so far (tr, trlen bytes), the key schedule, the
+// server flight with its Finished, chain and CertificateVerify, the client Finished, and the
+// session with the application keys. `rec` is the record buffer to read into. Returns the
+// "no session" handle (closing `f`) on any failure.
+fn tls13_finish(f: fd, suite: i64, rec: u8[], tr: u8[], trlen: i64, ecdhe: u8[], ecdhelen: i64,
+                roots: DerList, nroots: i64, sni: u8[], snilen: i64, now14: u8[]) -> *TlsSession {
+    // key schedule to the handshake traffic keys, under the negotiated suite's hash: every
+    // secret is Hash.length bytes (32 or 48) and the traffic key is the suite's AEAD key.
+    let hlen = tls_suite_hlen(suite)
+    let mut zero: u8[48]
+    tls_fill(zero, 0, 0, 48)
+    let mut early: u8[48]
+    tls_early_secret_suite(suite, zero, 0, early)
+    let mut hs: u8[48]
+    tls_derive_handshake_secret_suite(suite, early, ecdhe, ecdhelen, hs)
+    let mut s_hs: u8[48]
+    tls_server_hs_traffic_suite(suite, hs, tr, trlen, s_hs)
+    let mut c_hs: u8[48]
+    tls_client_hs_traffic_suite(suite, hs, tr, trlen, c_hs)
+    let mut skey: u8[32]
+    let mut siv: u8[12]
+    tls_traffic_key_iv_suite(suite, s_hs, skey, siv)
+    let mut ckey: u8[32]
+    let mut civ: u8[12]
+    tls_traffic_key_iv_suite(suite, c_hs, ckey, civ)
+
+    // decrypt the server flight until the server Finished (type 20) is present
+    //
+    // The flight is accumulated into a fixed buffer, and EVERY record that lands in it is
+    // bounded here: a typical real flight is 4 certificates, about 3.4 KB of DER, under 5 KB
+    // all in, and 30000 leaves room for SCT-laden chains. What it must never do is open each
+    // record straight at the end of the buffer and trust the peer to stop before it is full:
+    // the next record's WIRE length is checked before it is opened (the plaintext of a record
+    // is always shorter than its wire frame), and an overfull flight is a failure, not a
+    // truncated wait for a Finished nobody is sending.
+    let flight: u8[] = heap_alloc(FLIGHT_CAP)
+    let mut flen = 0
+    let mut sseq = 0
+    let mut finoff = 0 - 1
+    for finoff < 0 {
+        let rl2 = tls_read_record(f, rec, 20000)
+        if rl2 <= 0 { return tls13_fail(f) }
+        if flen + rl2 > FLIGHT_CAP { return tls13_fail(f) }
+        let ct = tls_byte(rec, 0)
+        if ct != 20 {
+            if ct != 23 { return tls13_fail(f) }
+            let room: u8[] = flight[flen:FLIGHT_CAP]
+            let m = tls_open_suite(suite, skey, siv, sseq, rec, rl2, room)
+            if m < 0 { return tls13_fail(f) }
+            flen = flen + (m & 0xffffffff)
+            sseq = sseq + 1
+            finoff = tls_flight_find_msg(flight, flen, 20)
+        }
+    }
+    let finlen = tls_read_u24(flight, finoff + 1)
+    let finend = finoff + 4 + finlen
+
+    // verify the server Finished: HMAC-SHA-256/SHA-384 per the suite over the suite's transcript
+    // hash, keyed by the suite's "finished" expansion of the server handshake secret.
+    tls_copy(tr, trlen, flight, 0, finoff)
+    let mut th_sfin: u8[48]
+    tls_suite_hash(suite, tr, trlen + finoff, th_sfin)
+    let mut empty: u8[1]
+    let mut sfk: u8[48]
+    hkdf_expand_label_suite(suite, s_hs, tls_text("finished"), 8, empty, 0, sfk, hlen)
+    let mut sfin: u8[48]
+    tls_suite_hmac(suite, sfk, hlen, th_sfin, hlen, sfin)
+    for i in 0..hlen {
+        if tls_byte(sfin, i) != tls_byte(flight, finoff + 4 + i) { return tls13_fail(f) }
+    }
+
+    // validate the certificate chain to a trusted root before trusting the peer
+    if tls_verify_server_chain(flight, flen, roots, nroots, sni, snilen, now14) != 1 {
+        return tls13_fail(f)
+    }
+
+    // ... and that the peer holds the key of that certificate (tr already holds the flight up to the
+    // Finished). Without this a replayed public certificate passes everything above.
+    if tls13_verify_cert_verify_suite(suite, tr, trlen, flight, flen) != 1 { return tls13_fail(f) }
+
+    // transcript through the server Finished
+    tls_copy(tr, trlen, flight, 0, finend)
+    let mut th_full: u8[48]
+    tls_suite_hash(suite, tr, trlen + finend, th_full)
+
+    // client Finished (client handshake key, sequence 0), after a middlebox ChangeCipherSpec
+    let mut cfk: u8[48]
+    hkdf_expand_label_suite(suite, c_hs, tls_text("finished"), 8, empty, 0, cfk, hlen)
+    let mut cfin: u8[48]
+    tls_suite_hmac(suite, cfk, hlen, th_full, hlen, cfin)
+    let mut cfmsg: u8[52]
+    cfmsg[0] = 20; cfmsg[1] = 0; cfmsg[2] = 0; cfmsg[3] = hlen
+    tls_copy(cfmsg, 4, cfin, 0, hlen)
+    let mut ccs: u8[6]
+    ccs[0] = 20; ccs[1] = 3; ccs[2] = 3
+    ccs[3] = 0; ccs[4] = 1; ccs[5] = 1
+    tls_send_all(f, ccs, 6)
+    let sealed: u8[] = heap_alloc(128)
+    let sl = tls_seal_suite(suite, ckey, civ, 0, 22, cfmsg, 4 + hlen, sealed)
+    tls_send_all(f, sealed, sl)
+
+    // application traffic keys (master secret, transcript through the server Finished)
+    let mut master: u8[48]
+    tls_derive_master_secret_suite(suite, hs, master)
+    let s = tls_sess_new(f, TLS_SESS_TLS13, suite)   // the negotiated suite drives the sealing
+    let mut c_ap: u8[48]
+    derive_secret_suite(suite, master, tls_text("c ap traffic"), 12, tr, trlen + finend, c_ap)
+    let mut s_ap: u8[48]
+    derive_secret_suite(suite, master, tls_text("s ap traffic"), 12, tr, trlen + finend, s_ap)
+    tls_traffic_key_iv_suite(suite, c_ap, s.ckey, s.civ)
+    tls_traffic_key_iv_suite(suite, s_ap, s.skey, s.siv)
+    s
+}
+
+// Like tls_connect_fd, but the key exchange is the named `group` and nothing else: the
+// ClientHello offers TLS 1.3, TLS_CHACHA20_POLY1305_SHA256 and that group alone, and a
+// ServerHello with another version, suite or group, a share that does not fit the group or a
+// HelloRetryRequest ends the handshake (the "no session" handle, `f` closed). With
+// TLS_GROUP_X25519MLKEM768 this is the post-quantum hybrid of hybrid.snd; there is no
+// fallback to x25519, to TLS 1.2 or to plaintext.
+fn tls_connect_fd_group(f: fd, group: i64, sni: u8[], snilen: i64, alpn: u8[], alpnlen: i64, roots: DerList, nroots: i64, now14: u8[]) -> *TlsSession {
+    let mut rnd: u8[96]
+    let mut random: u8[32]
+    if tls_random(rnd, 96) == 0 || tls_random(random, 32) == 0 { return tls13_fail(f) }
+    let kx: u8[] = heap_alloc(TLS_KX_STATE_BYTES)
+    let share: u8[] = heap_alloc(TLS_KX_SHARE_MAX)
+    let sharelen = tls_kx_client_share(group, rnd, kx, share)
+    if sharelen < 0 { return tls13_fail(f) }
+
+    let chcap = 160 + sharelen + snilen + alpnlen
+    let ch: u8[] = heap_alloc(chcap)
+    let chlen = tls_build_client_hello_kx(random, group, share, sharelen, sni, snilen, alpn, alpnlen, ch)
+    let scratch: u8[] = heap_alloc(chcap + 5)
+    tls_send_plain_handshake(f, ch, chlen, scratch)
+
+    let rec: u8[] = heap_alloc(20000)
+    let rl = tls_read_record(f, rec, 20000)
+    if rl < 5 || rl > rec.len || tls_byte(rec, 0) != 22 { return tls13_fail(f) }
+    let shlen = rl - 5
+    let sh: u8[] = rec[5:rl]
+    // what the hello offered and nothing else: TLS 1.3, its one suite, no retry
+    let suite = tls_sh_cipher(sh)
+    if tls_sh_version(sh) != 0x0304 || tls13_is_hrr(sh) == 1 || suite != 0x1303 { return tls13_fail(f) }
+
+    // the server's share must be for the offered group and fit it; any other answer (a
+    // classical group to a hybrid offer above all) is no secret at all
+    let sshare: u8[] = heap_alloc(TLS_KX_SHARE_MAX)
+    let sslen: i64[1]
+    let secret: u8[] = heap_alloc(64)
+    let seclen = if tls_sh_key_share_into(sh, sshare, TLS_KX_SHARE_MAX, sslen) == group {
+        tls_kx_client_secret(group, kx, sshare, sslen[0], secret)
+    } else {
+        0 - 1
+    }
+    if seclen < 0 { return tls13_fail(f) }
+
+    // transcript so far: ClientHello || ServerHello (handshake messages)
+    let tr: u8[] = heap_alloc(20000)
+    tls_copy(tr, 0, ch, 0, chlen)
+    tls_copy(tr, chlen, sh, 0, shlen)
+    tls13_finish(f, suite, rec, tr, chlen + shlen, secret, seclen, roots, nroots, sni, snilen, now14)
+}
+
+// Seals one record for this session's record layer: TLS 1.3 sessions seal with the
+// negotiated suite, TLS 1.2 ones with the algorithm their cipher suite implies.
+
+// Opens one record for this session's record layer; see tls_sess_seal_record.
+
+// Sends `n` bytes of application data over the session, sealed as one or more TLS records at
+// the client application sequence. Returns n, or a negative value if a write failed.
+//
+// The split is TLS_CONTENT_MAX, the limit `tls_seal` itself enforces: the inner plaintext also
+// carries the content type, so a record of 16384 bytes of content is the largest that seals.
+fn tls_write(s: *TlsSession, buf: u8[], n: i64) -> i64 {
+    let sealed = tls_sess_seal(s)
+    let mut off = 0
+    for off < n {
+        let mut chunk = n - off
+        if chunk > TLS_CONTENT_MAX { chunk = TLS_CONTENT_MAX }
+        if off + chunk > buf.len { return 0 - 1 }
+        let part: u8[] = buf[off:off + chunk]
+        let seq = s.cseq
+        let tls_sess_seal_record = fn(s: *TlsSession, seq: i64, ctype: i64, content: u8[], n: i64, out: u8[]) -> i64 {
+            if s.mode == TLS_SESS_TLS13 {
+                return tls_seal_suite(s.suite, s.ckey, s.civ, seq, ctype, content, n, out)
+            }
+            tls12_seal(s.mode, s.ckey, s.civ, seq, ctype, content, n, out)
+        }
+        let sl = tls_sess_seal_record(s, seq, 23, part, chunk, sealed)
+        if sl < 0 { return 0 - 1 }
+        if tls_send_all(s.sock, sealed, sl) < 0 { return 0 - 1 }
+        s.cseq = seq + 1
+        off = off + chunk
+    }
+    n
+}
+
+// Reads the next chunk of application data into `buf` (up to `cap`), returning its length.
+// TLS-level records that are not application data are handled transparently: a
+// NewSessionTicket is skipped, and a close_notify (or EOF) returns 0. Returns a negative value
+// on a hard read/decrypt error. One TLS record per call.
+fn tls_read(s: *TlsSession, buf: u8[], cap: i64) -> i64 {
+    // What a previous call could not fit goes out first, before the socket is touched at all.
+    // Without this, a record bigger than `cap` used to be decrypted straight into the caller's
+    // buffer (writing past it) and then reported as `cap`, losing the rest for good.
+    let pend = s.owed
+    if pend > 0 {
+        let mut n = pend
+        if n > cap { n = cap }
+        tls_copy(buf, 0, s.plain, s.owed_at, n)
+        s.owed = pend - n
+        s.owed_at = s.owed_at + n
+        return n
+    }
+    let rec = tls_sess_rec(s)
+    let plain = tls_sess_plain(s)
+    for {
+        let rl = tls_read_record(s.sock, rec, 20000)
+        if rl <= 0 { return 0 }                     // EOF or read error: connection closed
+        // what carries ciphertext depends on the version: a 1.3 record is ALWAYS type 23
+        // after the handshake (the content type lives inside), while a 1.2 record says it
+        // in the header (21 alert, 22 handshake, 23 data), so the header type alone
+        // decides nothing until it is opened.
+        let ct = tls_byte(rec, 0)
+        if s.mode == TLS_SESS_TLS13 && ct != 23 { continue }
+        if s.mode != TLS_SESS_TLS13 && ct != 21 && ct != 22 && ct != 23 { return 0 - 1 }
+        let seq = s.sseq
+        // Decrypt into the session's own buffer: `cap` is the caller's room, and a record
+        // may be up to 16384 bytes whatever the caller asked for.
+        let tls_sess_open_record = fn(s: *TlsSession, seq: i64, rec: u8[], reclen: i64, out: u8[]) -> i64 {
+            if s.mode == TLS_SESS_TLS13 {
+                return tls_open_suite(s.suite, s.skey, s.siv, seq, rec, reclen, out)
+            }
+            tls12_open(s.mode, s.skey, s.siv, seq, rec, reclen, out)
+        }
+        let m = tls_sess_open_record(s, seq, rec, rl, plain)
+        if m < 0 { return 0 - 1 }
+        s.sseq = seq + 1
+        let typ = m >> 32
+        let dl = m & 0xffffffff
+        if typ == 21 {
+            // Record WHICH alert before reporting the end, so the caller can tell a polite
+            // close_notify (level 1, description 0) from a refusal.
+            if dl >= 2 { s.alert = (tls_byte(plain, 0) << 8) | tls_byte(plain, 1) }
+            return 0
+        }
+        if typ == 23 {
+            let mut n = dl
+            if n > cap { n = cap }
+            tls_copy(buf, 0, plain, 0, n)
+            s.owed = dl - n
+            s.owed_at = n
+            return n
+        }
+        // any other inner type (22 NewSessionTicket, etc.): skip, read the next record
+    }
+    0
+}
+
+// Closes the session's socket.
+fn tls_close(s: TlsSession) { unix_close(s.sock) }

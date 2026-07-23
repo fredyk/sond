@@ -1,0 +1,169 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// lib/any/x509/chain.snd: accept a leaf certificate. This ties the three independent
+// checks a TLS client must make into one entry point: the leaf's signature verifies under
+// a trusted issuer's key, the leaf is for the host we meant to reach, and it is inside its
+// validity window. A full path builder (leaf -> intermediates -> a trusted root set) walks
+// this per link; here we accept a leaf against a single directly-trusted issuer.
+
+include "any/x509/verify.snd"
+include "any/x509/accept.snd"
+include "x86_64/linux/bytes.snd"
+include "x86_64/linux/vec.snd"
+
+// A list of certificates, DER each: what a server presented, or a trust store. It owns a copy of
+// every certificate: certificate i is the `lens[i]` bytes of `der` from `starts[i]`.
+struct DerList { der: *Bytes, starts: *Vec<i64>, lens: *Vec<i64> }
+
+pub fn x509_list_new() -> *DerList {
+    let l: *DerList = heap_alloc(24) as *DerList
+    l.der = bytes_new()
+    l.starts = vec_new<i64>()
+    l.lens = vec_new<i64>()
+    l
+}
+
+// Puts a copy of the `n` bytes of `cert` at place `i`, the places before it left empty.
+pub fn x509_list_set(l: DerList, i: i64, cert: u8[], n: i64) {
+    if i < 0 { return }
+    for vec_len(l.starts) <= i {
+        vec_push(l.starts, 0)
+        vec_push(l.lens, 0)
+    }
+    vec_set(l.starts, i, bytes_len(l.der))
+    vec_set(l.lens, i, n)
+    for k in 0..n {
+        bytes_push(l.der, der_byte(cert, k))
+    }
+}
+
+// Appends a copy of the `n` bytes of `cert`.
+pub fn x509_list_add(l: DerList, cert: u8[], n: i64) {
+    x509_list_set(l, vec_len(l.starts), cert, n)
+}
+
+pub fn x509_list_count(l: DerList) -> i64 {
+    vec_len(l.starts)
+}
+
+// Certificate `i` (a view of the list, valid until the next add), empty outside the list.
+pub fn x509_list_get(l: DerList, i: i64) -> u8[] {
+    let all = bytes_data(l.der)
+    if i < 0 || i >= vec_len(l.starts) { return all[0:0] }
+    let lo = vec_get(l.starts, i)
+    let n = vec_get(l.lens, i)
+    if lo < 0 || n < 0 || lo > all.len - n { return all[0:0] }
+    all[lo:lo + n]
+}
+
+// 1 if `leaf` (at leafpos) is signed by `issuer` (at issuerpos), names `host`, and is valid
+// at the instant `now14` ("YYYYMMDDHHMMSS"); 0 otherwise.
+fn x509_accept_leaf(leaf: u8[], leafpos: i64, issuer: u8[], issuerpos: i64,
+                    host: u8[], hostlen: i64, now14: u8[]) -> i64 {
+    if x509_verify(leaf, leafpos, issuer, issuerpos) != 1 { return 0 }
+    if x509_hostname_matches(leaf, leafpos, host, hostlen) != 1 { return 0 }
+    if x509_valid_at(leaf, leafpos, now14) != 1 { return 0 }
+    1
+}
+
+// 1 if `cert`'s issuer Name is byte for byte `issuer`'s subject Name (each at offset 0 in its own
+// buffer). RFC 5280 7.1 allows a looser comparison, but a CA writes the issuer field of what it
+// signs as a copy of its own subject, so the exact match is the one that finds the signer.
+fn x509_named_issuer(cert: u8[], issuer: u8[]) -> i64 {
+    let a: i64[2]
+    x509_tbs_issuer(cert, 0, a)
+    let b: i64[2]
+    x509_tbs_subject(issuer, 0, b)
+    if a[1] != b[1] { return 0 }
+    let mut i = 0
+    for i < a[1] {
+        if der_byte(cert, a[0] + i) != der_byte(issuer, b[0] + i) { return 0 }
+        i = i + 1
+    }
+    1
+}
+
+// Validate a certificate chain against a trust store. `certs` holds `count` certificates,
+// leaf first (the chain a TLS server presents, leaf + intermediates, without the
+// root; RFC 5246 7.4.2 also allows a cross-signed root in it). The certificates past the
+// leaf are NOT required to be ordered: some servers send them as leaf, cross-signed root,
+// intermediate, and a path builder has to find the parent by name and signature rather than
+// trust the list position. `roots` holds `nroots` trusted roots. Returns 1 if all hold:
+//   - the leaf names `host`,
+//   - every certificate actually used is within its validity window at `now14`,
+//   - each certificate is signed by a CA that is presented (or a trusted root) and permits
+//     keyCertSign,
+//   - the path ends at a trusted root that is itself valid at `now14`.
+// Otherwise 0. This is signature-and-name path validation.
+fn x509_verify_chain(certs: DerList, count: i64, roots: DerList, nroots: i64,
+                     host: u8[], hostlen: i64, now14: u8[]) -> i64 {
+    if count < 1 { return 0 }
+    // the leaf must be issued for the host we meant to reach, be usable for server auth, and
+    // its keyUsage (if present) must permit digitalSignature (the TLS 1.3 CertificateVerify).
+    if x509_hostname_matches(x509_list_get(certs, 0), 0, host, hostlen) != 1 { return 0 }
+    if x509_eku_serverauth_ok(x509_list_get(certs, 0), 0) != 1 { return 0 }
+    if x509_keyusage_allows(x509_list_get(certs, 0), 0, 0x80) != 1 { return 0 }
+    // Walk UP from the leaf and stop at the first certificate a trusted root signs. Everything
+    // above that point is ignored, which is not laxness, it is what path validation means: the
+    // anchor ends the path (RFC 5280 6.1), and the certificates a server appends past it are a
+    // compatibility courtesy for clients whose store predates the current root.
+    //
+    // Requiring the TOP of the presented chain to be signed by a root instead rejects most of
+    // the public web, because nearly every CA appends its root cross-signed by an older one, and
+    // that older root is precisely what a modern store no longer carries. It is also how the
+    // AddTrust expiry took down a large part of the internet in 2020: the certificate past the
+    // anchor had expired, and only the clients that insisted on reading it broke.
+    //
+    // The parent of a certificate is the one it NAMES as issuer (byte for byte, a CA copies its
+    // subject into what it signs) and that actually signed it. It is looked up across every
+    // presented certificate, not just the next array slot: a server that sends leaf, R46
+    // cross-signed by USERTrust, R36 intermediate (a common shape on the public web) still builds a
+    // path leaf <- R36 <- R46, and the walk finds R36 at index 2 instead of giving up. `steps`
+    // bounds the walk so a maliciously cyclic chain cannot loop.
+    let mut cur = 0
+    let mut steps = 0
+    for steps < count {
+        // Validity is checked as the path is walked, so an expired certificate ABOVE the anchor
+        // is never looked at, exactly like its signature.
+        if x509_valid_at(x509_list_get(certs, cur), 0, now14) != 1 { return 0 }
+
+        // Anchored here? The root must be named as this certificate's issuer, be a
+        // currently-valid CA whose keyUsage (if present) permits keyCertSign, and it must
+        // actually have signed this certificate. The name comes first: it is a byte compare,
+        // and it spares a signature verification per root that could not be the signer.
+        let mut j = 0
+        for j < nroots {
+            if x509_named_issuer(x509_list_get(certs, cur), x509_list_get(roots, j)) == 1 && x509_is_ca(x509_list_get(roots, j), 0) == 1 {
+                if x509_keyusage_allows(x509_list_get(roots, j), 0, 0x04) == 1 {
+                    if x509_valid_at(x509_list_get(roots, j), 0, now14) == 1 {
+                        if x509_verify(x509_list_get(certs, cur), 0, x509_list_get(roots, j), 0) == 1 { return 1 }
+                    }
+                }
+            }
+            j = j + 1
+        }
+
+        // Not anchored: find the parent among the presented certificates. It must name this
+        // certificate as its own subject, be a CA (basicConstraints cA TRUE, since a non-CA must
+        // never be trusted to sign another), permit keyCertSign, and actually have signed it. If
+        // none does, the path reaches nothing trusted.
+        let mut next = 0 - 1
+        let mut k = 0
+        for k < count {
+            if k != cur && x509_named_issuer(x509_list_get(certs, cur), x509_list_get(certs, k)) == 1 {
+                if x509_is_ca(x509_list_get(certs, k), 0) == 1 && x509_keyusage_allows(x509_list_get(certs, k), 0, 0x04) == 1 {
+                    if x509_verify(x509_list_get(certs, cur), 0, x509_list_get(certs, k), 0) == 1 {
+                        next = k
+                        break
+                    }
+                }
+            }
+            k = k + 1
+        }
+        if next < 0 { return 0 }
+        cur = next
+        steps = steps + 1
+    }
+    0
+}

@@ -1,0 +1,82 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// lib/any/crypto/aead/chacha20poly1305.snd: AEAD ChaCha20-Poly1305 (RFC 8439 §2.8).
+// Composes ChaCha20 (cipher) and Poly1305 (MAC, already existing).
+//
+// API:
+//   aead_seal(key, nonce, aad, alen, pt, n, ct, tag)          // encrypt + authenticate
+//   aead_open(key, nonce, aad, alen, ct, n, tag, pt) -> i64   // 0=ok, !=0 invalid tag
+//
+// key=32B, nonce=12B, tag=16B. v1 limit: aad+n <= ~4000B per call (mac scratch
+// on stack). For larger payloads, fragment into records.
+
+include "any/crypto/cipher/chacha20.snd"
+
+// Poly1305 MAC scratch, reused per call; sized for a full TLS record (2^14 plaintext plus
+// AAD and length-block padding). Single-threaded per connection (each forked worker owns one).
+let mut aead_md: u8[133120]
+include "any/crypto/mac/poly1305.snd"
+
+fn aead_put_u64le(dst: u8[], at: i64, v: i64) {
+    for i in 0..8 {
+        let p = at + i
+        if p >= 0 && p < dst.len { dst[p] = (v >>> (i * 8)) & 0xff }
+    }
+}
+
+// Appends the `n` bytes of `src` at md[at..], then zeros up to a multiple of 16; returns where
+// that ends.
+fn aead_append(md: u8[], at: i64, src: u8[n], n: i64) -> i64 {
+    let mut p = at
+    for i in 0..n {
+        if p >= 0 && p < md.len { md[p] = src[i] }
+        p = p + 1
+    }
+    for p % 16 != 0 {
+        if p >= 0 && p < md.len { md[p] = 0 }
+        p = p + 1
+    }
+    p
+}
+
+// Builds the MAC message: aad || pad16 || ct || pad16 || len(aad)_u64le || len(ct)_u64le.
+// Returns the total length written to `md`.
+fn aead_build_mac(md: u8[], aad: u8[alen], alen: i64, ct: u8[n], n: i64) -> i64 {
+    let mut p = aead_append(md, 0, aad, alen)
+    p = aead_append(md, p, ct, n)
+    aead_put_u64le(md, p, alen)
+    p = p + 8
+    aead_put_u64le(md, p, n)
+    p + 8
+}
+
+// One-time Poly1305 key = first 32 bytes of ChaCha20 keystream with counter=0.
+fn aead_poly_key(key: u8[32], nonce: u8[12], pk: u8[32]) {
+    let ks0: u8[64]
+    chacha20_block(key, nonce, 0, ks0)
+    for i in 0..32 { pk[i] = ks0[i] }
+}
+
+fn aead_seal(key: u8[32], nonce: u8[12], aad: u8[alen], alen: i64, pt: u8[n], n: i64, ct: u8[n], tag: u8[16]) {
+    let pk: u8[32]
+    aead_poly_key(key, nonce, pk)
+    chacha20_xor(key, nonce, 1, pt, ct, n)
+    let mlen = aead_build_mac(aead_md, aad, alen, ct, n)
+    poly1305_mac(aead_md, mlen, pk, tag)
+}
+
+fn aead_open(key: u8[32], nonce: u8[12], aad: u8[alen], alen: i64, ct: u8[n], n: i64, tag: u8[16], pt: u8[n]) -> i64 {
+    let pk: u8[32]
+    aead_poly_key(key, nonce, pk)
+    let mlen = aead_build_mac(aead_md, aad, alen, ct, n)
+    let calc: u8[16]
+    poly1305_mac(aead_md, mlen, pk, calc)
+    let mut d = 0
+    for i in 0..16 { d = d | (calc[i] ^ tag[i]) }
+    if d != 0 {
+        return 1
+    }
+    chacha20_xor(key, nonce, 1, ct, pt, n)
+    0
+}

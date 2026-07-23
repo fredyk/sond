@@ -1,0 +1,88 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// SSH KEXINIT builder, RFC 4253 section 7.1
+// Build: type(1) + cookie(16) + name-list-len(4) + name-list(27)
+// Total: 48 bytes
+
+// The byte of `b` at `i`, or 0 outside it.
+fn b_at(b: u8[], i: i64) -> i64 {
+    if i < 0 || i >= b.len { return 0 }
+    b[i]
+}
+
+// Writes the byte `v` at `i` of `b`; outside it, nothing.
+fn b_put(b: u8[], i: i64, v: i64) {
+    if i >= 0 && i < b.len { b[i] = v }
+}
+
+fn main() -> i64 {
+    let mut outbuf: u8[48]  // 48 bytes / 8 = 6 words
+
+    // SSH_MSG_KEXINIT = 20 at byte offset 0
+    b_put(outbuf, 0, 20)
+
+    // cookie at byte offsets 1..16, bytes 0..15
+    let mut i = 0
+    for i < 16 {
+        b_put(outbuf, 1 + i, i)
+        i = i + 1
+    }
+
+    // name-list length at byte offsets 17..20 (big-endian u32 = 27 = 0x1B)
+    b_put(outbuf, 17, 0)
+    b_put(outbuf, 18, 0)
+    b_put(outbuf, 19, 0)
+    b_put(outbuf, 20, 27)
+
+    // name-list string at byte offsets 21..47: "diffie-hellman-group14-sha1" (27 chars)
+    let mut str_i = 0
+    let mut c: i64 = 0
+
+    c = 'd';    b_put(outbuf, 21 + str_i, c); str_i = str_i + 1
+    c = 'i';    b_put(outbuf, 21 + str_i, c); str_i = str_i + 1
+    c = 'f';    b_put(outbuf, 21 + str_i, c); str_i = str_i + 1
+    c = 'f';    b_put(outbuf, 21 + str_i, c); str_i = str_i + 1
+    c = 'i';    b_put(outbuf, 21 + str_i, c); str_i = str_i + 1
+    c = 'e';    b_put(outbuf, 21 + str_i, c); str_i = str_i + 1
+    c = '-';    b_put(outbuf, 21 + str_i, c); str_i = str_i + 1
+    c = 'h';    b_put(outbuf, 21 + str_i, c); str_i = str_i + 1
+    c = 'e';    b_put(outbuf, 21 + str_i, c); str_i = str_i + 1
+    c = 'l';    b_put(outbuf, 21 + str_i, c); str_i = str_i + 1
+    c = 'l';    b_put(outbuf, 21 + str_i, c); str_i = str_i + 1
+    c = 'm';    b_put(outbuf, 21 + str_i, c); str_i = str_i + 1
+    c = 'a';    b_put(outbuf, 21 + str_i, c); str_i = str_i + 1
+    c = 'n';    b_put(outbuf, 21 + str_i, c); str_i = str_i + 1
+    c = '-';    b_put(outbuf, 21 + str_i, c); str_i = str_i + 1
+    c = 'g';    b_put(outbuf, 21 + str_i, c); str_i = str_i + 1
+    c = 'r';    b_put(outbuf, 21 + str_i, c); str_i = str_i + 1
+    c = 'o';    b_put(outbuf, 21 + str_i, c); str_i = str_i + 1
+    c = 'u';    b_put(outbuf, 21 + str_i, c); str_i = str_i + 1
+    c = 'p';    b_put(outbuf, 21 + str_i, c); str_i = str_i + 1
+    c = '-';    b_put(outbuf, 21 + str_i, c); str_i = str_i + 1
+    c = '1';    b_put(outbuf, 21 + str_i, c); str_i = str_i + 1
+    c = '4';    b_put(outbuf, 21 + str_i, c); str_i = str_i + 1
+    c = '-';    b_put(outbuf, 21 + str_i, c); str_i = str_i + 1
+    c = 's';    b_put(outbuf, 21 + str_i, c); str_i = str_i + 1
+    c = 'h';    b_put(outbuf, 21 + str_i, c); str_i = str_i + 1
+    c = 'a';    b_put(outbuf, 21 + str_i, c); str_i = str_i + 1
+    c = '1';    b_put(outbuf, 21 + str_i, c); str_i = str_i + 1
+
+    // --- Read back and print ---
+    // msg type at byte offset 0
+    let msg_type = b_at(outbuf, 0)
+    print_int(msg_type)
+    print("\n")
+
+    // cookie byte at byte offset 5
+    let cookie_byte = b_at(outbuf, 5)
+    print_int(cookie_byte)
+    print("\n")
+
+    // name-list length (be32 at byte offsets 17..20)
+    let nl_len = (b_at(outbuf, 17) << 24) | (b_at(outbuf, 18) << 16) | (b_at(outbuf, 19) << 8) | b_at(outbuf, 20)
+    print_int(nl_len)
+    print("\n")
+
+    0
+}

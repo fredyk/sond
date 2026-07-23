@@ -1,0 +1,153 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// lib/any/tls/clienthello.snd: a pure parser that extracts the SNI (server_name) from a
+// TLS ClientHello record. No I/O, no allocation: it reads a caller-owned buffer, so it is
+// unit-testable and safe on hostile input. It is the read side a TLS server (or an SNI
+// router) needs: the ClientHello is sent in the clear, so the requested host name can be
+// recovered before any key exchange.
+//
+// Every length read off the wire is bounds-checked against the caller's buffer before it
+// advances, so a malicious ClientHello cannot walk the parser past `n`.
+
+include "any/tls/wire.snd"
+
+let TLS_EXT_SERVER_NAME = 0x0000
+let TLS_EXT_ECH = 0xfe0d          // encrypted_client_hello (draft ECH)
+
+// The big-endian uint16 at buf[p].
+fn tls_sni_u16(buf: u8[], p: i64) -> i64 {
+    let a: i64 = tls_byte(buf, p)
+    let b: i64 = tls_byte(buf, p + 1)
+    (a << 8) | b
+}
+
+// Parses the server_name extension body at `q` (length `elen`), copying the host_name into
+// `out`. Returns the name length, 0 if the list holds no host_name, -1 if malformed or it
+// does not fit in `outmax`.
+fn tls_sni_ext_name(buf: u8[], q: i64, elen: i64, out: u8[], outmax: i64) -> i64 {
+    if elen < 2 { return 0 - 1 }
+    let listlen = tls_sni_u16(buf, q)
+    if 2 + listlen > elen { return 0 - 1 }
+    let lend = q + 2 + listlen
+    let mut e = q + 2
+    for e + 3 <= lend {
+        let ntype: i64 = tls_byte(buf, e)
+        let nlen = tls_sni_u16(buf, e + 1)
+        if e + 3 + nlen > lend { return 0 - 1 }
+        if ntype == 0 {
+            if nlen >= outmax { return 0 - 1 }      // never truncate silently
+            if nlen >= out.len { return 0 - 1 }
+            tls_copy(out, 0, buf, e + 3, nlen)
+            tls_set(out, nlen, 0)
+            return nlen
+        }
+        e = e + 3 + nlen
+    }
+    0
+}
+
+// Walks the ClientHello record in buf[0..n) to its extensions block, writing the start and
+// one-past-the-end pointers into out[0]/out[1]. Returns 0, or -1 for anything that is not a
+// complete, well-framed ClientHello. The same bounds every extension reader below shares.
+fn tls_ch_ext_block(buf: u8[], n: i64, out: i64[2]) -> i64 {
+    if n < 9 || n > buf.len { return 0 - 1 }
+    if tls_byte(buf, 0) != 0x16 { return 0 - 1 }              // not a handshake record
+    let reclen = tls_sni_u16(buf, 3)
+    if reclen < 4 { return 0 - 1 }
+    if 5 + reclen > n { return 0 - 1 }                  // record not fully here
+    if tls_byte(buf, 5) != 0x01 { return 0 - 1 }          // not a client_hello
+    let top: i64 = tls_byte(buf, 6)
+    let hslen = (top << 16) | tls_sni_u16(buf, 7)
+    let end = 9 + hslen
+    if end > 5 + reclen { return 0 - 1 }
+
+    let mut p = 9
+    if p + 34 > end { return 0 - 1 }
+    p = p + 2 + 32                                      // client_version + random
+    if p + 1 > end { return 0 - 1 }
+    let sidlen: i64 = tls_byte(buf, p)                         // session_id
+    p = p + 1 + sidlen
+    if p + 2 > end { return 0 - 1 }
+    let cslen = tls_sni_u16(buf, p)                    // cipher_suites
+    p = p + 2 + cslen
+    if p + 1 > end { return 0 - 1 }
+    let cmlen: i64 = tls_byte(buf, p)                          // compression_methods
+    p = p + 1 + cmlen
+    if p + 2 > end { return 0 - 1 }
+    let extlen = tls_sni_u16(buf, p)                   // extensions block
+    p = p + 2
+    let extend = p + extlen
+    if extend > end { return 0 - 1 }
+    out[0] = p
+    out[1] = extend
+    0
+}
+
+// Extracts the SNI from the TLS ClientHello record in buf[0..n). Returns the name length
+// (>0), 0 for a valid ClientHello with no SNI, or -1 if the buffer is not a complete
+// ClientHello / is malformed / does not fit. `ech_out` receives 1 if the ClientHello also
+// carried the ECH extension, else 0.
+fn tls_sni_parse(buf: u8[], n: i64, out: u8[], outmax: i64, ech_out: i64[1]) -> i64 {
+    ech_out[0] = 0
+    let ext: i64[2]
+    if tls_ch_ext_block(buf, n, ext) != 0 { return 0 - 1 }
+    let p = ext[0]
+    let extend = ext[1]
+
+    let mut q = p
+    let mut found = 0
+    for q + 4 <= extend {
+        let etype = tls_sni_u16(buf, q)
+        let elen = tls_sni_u16(buf, q + 2)
+        q = q + 4
+        if q + elen > extend { return 0 - 1 }
+        if etype == TLS_EXT_ECH { ech_out[0] = 1 }
+        if etype == TLS_EXT_SERVER_NAME && found == 0 {
+            let r = tls_sni_ext_name(buf, q, elen, out, outmax)
+            if r < 0 { return 0 - 1 }
+            found = r
+        }
+        q = q + elen
+    }
+    found
+}
+
+// Copies the `group` key share carried by the ClientHello record in buf[0..n) into `out`
+// (cap bytes) and returns its length. 0 when the ClientHello carries no entry for that
+// group, -1 when it is malformed or the share does not fit `cap`: never a partial copy.
+// A server answering a HelloRetryRequest needs the OTHER group's share the client offered,
+// and any test server needs to find the share it is about to multiply.
+fn tls_ch_key_share(buf: u8[], n: i64, group: i64, out: u8[], cap: i64) -> i64 {
+    let ext: i64[2]
+    if tls_ch_ext_block(buf, n, ext) != 0 { return 0 - 1 }
+    let mut q = ext[0]
+    for q + 4 <= ext[1] {
+        let etype = tls_sni_u16(buf, q)
+        let elen = tls_sni_u16(buf, q + 2)
+        q = q + 4
+        if q + elen > ext[1] { return 0 - 1 }
+        if etype == 51 {
+            // key_share body: uint16 total, then entries { group(2) | len(2) | key }.
+            if elen < 2 { return 0 - 1 }
+            let tot = tls_sni_u16(buf, q)
+            if 2 + tot > elen { return 0 - 1 }
+            let end = q + 2 + tot
+            let mut p = q + 2
+            for p + 4 <= end {
+                let g = tls_sni_u16(buf, p)
+                let klen = tls_sni_u16(buf, p + 2)
+                if p + 4 + klen > end { return 0 - 1 }
+                if g == group {
+                    if klen == 0 || klen > cap { return 0 - 1 }
+                    tls_copy(out, 0, buf, p + 4, klen)
+                    return klen
+                }
+                p = p + 4 + klen
+            }
+            return 0
+        }
+        q = q + elen
+    }
+    0
+}

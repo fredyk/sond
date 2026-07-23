@@ -1,0 +1,192 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Tests for lib/any/crypto/ssh-kex.snd, the server side of curve25519-sha256.
+//
+// The exchange hash is the one value in the protocol that both ends compute separately and
+// never send: if the server's H differs from the client's by one byte, the client rejects the
+// signature and the connection dies with no clue as to why. So the expected H here comes from
+// the RFCs, computed outside this codebase, and not from what this code happens to produce.
+//
+// RFC 8731 §3.1 on the shared secret: "The 32 or 56 bytes of X are converted into K by
+// interpreting the octets as an unsigned fixed-length integer encoded in network byte order",
+// and "that K value is encoded as a variable-length signed 'mpint' before being fed to the hash
+// algorithm".
+
+include "any/crypto/ssh-kex.snd"
+include "x86_64/linux/testing.snd"
+
+let EPH: i64[4]  = {0x0807060504030201, 0x100f0e0d0c0b0a09, 0x1817161514131211, 0x201f1e1d1c1b1a19}
+let QC: i64[4]   = {0x4746454443424140, 0x4f4e4d4c4b4a4948, 0x5756555453525150, 0x5f5e5d5c5b5a5958}
+let HSK: i64[4]  = {0x605afdef9db1619d, 0xc42cec92f44a84ba, 0x1969327b69c54944, 0x607fae1c03ac3b70}
+let HPUB: i64[4] = {0xb70ab18201985ad7, 0x3a0764c9d3fe4bd5, 0x2523a6daf372e10e, 0x1a5107f7681a02af}
+
+let EXP_QS: i64[4] = {0xc8932014bc7ca307, 0xb46ce8101bdc55b7, 0xed53a86ad14a3726, 0x7c1c6db8b2c0df0b}
+let EXP_K: i64[4]  = {0x3830325cf1a6499a, 0x58c7a75e55eac449, 0xfafb1f0ae77afedf, 0x11cf1e4519edb074}
+let EXP_H: i64[4]  = {0x1cde168769eac8eb, 0x6d74baef3423d935, 0xab03db0473c2a3df, 0x79907003848fe625}
+let EXP_SIG: i64[8] = {
+    0xc6a8ba59b1efa82d, 0xd962a0ab8b8cf2da, 0xf8f89a9f61d44758, 0x210465f6567eab53,
+    0x37a8b1b019c21303, 0x7cadbed0c214be08, 0x50932190d436e5f3, 0x0298d440083e1085
+}
+
+let VC: string = "SSH-2.0-a"
+let VS: string = "SSH-2.0-b"
+let EDSTR: string = "ssh-ed25519"
+
+let mut g_eph: u8[32]
+let mut g_qc: u8[32]
+let mut g_hsk: u8[32]
+let mut g_hpub: u8[32]
+let mut g_ic: u8[1]
+let mut g_is: u8[1]
+let mut g_qs: u8[32]
+let mut g_k: u8[32]
+let mut g_h: u8[32]
+let mut g_sig: u8[64]
+let mut g_want: u8[64]
+let mut g_want32: u8[32]
+
+// A vector written above as little-endian words, back to its bytes.
+fn unpack32(dst: u8[32], src: i64[4]) {
+    for i in 0..8 {
+        let sh = i * 8
+        dst[i] = (src[0] >>> sh) & 0xFF
+        dst[i + 8] = (src[1] >>> sh) & 0xFF
+        dst[i + 16] = (src[2] >>> sh) & 0xFF
+        dst[i + 24] = (src[3] >>> sh) & 0xFF
+    }
+}
+
+fn unpack64(dst: u8[64], src: i64[8]) {
+    for i in 0..8 {
+        let sh = i * 8
+        for w in 0..8 {
+            dst[i + w * 8] = (src[w] >>> sh) & 0xFF
+        }
+    }
+}
+
+fn same(a: u8[n], b: u8[n], n: i64) -> i64 {
+    let mut ok = 1
+    for i in 0..n {
+        if a[i] != b[i] { ok = 0 }
+    }
+    ok
+}
+
+fn run_kex() {
+    unpack32(g_eph, EPH)
+    unpack32(g_qc, QC)
+    unpack32(g_hsk, HSK)
+    unpack32(g_hpub, HPUB)
+    g_ic[0] = 0x14
+    g_is[0] = 0x14
+    server_kex(g_eph, g_qc, g_hsk, g_hpub, VC, VS, g_ic, g_is, EDSTR, g_qs, g_k, g_h, g_sig)
+}
+
+test "the server ephemeral public key and the shared secret are the X25519 ones" {
+    run_kex()
+    unpack32(g_want32, EXP_QS)
+    assert_eq(same(g_qs, g_want32, 32), 1)
+    unpack32(g_want32, EXP_K)
+    assert_eq(same(g_k, g_want32, 32), 1)
+}
+
+test "the exchange hash and the signature over it are the ones the RFCs describe" {
+    run_kex()
+    unpack32(g_want32, EXP_H)
+    assert_eq(same(g_h, g_want32, 32), 1)
+    unpack64(g_want, EXP_SIG)
+    assert_eq(same(g_sig, g_want, 64), 1)
+}
+
+test "a 32-bit length goes on the wire most significant byte first" {
+    let out = bytes_new()
+    sshkex_put_u32be(out, 0x01020304)
+    assert_eq(bytes_len(out), 4)
+    assert_eq(bytes_get(out, 0), 0x01)
+    assert_eq(bytes_get(out, 1), 0x02)
+    assert_eq(bytes_get(out, 2), 0x03)
+    assert_eq(bytes_get(out, 3), 0x04)
+    // Only the low 32 bits: the length field is four bytes wide whatever it is handed.
+    let two = bytes_new()
+    sshkex_put_u32be(two, 0x1FF000000AB)
+    assert_eq(bytes_len(two), 4)
+    assert_eq(bytes_get(two, 3), 0xAB)
+}
+
+test "raw bytes are copied as they are, and a copy of nothing adds nothing" {
+    let mut src: u8[32]
+    for i in 0..32 { src[i] = i + 1 }
+    let out = bytes_new()
+    sshkex_put_raw(out, src[0:4])
+    assert_eq(bytes_len(out), 4)
+    assert_eq(bytes_get(out, 0), 1)
+    assert_eq(bytes_get(out, 3), 4)
+    sshkex_put_raw(out, src[0:0])
+    assert_eq(bytes_len(out), 4)
+}
+
+test "an SSH string is its length and then its bytes" {
+    let mut src: u8[32]
+    for i in 0..32 { src[i] = 0x55 }
+    let out = bytes_new()
+    sshkex_put_str(out, src[0:3])
+    assert_eq(bytes_len(out), 7)
+    assert_eq(bytes_get(out, 3), 3)
+    assert_eq(bytes_get(out, 4), 0x55)
+    assert_eq(bytes_get(out, 6), 0x55)
+    // An empty string is four zero bytes and nothing else.
+    let empty = bytes_new()
+    sshkex_put_str(empty, src[0:0])
+    assert_eq(bytes_len(empty), 4)
+    for i in 0..4 { assert_eq(bytes_get(empty, i), 0) }
+}
+
+test "an mpint drops leading zeros, keeps a sign byte, and writes zero as nothing" {
+    let mut src: u8[32]
+
+    // Top bit set: 33 bytes, with a 0x00 in front so it does not read as negative.
+    for i in 0..32 { src[i] = 0x11 }
+    src[0] = 0x80
+    let a = bytes_new()
+    sshkex_put_mpint(a, src)
+    assert_eq(bytes_len(a), 37)
+    assert_eq(bytes_get(a, 3), 33)
+    assert_eq(bytes_get(a, 4), 0)
+    assert_eq(bytes_get(a, 5), 0x80)
+    assert_eq(bytes_get(a, 36), 0x11)
+
+    // Top bit clear: the 32 bytes as they are, no padding.
+    src[0] = 0x7F
+    let b = bytes_new()
+    sshkex_put_mpint(b, src)
+    assert_eq(bytes_len(b), 36)
+    assert_eq(bytes_get(b, 3), 32)
+    assert_eq(bytes_get(b, 4), 0x7F)
+
+    // Leading zeros are not part of the number: they come off, and the byte after them decides
+    // whether a sign byte is needed after all.
+    src[0] = 0
+    src[1] = 0
+    src[2] = 0x01
+    let c = bytes_new()
+    sshkex_put_mpint(c, src)
+    assert_eq(bytes_len(c), 34)
+    assert_eq(bytes_get(c, 3), 30)
+    assert_eq(bytes_get(c, 4), 0x01)
+    src[2] = 0xFE
+    let d = bytes_new()
+    sshkex_put_mpint(d, src)
+    assert_eq(bytes_len(d), 35)
+    assert_eq(bytes_get(d, 3), 31)
+    assert_eq(bytes_get(d, 4), 0)
+    assert_eq(bytes_get(d, 5), 0xFE)
+
+    // Zero is a length of zero and no bytes at all, not 32 zero bytes.
+    for i in 0..32 { src[i] = 0 }
+    let e = bytes_new()
+    sshkex_put_mpint(e, src)
+    assert_eq(bytes_len(e), 4)
+    for i in 0..4 { assert_eq(bytes_get(e, i), 0) }
+}

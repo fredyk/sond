@@ -1,0 +1,202 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+
+let K: i64[80] = {
+    0x428a2f98d728ae22, 0x7137449123ef65cd, 0xb5c0fbcfec4d3b2f, 0xe9b5dba58189dbbc,
+    0x3956c25bf348b538, 0x59f111f1b605d019, 0x923f82a4af194f9b, 0xab1c5ed5da6d8118,
+    0xd807aa98a3030242, 0x12835b0145706fbe, 0x243185be4ee4b28c, 0x550c7dc3d5ffb4e2,
+    0x72be5d74f27b896f, 0x80deb1fe3b1696b1, 0x9bdc06a725c71235, 0xc19bf174cf692694,
+    0xe49b69c19ef14ad2, 0xefbe4786384f25e3, 0x0fc19dc68b8cd5b5, 0x240ca1cc77ac9c65,
+    0x2de92c6f592b0275, 0x4a7484aa6ea6e483, 0x5cb0a9dcbd41fbd4, 0x76f988da831153b5,
+    0x983e5152ee66dfab, 0xa831c66d2db43210, 0xb00327c898fb213f, 0xbf597fc7beef0ee4,
+    0xc6e00bf33da88fc2, 0xd5a79147930aa725, 0x06ca6351e003826f, 0x142929670a0e6e70,
+    0x27b70a8546d22ffc, 0x2e1b21385c26c926, 0x4d2c6dfc5ac42aed, 0x53380d139d95b3df,
+    0x650a73548baf63de, 0x766a0abb3c77b2a8, 0x81c2c92e47edaee6, 0x92722c851482353b,
+    0xa2bfe8a14cf10364, 0xa81a664bbc423001, 0xc24b8b70d0f89791, 0xc76c51a30654be30,
+    0xd192e819d6ef5218, 0xd69906245565a910, 0xf40e35855771202a, 0x106aa07032bbd1b8,
+    0x19a4c116b8d2d0c8, 0x1e376c085141ab53, 0x2748774cdf8eeb99, 0x34b0bcb5e19b48a8,
+    0x391c0cb3c5c95a63, 0x4ed8aa4ae3418acb, 0x5b9cca4f7763e373, 0x682e6ff3d6b2b8a3,
+    0x748f82ee5defb2fc, 0x78a5636f43172f60, 0x84c87814a1f0ab72, 0x8cc702081a6439ec,
+    0x90befffa23631e28, 0xa4506cebde82bde9, 0xbef9a3f7b2c67915, 0xc67178f2e372532b,
+    0xca273eceea26619c, 0xd186b8c721c0c207, 0xeada7dd6cde0eb1e, 0xf57d4f7fee6ed178,
+    0x06f067aa72176fba, 0x0a637dc5a2c898a6, 0x113f9804bef90dae, 0x1b710b35131c471b,
+    0x28db77f523047d84, 0x32caab7b40c72493, 0x3c9ebe0a15c9bebc, 0x431d67c49c100d4c,
+    0x4cc5d4becb3e42b6, 0x597f299cfc657e2a, 0x5fcb6fab3ad6faec, 0x6c44198c4a475817
+}
+
+fn rot_r(x: i64, n: i64) -> i64 {
+    (x >>> n) | (x << (64 - n))
+}
+
+fn ch(x: i64, y: i64, z: i64) -> i64 {
+    (x & y) ^ ((~x) & z)
+}
+
+fn maj(x: i64, y: i64, z: i64) -> i64 {
+    (x & y) ^ (x & z) ^ (y & z)
+}
+
+fn sigma0(x: i64) -> i64 {
+    rot_r(x, 1) ^ rot_r(x, 8) ^ (x >>> 7)
+}
+
+fn sigma1(x: i64) -> i64 {
+    rot_r(x, 19) ^ rot_r(x, 61) ^ (x >>> 6)
+}
+
+fn Sig0(x: i64) -> i64 {
+    rot_r(x, 28) ^ rot_r(x, 34) ^ rot_r(x, 39)
+}
+
+fn Sig1(x: i64) -> i64 {
+    rot_r(x, 14) ^ rot_r(x, 18) ^ rot_r(x, 41)
+}
+
+// The 8 big-endian bytes at blk[at..at+8) as one word.
+fn be_load64(blk: u8[128], at: i64) -> i64 {
+    let mut v = 0
+    for k in 0..8 {
+        let p = at + k
+        if p >= 0 && p < 128 { v = (v << 8) | blk[p] }
+    }
+    v
+}
+
+// Writes `v` big-endian at buf[at..at+8), inside the `n` bytes of `buf`.
+fn be_store64(buf: u8[n], n: i64, at: i64, v: i64) {
+    for k in 0..8 {
+        let p = at + k
+        if p >= 0 && p < n { buf[p] = (v >>> (56 - k * 8)) & 0xFF }
+    }
+}
+
+// SHA-384's initial hash value: SHA-512 with a distinct IV, truncated to six words.
+fn sha384_iv(h: i64[8]) {
+    h[0] = 0xcbbb9d5dc1059ed8
+    h[1] = 0x629a292a367cd507
+    h[2] = 0x9159015a3070dd17
+    h[3] = 0x152fecd8f70e5939
+    h[4] = 0x67332667ffc00b31
+    h[5] = 0x8eb44a8768581511
+    h[6] = 0xdb0c2e0d64f98fa7
+    h[7] = 0x47b5481dbefa4fa4
+}
+
+// One 128-byte block into the eight chaining words of `h`.
+fn sha512_block(h: i64[8], blk: u8[128]) {
+    let w: i64[80]
+    for t in 0..16 {
+        w[t] = be_load64(blk, t * 8)
+    }
+    for t in 16..80 {
+        w[t] = sigma1(w[t - 2]) + w[t - 7] + sigma0(w[t - 15]) + w[t - 16]
+    }
+    let mut a = h[0]
+    let mut b = h[1]
+    let mut c = h[2]
+    let mut d = h[3]
+    let mut e = h[4]
+    let mut f = h[5]
+    let mut g = h[6]
+    let mut hh = h[7]
+    for t in 0..80 {
+        let t1 = hh + Sig1(e) + ch(e, f, g) + K[t] + w[t]
+        let t2 = Sig0(a) + maj(a, b, c)
+        hh = g
+        g = f
+        f = e
+        e = d + t1
+        d = c
+        c = b
+        b = a
+        a = t1 + t2
+    }
+    h[0] = h[0] + a
+    h[1] = h[1] + b
+    h[2] = h[2] + c
+    h[3] = h[3] + d
+    h[4] = h[4] + e
+    h[5] = h[5] + f
+    h[6] = h[6] + g
+    h[7] = h[7] + hh
+}
+
+// The 128 bytes of `src` (n of them) from `start` into `blk`; a byte past the end is zero.
+
+// Absorbs the `n` bytes of `msg` and the padding into `h` (already holding its IV). SHA-512 and
+// SHA-384 share this; only the IV and the output length differ.
+fn sha512_finish(h: i64[8], msg: u8[n], n: i64) {
+    sha512_finish_after(h, msg, n, 0)
+}
+
+// The same, when `h` has already absorbed `before` bytes in whole blocks: they count in the
+// length the padding records.
+fn sha512_finish_after(h: i64[8], msg: u8[n], n: i64, before: i64) {
+    let blk: u8[128]
+    let full = n / 128
+    for i in 0..full {
+        let sha512_copy128 = fn(src: u8[n], n: i64, start: i64, blk: u8[128]) {
+            for k in 0..128 {
+                let at = start + k
+                if at >= 0 && at < n {
+                    blk[k] = src[at]
+                } else {
+                    blk[k] = 0
+                }
+            }
+        }
+        sha512_copy128(msg, n, i * 128, blk)
+        sha512_block(h, blk)
+    }
+    // The tail, its 0x80 marker, and the 128-bit length (its high 64 bits are zero): one block,
+    // or two when the length does not fit after the marker.
+    let rem = n - full * 128
+    let pad: u8[256]
+    for k in 0..256 {
+        pad[k] = 0
+    }
+    for k in 0..128 {
+        let at = full * 128 + k
+        if k < rem && at >= 0 && at < n { pad[k] = msg[at] }
+    }
+    if rem >= 0 && rem < 256 { pad[rem] = 0x80 }
+    let blocks = if rem < 112 { 1 } else { 2 }
+    be_store64(pad, 256, blocks * 128 - 8, (before + n) * 8)
+    let second: u8[128]
+    for k in 0..128 {
+        blk[k] = pad[k]
+        second[k] = pad[128 + k]
+    }
+    sha512_block(h, blk)
+    if blocks == 2 { sha512_block(h, second) }
+}
+
+// SHA-512 (FIPS 180-4) of the `n` bytes of `msg`, the 64 digest bytes written to `out`.
+fn sha512_hash(msg: u8[n], n: i64, out: u8[64]) {
+    let h: i64[8]
+    let sha512_iv = fn(h: i64[8]) {
+        h[0] = 0x6a09e667f3bcc908
+        h[1] = 0xbb67ae8584caa73b
+        h[2] = 0x3c6ef372fe94f82b
+        h[3] = 0xa54ff53a5f1d36f1
+        h[4] = 0x510e527fade682d1
+        h[5] = 0x9b05688c2b3e6c1f
+        h[6] = 0x1f83d9abfb41bd6b
+        h[7] = 0x5be0cd19137e2179
+    }
+    sha512_iv(h)
+    sha512_finish(h, msg, n)
+    for i in 0..8 {
+        be_store64(out, 64, i * 8, h[i])
+    }
+}
+
+// SHA-384 (FIPS 180-4) of the `n` bytes of `msg`, the 48 digest bytes written to `out`.
+fn sha384_hash(msg: u8[n], n: i64, out: u8[48]) {
+    let h: i64[8]
+    sha384_iv(h)
+    sha512_finish(h, msg, n)
+    for i in 0..6 {
+        be_store64(out, 48, i * 8, h[i])
+    }
+}

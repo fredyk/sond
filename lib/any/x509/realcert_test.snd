@@ -1,0 +1,60 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Test of the DER + X.509 walk against a whole certificate: the example.com leaf from
+// lib/any/x509/gen-testchain.py, embedded here as hex so the test is self-contained and
+// reproducible. It has every part a public server's leaf carries (an ECDSA P-256 key, a SAN
+// list, key usage, EKU, basic constraints), so the parser is checked on a complete
+// certificate, not only on hand-built DER fragments.
+
+include "any/x509/tbs.snd"
+include "x86_64/linux/bytes.snd"
+include "x86_64/linux/testing.snd"
+
+let CERT_HEX: string = "308201d230820177a003020102021469f51eb064053698dda17047e6a714830f2ea569300a06082a8648ce3d0403023048310b3009060355040613025553311f301d060355040a0c164578616d706c652054727573742053657276696365733118301606035504030c0f4578616d706c652043412050323536301e170d3236303730313030303030305a170d3236303932393030303030305a30163114301206035504030c0b6578616d706c652e636f6d3059301306072a8648ce3d020106082a8648ce3d0301070342000443aec75bc64e7dd94ffb103587504b7ed5238294f9caa78cc69cd41f74d7310aecc185f32f6bd72b82833db0e9de55dfaf60d2e5d13eb0cddfc04d4b98c96ae3a371306f300e0603551d0f0101ff04040302078030130603551d25040c300a06082b06010505070301300c0603551d130101ff04023000303a0603551d1104333031820b6578616d706c652e636f6d820f7777772e6578616d706c652e636f6d82112a2e6170692e6578616d706c652e636f6d300a06082a8648ce3d0403020349003046022100e692eeade947ff2faa95fe747aeba47ab9817321c94ea34cd51ca707abf6cf0d0221009aca629013d35325790543ed94383148834957243c6c1188146af5c14b684814"
+let mut cert: u8[9600]
+let mut ecoid: u8[56]
+
+fn hx(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    c - 55
+}
+
+test "x509: the example.com leaf parses to an ecPublicKey P-256 key" {
+    let load_cert = fn() -> i64 {
+        let h = bytes_from_str(CERT_HEX)
+        let n = bytes_len(h) / 2
+        for i in 0..n {
+            if i >= 9600 { break }
+            cert[i] = (hx(bytes_get(h, 2 * i)) << 4) | hx(bytes_get(h, 2 * i + 1))
+        }
+        n
+    }
+    let n = load_cert()
+    assert_eq(n, 470)
+    // walk to the SubjectPublicKeyInfo
+    let spki: i64[1]
+    x509_tbs_spki(cert, 0, spki)
+    assert_eq(der_tag(cert, spki[0]), DER_SEQUENCE)
+    // its algorithm OID is ecPublicKey (1.2.840.10045.2.1)
+    let oid: i64[1]
+    x509_spki_alg_oid(cert, spki[0], oid)
+    ecoid[0] = 0x2a
+    ecoid[1] = 0x86
+    ecoid[2] = 0x48
+    ecoid[3] = 0xce
+    ecoid[4] = 0x3d
+    ecoid[5] = 0x02
+    ecoid[6] = 0x01
+    assert_eq(der_oid_eq(cert, oid[0], ecoid, 7), 1)
+    // the public key is an uncompressed P-256 point: 0x04 || X(32) || Y(32) = 65 bytes
+    let key: i64[2]
+    x509_spki_key(cert, spki[0], key)
+    assert_eq(key[1], 65)
+    assert_eq(der_byte(cert, key[0]), 4)
+    // validity has two Time fields
+    let val: i64[2]
+    x509_validity(cert, 0, val)
+    assert_ne(val[0], val[1])
+}

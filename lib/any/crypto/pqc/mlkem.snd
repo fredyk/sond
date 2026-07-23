@@ -1,0 +1,451 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// lib/any/crypto/pqc/mlkem.snd: ML-KEM-768 (FIPS 203), the module-lattice KEM that the
+// TLS 1.3 hybrid group X25519MLKEM768 pairs with x25519.
+//
+// Public API (byte slices; each returns 0, or -1 when a slice is shorter than its size below):
+//   mlkem768_keygen_internal(d32, z32, ek, dk)   FIPS 203 Algorithm 16
+//   mlkem768_encaps_internal(ek, m32, ss32, ct)  Algorithm 17
+//   mlkem768_decaps(dk, ct, ss32)                Algorithms 18 and 21
+//   mlkem768_ek_check(ek) -> 1|0                 section 7.2, modulus check
+//   mlkem768_dk_check(dk) -> 1|0                 section 7.3, hash check
+// The randomness of KeyGen (d, z) and Encaps (m) is the caller's: 32 bytes each from a
+// CSPRNG.
+//
+// Arithmetic is the specification's own, in plain integers mod q = 3329: every coefficient
+// is kept in [0, q), so a product fits easily in i64 and no reduction trick (Montgomery,
+// Barrett) is needed for correctness. A polynomial is 256 i64 words; a vector of k = 3 of them
+// is 768 words, polynomial i at word 256 * i. The scratch space is module-level, so one KEM
+// operation runs at a time per process (Sond servers fork per connection).
+//
+// Every read and write goes through mk_get/mk_set (words) and mk_b/mk_put (bytes), which check
+// the index against the slice: the indices are public (loop counters and sizes), so the checks
+// leak nothing, and a short buffer can only make the result wrong, never write outside it.
+//
+// Decaps compares the re-encrypted ciphertext with the received one without branching on
+// the result and picks the real or the rejection key with a mask (implicit rejection,
+// Algorithm 18 step 9-10).
+
+include "any/crypto/hash/sha3.snd"
+
+let MLKEM768_EK_BYTES = 1184
+let MLKEM768_DK_BYTES = 2400
+let MLKEM768_CT_BYTES = 1088
+let MLKEM768_SS_BYTES = 32
+
+let MK_Q = 3329
+let MK_K = 3
+let MK_DU = 10
+let MK_DV = 4
+let MK_POLY_BYTES = 384          // 256 coefficients of 12 bits
+let MK_PKE_EK_BYTES = 1184       // 384 * k + 32
+let MK_PKE_DK_BYTES = 1152       // 384 * k
+let MK_C1_BYTES = 960            // 32 * du * k
+let MK_SAMPLE_BYTES = 1008       // 6 SHAKE128 blocks: almost always enough for SampleNTT
+let MK_XOF_MAX = 3192            // 19 blocks, inside mk_xof's 3200 bytes
+
+let mut mk_ready = 0
+let mut mk_zetas: i64[128]       // 17^BitRev7(i) mod q
+let mut mk_gammas: i64[128]      // 17^(2 BitRev7(i) + 1) mod q
+
+let mut mk_A: i64[2304]          // the k x k matrix A_hat, row-major, 256 words per entry
+let mut mk_s: i64[768]           // s_hat / y_hat / the decoded secret
+let mut mk_e: i64[768]           // e / e1
+let mut mk_t: i64[768]           // t_hat
+let mut mk_u: i64[768]           // u
+let mut mk_p: i64[256]           // one polynomial of scratch
+let mut mk_e2: i64[256]          // e2
+let mut mk_v: i64[256]           // v
+let mut mk_xof: u8[3200]         // SampleNTT stream: MK_SAMPLE_BYTES and its regrowth, up to MK_XOF_MAX
+let mut mk_prf: u8[128]          // PRF output, 64 * eta = 128 bytes
+let mut mk_seed: u8[34]          // rho || j || i, sigma || N
+let mut mk_g: u8[64]             // G output: (K, r) or (rho, sigma)
+let mut mk_gin: u8[64]           // G input, up to 64 bytes
+let mut mk_m: u8[32]             // decrypted message
+let mut mk_ct2: u8[1088]         // re-encrypted ciphertext
+let mut mk_jin: u8[1120]         // z || c for J
+let mut mk_kbar: u8[32]          // rejection key
+let mut mk_ekbuf: u8[1152]       // re-encoded ek for the modulus check
+let mut mk_h: u8[32]             // H(ek)
+
+// ---- checked access -------------------------------------------------------------------
+
+fn mk_get(a: i64[], i: i64) -> i64 {
+    if i < 0 { return 0 }
+    if i >= a.len { return 0 }
+    a[i]
+}
+
+fn mk_set(a: i64[], i: i64, v: i64) {
+    if i >= 0 && i < a.len { a[i] = v }
+}
+
+fn mk_b(b: u8[], i: i64) -> i64 {
+    if i < 0 { return 0 }
+    if i >= b.len { return 0 }
+    b[i]
+}
+
+fn mk_put(b: u8[], i: i64, v: i64) {
+    if i >= 0 && i < b.len { b[i] = v & 0xFF }
+}
+
+// n bytes from src[so..] to dst[do..].
+fn mk_copy(dst: u8[], doff: i64, src: u8[], so: i64, n: i64) {
+    for k in 0..n { mk_put(dst, doff + k, mk_b(src, so + k)) }
+}
+
+// ---- tables -----------------------------------------------------------------------------
+
+fn mk_bitrev7(x: i64) -> i64 {
+    let mut r = 0
+    for b in 0..7 {
+        r = r | (((x >>> b) & 1) << (6 - b))
+    }
+    r
+}
+
+fn mk_pow17(e: i64) -> i64 {
+    let mut r = 1
+    for k in 0..e { r = (r * 17) % MK_Q }
+    r
+}
+
+fn mk_init() {
+    if mk_ready == 1 { return }
+    for i in 0..128 {
+        mk_zetas[i] = mk_pow17(mk_bitrev7(i))
+        mk_gammas[i] = mk_pow17(2 * mk_bitrev7(i) + 1)
+    }
+    mk_ready = 1
+}
+
+// ---- polynomial arithmetic (the polynomial at word `o` of `f`) -------------------------
+
+// Algorithm 9, NTT.
+fn mk_ntt(f: i64[], o: i64) {
+    let mut i = 1
+    let mut len = 128
+    for len >= 2 {
+        let mut start = 0
+        for start < 256 {
+            let zeta = mk_get(mk_zetas, i & 127)
+            i = i + 1
+            let mut j = start
+            for j < start + len {
+                let t = (zeta * mk_get(f, o + j + len)) % MK_Q
+                mk_set(f, o + j + len, (mk_get(f, o + j) + MK_Q - t) % MK_Q)
+                mk_set(f, o + j, (mk_get(f, o + j) + t) % MK_Q)
+                j = j + 1
+            }
+            start = start + 2 * len
+        }
+        len = len / 2
+    }
+}
+
+// Algorithm 10, NTT^-1 (3303 = 128^-1 mod q).
+fn mk_intt(f: i64[], o: i64) {
+    let mut i = 127
+    let mut len = 2
+    for len <= 128 {
+        let mut start = 0
+        for start < 256 {
+            let zeta = mk_get(mk_zetas, i & 127)
+            i = i - 1
+            let mut j = start
+            for j < start + len {
+                let t = mk_get(f, o + j)
+                mk_set(f, o + j, (t + mk_get(f, o + j + len)) % MK_Q)
+                mk_set(f, o + j + len, (zeta * (mk_get(f, o + j + len) + MK_Q - t)) % MK_Q)
+                j = j + 1
+            }
+            start = start + 2 * len
+        }
+        len = len * 2
+    }
+    for j in 0..256 { mk_set(f, o + j, (mk_get(f, o + j) * 3303) % MK_Q) }
+}
+
+// h += f * g in the NTT domain (Algorithms 11 and 12).
+fn mk_mul_acc(h: i64[], ho: i64, f: i64[], fo: i64, g: i64[], go: i64) {
+    for i in 0..128 {
+        let a0 = mk_get(f, fo + 2 * i)
+        let a1 = mk_get(f, fo + 2 * i + 1)
+        let b0 = mk_get(g, go + 2 * i)
+        let b1 = mk_get(g, go + 2 * i + 1)
+        let c0 = (a0 * b0 + ((a1 * b1) % MK_Q) * mk_get(mk_gammas, i)) % MK_Q
+        let c1 = (a0 * b1 + a1 * b0) % MK_Q
+        mk_set(h, ho + 2 * i, (mk_get(h, ho + 2 * i) + c0) % MK_Q)
+        mk_set(h, ho + 2 * i + 1, (mk_get(h, ho + 2 * i + 1) + c1) % MK_Q)
+    }
+}
+
+fn mk_zero(f: i64[], o: i64) {
+    for j in 0..256 { mk_set(f, o + j, 0) }
+}
+
+// f += g
+fn mk_add(f: i64[], fo: i64, g: i64[], go: i64) {
+    for j in 0..256 { mk_set(f, fo + j, (mk_get(f, fo + j) + mk_get(g, go + j)) % MK_Q) }
+}
+
+// ByteEncode_d (Algorithm 5) of the polynomial at f[fo..] into out[oo..oo + 32 d).
+fn mk_encode(out: u8[], oo: i64, f: i64[], fo: i64, d: i64) {
+    let nbytes = 32 * d
+    for b in 0..nbytes { mk_put(out, oo + b, 0) }
+    let mut bit = 0
+    for i in 0..256 {
+        let v = mk_get(f, fo + i)
+        for j in 0..d {
+            let at = oo + (bit >>> 3)
+            mk_put(out, at, mk_b(out, at) | (((v >>> j) & 1) << (bit & 7)))
+            bit = bit + 1
+        }
+    }
+}
+
+// ByteDecode_d (Algorithm 6) of inp[io..] into the polynomial at f[fo..].
+fn mk_decode(f: i64[], fo: i64, inp: u8[], io: i64, d: i64) {
+    let mut bit = 0
+    for i in 0..256 {
+        let mut v = 0
+        for j in 0..d {
+            v = v | (((mk_b(inp, io + (bit >>> 3)) >>> (bit & 7)) & 1) << j)
+            bit = bit + 1
+        }
+        mk_set(f, fo + i, if d == 12 { v % MK_Q } else { v })
+    }
+}
+
+fn mk_compress(f: i64[], fo: i64, d: i64) {
+    for i in 0..256 {
+        mk_set(f, fo + i, (((mk_get(f, fo + i) << d) + 1664) / MK_Q) & ((1 << d) - 1))
+    }
+}
+
+fn mk_decompress(f: i64[], fo: i64, d: i64) {
+    for i in 0..256 {
+        mk_set(f, fo + i, (mk_get(f, fo + i) * MK_Q + (1 << (d - 1))) >>> d)
+    }
+}
+
+// ---- sampling ---------------------------------------------------------------------------
+
+// SampleNTT (Algorithm 7) from XOF(rho || j || i), rho = rho_src[ro..ro + 32).
+fn mk_sample_ntt(f: i64[], fo: i64, rho_src: u8[], ro: i64, j: i64, i: i64) {
+    mk_copy(mk_seed, 0, rho_src, ro, 32)
+    mk_put(mk_seed, 32, j)
+    mk_put(mk_seed, 33, i)
+    let mut have = MK_SAMPLE_BYTES
+    for {
+        shake128(mk_seed, 34, mk_xof, have)
+        let mut n = 0
+        let mut pos = 0
+        for n < 256 && pos + 3 <= have {
+            let c0 = mk_b(mk_xof, pos)
+            let c1 = mk_b(mk_xof, pos + 1)
+            let c2 = mk_b(mk_xof, pos + 2)
+            let d1 = c0 + 256 * (c1 & 15)
+            let d2 = (c1 >>> 4) + 16 * c2
+            if d1 < MK_Q { mk_set(f, fo + n, d1); n = n + 1 }
+            if d2 < MK_Q && n < 256 { mk_set(f, fo + n, d2); n = n + 1 }
+            pos = pos + 3
+        }
+        if n == 256 { return }
+        if have + 168 > MK_XOF_MAX { return }
+        have = have + 168
+    }
+}
+
+// SamplePolyCBD_2 (Algorithm 8) of PRF_2(seed, nonce), seed = seed_src[so..so + 32).
+fn mk_sample_cbd(f: i64[], fo: i64, seed_src: u8[], so: i64, nonce: i64) {
+    mk_copy(mk_seed, 0, seed_src, so, 32)
+    mk_put(mk_seed, 32, nonce)
+    shake256(mk_seed, 33, mk_prf, 128)
+    for i in 0..256 {
+        let bits = (mk_b(mk_prf, i >>> 1) >>> ((i & 1) * 4)) & 15
+        let x = (bits & 1) + ((bits >>> 1) & 1)
+        let y = ((bits >>> 2) & 1) + ((bits >>> 3) & 1)
+        mk_set(f, fo + i, (x + MK_Q - y) % MK_Q)
+    }
+}
+
+// A_hat from rho = src[ro..ro + 32).
+fn mk_expand_a(src: u8[], ro: i64) {
+    for i in 0..MK_K {
+        for j in 0..MK_K {
+            mk_sample_ntt(mk_A, (i * MK_K + j) * 256, src, ro, j, i)
+        }
+    }
+}
+
+// ---- K-PKE --------------------------------------------------------------------------------
+
+// K-PKE.KeyGen (Algorithm 13): ek (1184 bytes) and the PKE decryption key into dk[0..1152).
+fn mk_pke_keygen(d: u8[], ek: u8[], dk: u8[]) {
+    mk_copy(mk_gin, 0, d, 0, 32)
+    mk_put(mk_gin, 32, MK_K)
+    keccak_sponge(72, 0x06, mk_gin, 0, 33, mk_g, 0, 64)
+    // rho = mk_g[0..32), sigma = mk_g[32..64)
+    mk_expand_a(mk_g, 0)
+    let mut nonce = 0
+    for i in 0..MK_K {
+        mk_sample_cbd(mk_s, i * 256, mk_g, 32, nonce)
+        nonce = nonce + 1
+    }
+    for i in 0..MK_K {
+        mk_sample_cbd(mk_e, i * 256, mk_g, 32, nonce)
+        nonce = nonce + 1
+    }
+    for i in 0..MK_K {
+        mk_ntt(mk_s, i * 256)
+        mk_ntt(mk_e, i * 256)
+    }
+    for i in 0..MK_K {
+        mk_zero(mk_t, i * 256)
+        for j in 0..MK_K {
+            mk_mul_acc(mk_t, i * 256, mk_A, (i * MK_K + j) * 256, mk_s, j * 256)
+        }
+        mk_add(mk_t, i * 256, mk_e, i * 256)
+        mk_encode(ek, i * MK_POLY_BYTES, mk_t, i * 256, 12)
+        mk_encode(dk, i * MK_POLY_BYTES, mk_s, i * 256, 12)
+    }
+    mk_copy(ek, MK_PKE_DK_BYTES, mk_g, 0, 32)
+}
+
+// K-PKE.Encrypt (Algorithm 14) of m[mo..mo + 32) with randomness r[ro..ro + 32) into ct.
+fn mk_pke_encrypt(ek: u8[], eo: i64, m: u8[], mo: i64, r: u8[], ro: i64, ct: u8[]) {
+    for i in 0..MK_K {
+        mk_decode(mk_t, i * 256, ek, eo + i * MK_POLY_BYTES, 12)
+    }
+    mk_expand_a(ek, eo + MK_PKE_DK_BYTES)
+    let mut nonce = 0
+    for i in 0..MK_K {
+        mk_sample_cbd(mk_s, i * 256, r, ro, nonce)
+        nonce = nonce + 1
+    }
+    for i in 0..MK_K {
+        mk_sample_cbd(mk_e, i * 256, r, ro, nonce)
+        nonce = nonce + 1
+    }
+    mk_sample_cbd(mk_e2, 0, r, ro, nonce)
+    for i in 0..MK_K { mk_ntt(mk_s, i * 256) }
+    for i in 0..MK_K {
+        mk_zero(mk_u, i * 256)
+        for j in 0..MK_K {
+            mk_mul_acc(mk_u, i * 256, mk_A, (j * MK_K + i) * 256, mk_s, j * 256)
+        }
+        mk_intt(mk_u, i * 256)
+        mk_add(mk_u, i * 256, mk_e, i * 256)
+        mk_compress(mk_u, i * 256, MK_DU)
+        mk_encode(ct, i * 32 * MK_DU, mk_u, i * 256, MK_DU)
+    }
+    mk_zero(mk_v, 0)
+    for j in 0..MK_K {
+        mk_mul_acc(mk_v, 0, mk_t, j * 256, mk_s, j * 256)
+    }
+    mk_intt(mk_v, 0)
+    mk_add(mk_v, 0, mk_e2, 0)
+    mk_decode(mk_p, 0, m, mo, 1)
+    mk_decompress(mk_p, 0, 1)
+    mk_add(mk_v, 0, mk_p, 0)
+    mk_compress(mk_v, 0, MK_DV)
+    mk_encode(ct, MK_C1_BYTES, mk_v, 0, MK_DV)
+}
+
+// K-PKE.Decrypt (Algorithm 15) of ct with the PKE key dk[0..1152) into m (32 bytes).
+fn mk_pke_decrypt(dk: u8[], ct: u8[], m: u8[]) {
+    mk_zero(mk_p, 0)
+    for i in 0..MK_K {
+        mk_decode(mk_u, i * 256, ct, i * 32 * MK_DU, MK_DU)
+        mk_decompress(mk_u, i * 256, MK_DU)
+        mk_ntt(mk_u, i * 256)
+        mk_decode(mk_s, i * 256, dk, i * MK_POLY_BYTES, 12)
+        mk_mul_acc(mk_p, 0, mk_s, i * 256, mk_u, i * 256)
+    }
+    mk_intt(mk_p, 0)
+    mk_decode(mk_v, 0, ct, MK_C1_BYTES, MK_DV)
+    mk_decompress(mk_v, 0, MK_DV)
+    for j in 0..256 { mk_v[j] = (mk_v[j] + MK_Q - mk_p[j]) % MK_Q }
+    mk_compress(mk_v, 0, 1)
+    mk_encode(m, 0, mk_v, 0, 1)
+}
+
+// ---- ML-KEM ------------------------------------------------------------------------------
+
+// ML-KEM.KeyGen_internal (Algorithm 16): ek (1184 bytes) and dk (2400 bytes) from d and z.
+fn mlkem768_keygen_internal(d: u8[], z: u8[], ek: u8[], dk: u8[]) -> i64 {
+    if d.len < 32 || z.len < 32 { return 0 - 1 }
+    if ek.len < MLKEM768_EK_BYTES || dk.len < MLKEM768_DK_BYTES { return 0 - 1 }
+    mk_init()
+    mk_pke_keygen(d, ek, dk)
+    mk_copy(dk, MK_PKE_DK_BYTES, ek, 0, MLKEM768_EK_BYTES)
+    let hoff = MK_PKE_DK_BYTES + MLKEM768_EK_BYTES
+    keccak_sponge(136, 0x06, ek, 0, MLKEM768_EK_BYTES, dk, hoff, 32)
+    mk_copy(dk, hoff + 32, z, 0, 32)
+    0
+}
+
+// ML-KEM.Encaps_internal (Algorithm 17): the shared key ss (32 bytes) and ct (1088 bytes).
+fn mlkem768_encaps_internal(ek: u8[], m: u8[], ss: u8[], ct: u8[]) -> i64 {
+    if ek.len < MLKEM768_EK_BYTES || m.len < 32 { return 0 - 1 }
+    if ss.len < 32 || ct.len < MLKEM768_CT_BYTES { return 0 - 1 }
+    mk_init()
+    mk_copy(mk_gin, 0, m, 0, 32)
+    keccak_sponge(136, 0x06, ek, 0, MLKEM768_EK_BYTES, mk_gin, 32, 32)
+    keccak_sponge(72, 0x06, mk_gin, 0, 64, mk_g, 0, 64)
+    mk_copy(ss, 0, mk_g, 0, 32)
+    mk_pke_encrypt(ek, 0, m, 0, mk_g, 32, ct)
+    0
+}
+
+// ML-KEM.Decaps (Algorithms 18 and 21): the shared key ss (32 bytes) for ct, or the implicit
+// rejection key when ct is not the encryption it should be.
+fn mlkem768_decaps(dk: u8[], ct: u8[], ss: u8[]) -> i64 {
+    if dk.len < MLKEM768_DK_BYTES || ct.len < MLKEM768_CT_BYTES || ss.len < 32 { return 0 - 1 }
+    mk_init()
+    let ekpke = MK_PKE_DK_BYTES
+    let h = ekpke + MLKEM768_EK_BYTES
+    let z = h + 32
+    mk_pke_decrypt(dk, ct, mk_m)
+    mk_copy(mk_gin, 0, mk_m, 0, 32)
+    mk_copy(mk_gin, 32, dk, h, 32)
+    keccak_sponge(72, 0x06, mk_gin, 0, 64, mk_g, 0, 64)
+    mk_copy(mk_jin, 0, dk, z, 32)
+    mk_copy(mk_jin, 32, ct, 0, MLKEM768_CT_BYTES)
+    keccak_sponge(136, 0x1F, mk_jin, 0, 32 + MLKEM768_CT_BYTES, mk_kbar, 0, 32)
+    mk_pke_encrypt(dk, ekpke, mk_m, 0, mk_g, 32, mk_ct2)
+    let mut diff = 0
+    for b in 0..MLKEM768_CT_BYTES { diff = diff | (mk_b(ct, b) ^ mk_b(mk_ct2, b)) }
+    let mask = ((diff - 1) >>> 8) & 0xff
+    for b in 0..32 {
+        mk_put(ss, b, (mk_b(mk_g, b) & mask) | (mk_b(mk_kbar, b) & (mask ^ 0xff)))
+    }
+    0
+}
+
+// The modulus check of section 7.2: every 12-bit coefficient of ek is below q. 1 or 0.
+fn mlkem768_ek_check(ek: u8[]) -> i64 {
+    if ek.len < MLKEM768_EK_BYTES { return 0 }
+    for i in 0..MK_K {
+        mk_decode(mk_p, 0, ek, i * MK_POLY_BYTES, 12)
+        mk_encode(mk_ekbuf, i * MK_POLY_BYTES, mk_p, 0, 12)
+    }
+    for b in 0..MK_PKE_DK_BYTES {
+        if mk_b(mk_ekbuf, b) != mk_b(ek, b) { return 0 }
+    }
+    1
+}
+
+// The hash check of section 7.3: dk carries H(ek) of the ek inside it. 1 or 0.
+fn mlkem768_dk_check(dk: u8[]) -> i64 {
+    if dk.len < MLKEM768_DK_BYTES { return 0 }
+    let ekpke = MK_PKE_DK_BYTES
+    keccak_sponge(136, 0x06, dk, ekpke, MLKEM768_EK_BYTES, mk_h, 0, 32)
+    for b in 0..32 {
+        if mk_b(mk_h, b) != mk_b(dk, ekpke + MLKEM768_EK_BYTES + b) { return 0 }
+    }
+    1
+}

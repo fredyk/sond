@@ -1,0 +1,74 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Tests for lib/any/crypto/cipher/xor.snd.
+//
+// It is not a cipher anyone should encrypt with, and that is the reason it needs pinning rather
+// than the reason to leave it: what it promises is a round trip and a key that repeats, and a
+// caller who gets back something that is not the plaintext has no way to tell from here.
+
+include "any/crypto/cipher/xor.snd"
+include "any/text.snd"
+include "x86_64/linux/testing.snd"
+
+let PLAIN: string = "Ladies and Gentlemen of the class of '99"
+let KEY: string = "sond"
+
+
+test "xoring twice with the same key gives the plaintext back" {
+    let mut buf: u8[64]
+    for i in 0..40 { buf[i] = text_byte(PLAIN, i) }
+    xor_crypt(buf, 40, text_view(KEY), 4)
+    // Encrypted: the buffer no longer holds the plaintext.
+    let mut same = 0
+    for i in 0..40 {
+        if buf[i] == text_byte(PLAIN, i) { same = same + 1 }
+    }
+    assert(same < 40)
+    xor_crypt(buf, 40, text_view(KEY), 4)
+    for i in 0..40 {
+        assert_eq(buf[i], text_byte(PLAIN, i))
+    }
+}
+
+test "the key repeats, byte for byte, over a message that is not a multiple of it" {
+    let mut buf: u8[64]
+    // 40 bytes under a 4-byte key is ten whole repeats; 39 stops mid-key, which is the case
+    // where an off-by-one in the modulo shows up.
+    for i in 0..39 { buf[i] = text_byte(PLAIN, i) }
+    xor_crypt(buf, 39, text_view(KEY), 4)
+    for i in 0..39 {
+        assert_eq(buf[i], text_byte(PLAIN, i) ^ text_byte(KEY, i % 4))
+    }
+}
+
+test "a single-byte key is a plain XOR of every byte" {
+    let mut buf: u8[64]
+    let key: string = "K"
+    for i in 0..40 { buf[i] = text_byte(PLAIN, i) }
+    xor_crypt(buf, 40, text_view(key), 1)
+    for i in 0..40 {
+        assert_eq(buf[i], text_byte(PLAIN, i) ^ 75)
+    }
+}
+
+test "a length of zero touches nothing" {
+    let mut buf: u8[64]
+    let mut saved: u8[64]
+    for i in 0..40 { buf[i] = text_byte(PLAIN, i) }
+    for i in 0..40 { saved[i] = buf[i] }
+    assert_eq(xor_crypt(buf, 0, text_view(KEY), 4), 0)
+    for i in 0..40 {
+        assert_eq(buf[i], saved[i])
+    }
+}
+
+test "a key length outside the key's view touches nothing" {
+    let mut buf: u8[64]
+    for i in 0..40 { buf[i] = text_byte(PLAIN, i) }
+    xor_crypt(buf, 40, text_view(KEY), 5)
+    xor_crypt(buf, 40, text_view(KEY), 0)
+    for i in 0..40 {
+        assert_eq(buf[i], text_byte(PLAIN, i))
+    }
+}

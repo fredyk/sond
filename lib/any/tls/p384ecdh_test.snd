@@ -1,0 +1,77 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Tests of tls/p384ecdh.snd: the ECDHE side of secp384r1, tls_p384_pubkey and tls_p384_dh.
+// The anchor is an independent P-384 ECDH pair generated with Python's `cryptography`, not
+// with this implementation. The exact command that produced every value below:
+//
+//   python3 - <<'PY'
+//   from cryptography.hazmat.primitives.asymmetric import ec
+//   d = int("00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+//           "00112233445566778899aabbccddeeff", 16)
+//   e = int("00ffeeddccbbaa99887766554433221100ffeeddccbbaa998877665544332211"
+//           "00ffeeddccbbaa998877665544332211", 16)
+//   c = ec.derive_private_key(d, ec.SECP384R1())
+//   s = ec.derive_private_key(e, ec.SECP384R1())
+//   print(c.private_numbers().private_value.to_bytes(48, 'big').hex())
+//   print(b'\x04' + c.public_key().public_numbers().x.to_bytes(48, 'big')
+//         + c.public_key().public_numbers().y.to_bytes(48, 'big'))
+//   print(c.exchange(ec.ECDH(), s.public_key()).hex())
+//   PY
+//
+// tls_p384_pubkey(d) must reproduce c's public point; tls_p384_dh(d, s.public) must
+// reproduce c.exchange(s.public), the shared X coordinate as 48 big-endian bytes.
+
+include "any/tls/p384ecdh.snd"
+include "x86_64/linux/bytes.snd"
+include "x86_64/linux/testing.snd"
+
+let P384_D: string = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+let P384_CPUB: string = "04d0711f8f0f020195328fe542bbffaf2ca9006da73b5f27c382055d8c44cd9e28411d0b1169934d3f23c12ddf4acee2cbe3ae92a890e5e7ded0a7088acf0ffe2c6bc051a38065c152d5946a58217d2bff377c3fc1590445451204b9f298c00893"
+let P384_SPUB: string = "04f55a45b448d7aff5d3e8f57800db9611574d1e98ddf43472f00c4d2c96d5e412de2b8d232f45886914fc4d0a8f364b4eedcb57f9a57d193214240cacad92111be3fa86c193cfe0ae86b1134db475c4317d5183dc5e3ed4a37df26da81de453cb"
+let P384_SHARED: string = "f0eea723990420c855d427fec915f422eb0a96208bf826a1313a3b970c0c2358877221f6f94e08ab3bbbaca5909aecc6"
+
+let mut pe_d: u8[48]
+let mut pe_out: u8[100]
+let mut pe_spub: u8[100]
+
+fn pe_hexval(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    c - 55
+}
+
+fn pe_load(hex: string, dst: u8[]) -> i64 {
+    let h = bytes_from_str(hex)
+    let n = bytes_len(h) / 2
+    for i in 0..n {
+        if i < dst.len { dst[i] = (pe_hexval(bytes_get(h, 2 * i)) << 4) | pe_hexval(bytes_get(h, 2 * i + 1)) }
+    }
+    n
+}
+
+fn pe_eq(buf: u8[], hex: string) -> i64 {
+    let h = bytes_from_str(hex)
+    let n = bytes_len(h) / 2
+    for i in 0..n {
+        if i >= buf.len { return 0 }
+        if buf[i] != ((pe_hexval(bytes_get(h, 2 * i)) << 4) | pe_hexval(bytes_get(h, 2 * i + 1))) { return 0 }
+    }
+    1
+}
+
+test "p384ecdh: the public key of a fixed scalar is the point cryptography derives" {
+    pe_load(P384_D, pe_d)
+    tls_p384_pubkey(pe_d, pe_out)
+    assert_eq(pe_out[0], 4)
+    assert_eq(pe_eq(pe_out, P384_CPUB), 1)
+}
+
+test "p384ecdh: the shared secret of a fixed pair is the X coordinate cryptography derives" {
+    let n = pe_load(P384_D, pe_d)
+    assert_eq(n, 48)
+    pe_load(P384_SPUB, pe_spub)
+    let len = tls_p384_dh(pe_d, pe_spub[1:49], pe_spub[49:97], pe_out)
+    assert_eq(len, 48)
+    assert_eq(pe_eq(pe_out, P384_SHARED), 1)
+}

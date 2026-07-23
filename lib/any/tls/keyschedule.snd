@@ -1,0 +1,129 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// lib/any/tls/keyschedule.snd: the TLS 1.3 key-schedule label helpers (RFC 8446 §7.1), over
+// the hash the cipher suite names: HKDF-SHA-256/SHA-256 for TLS_AES_128_GCM_SHA256 (0x1301)
+// and TLS_CHACHA20_POLY1305_SHA256 (0x1303), HKDF-SHA-384/SHA-384 for
+// TLS_AES_256_GCM_SHA384 (0x1302). The full ladder (early/handshake/master secrets and the
+// per-direction traffic keys) is built from these functions plus HKDF-Extract.
+//
+// HKDF-Expand-Label(secret, label, context, len) expands `secret` with the structured
+// HkdfLabel info, where the label is prefixed with "tls13 ":
+//   struct { uint16 length; opaque label<7..255>; opaque context<0..255>; } HkdfLabel;
+// Derive-Secret(secret, label, messages) = HKDF-Expand-Label(secret, label,
+// Hash(messages), Hash.length), i.e. it folds the handshake transcript into the context.
+// Both delegate to the RFC-5869-verified HKDF primitive; the wiring here is the TLS-specific
+// part. The SHA-256 functions stay as they were for the callers that only ever see a SHA-256
+// suite; the `_suite` ones pick the hash from the suite and are what a negotiated 0x1302 run.
+
+include "any/crypto/kdf/hkdf-sha256.snd"
+include "any/crypto/hash/sha256.snd"
+include "any/crypto/kdf/sha384-kdf.snd"
+include "any/tls/wire.snd"
+
+// The Hash.length of a cipher suite: 48 for TLS_AES_256_GCM_SHA384, 32 for the SHA-256 suites.
+fn tls_suite_hlen(suite: i64) -> i64 {
+    if suite == 0x1302 { return 48 }
+    32
+}
+
+// Hash(messages) under the suite's hash, writing Hash.length bytes to `out`.
+fn tls_suite_hash(suite: i64, msg: u8[], mlen: i64, out: u8[]) {
+    if suite == 0x1302 {
+        let mut h: u8[48]
+        sha384_hash(msg, mlen, h)
+        tls_copy(out, 0, h[0:48], 0, 48)
+    } else {
+        let mut h: u8[32]
+        sha256_hash(msg, mlen, h)
+        tls_copy(out, 0, h[0:32], 0, 32)
+    }
+}
+
+// HMAC(key, msg) under the suite's hash.
+fn tls_suite_hmac(suite: i64, key: u8[], klen: i64, msg: u8[], mlen: i64, out: u8[]) {
+    if suite == 0x1302 {
+        let mut h: u8[48]
+        hmac_sha384(key, klen, msg, mlen, h)
+        tls_copy(out, 0, h[0:48], 0, 48)
+    } else {
+        let mut h: u8[32]
+        hmac_sha256(key, klen, msg, mlen, h)
+        tls_copy(out, 0, h[0:32], 0, 32)
+    }
+}
+
+// HKDF-Extract under the suite's hash.
+fn tls_suite_hkdf_extract(suite: i64, salt: u8[], slen: i64, ikm: u8[], ilen: i64, prk: u8[]) {
+    if suite == 0x1302 {
+        let mut h: u8[48]
+        hkdf_extract_sha384(salt, slen, ikm, ilen, h)
+        tls_copy(prk, 0, h[0:48], 0, 48)
+    } else {
+        let mut h: u8[32]
+        hkdf_extract(salt, slen, ikm, ilen, h)
+        tls_copy(prk, 0, h[0:32], 0, 32)
+    }
+}
+
+// Builds the HkdfLabel byte structure into `info` and returns its length.
+// info = uint16(outlen) || u8(6+llen) || "tls13 "||label || u8(clen) || context
+fn tls_hkdf_label_info(label: u8[], llen: i64, context: u8[], clen: i64, outlen: i64, info: u8[]) -> i64 {
+    tls_set(info, 0, outlen >> 8)
+    tls_set(info, 1, outlen)
+    tls_set(info, 2, 6 + llen)                  // length of "tls13 " (6) + the label
+    tls_set(info, 3, 116)                       // 't'
+    tls_set(info, 4, 108)                       // 'l'
+    tls_set(info, 5, 115)                       // 's'
+    tls_set(info, 6, 49)                        // '1'
+    tls_set(info, 7, 51)                        // '3'
+    tls_set(info, 8, 32)                        // ' '
+    tls_copy(info, 9, label, 0, llen)
+    let mut p = 9 + llen
+    tls_set(info, p, clen)                      // context length octet
+    p = p + 1
+    tls_copy(info, p, context, 0, clen)
+    p + clen
+}
+
+// HKDF-Expand-Label: expand `secret` (a 32-byte PRK/secret) with the HkdfLabel for
+// `label`/`context`, writing `outlen` bytes to `out`.
+fn hkdf_expand_label(secret: u8[], label: u8[], llen: i64, context: u8[], clen: i64, out: u8[], outlen: i64) {
+    hkdf_expand_label_suite(0x1301, secret, label, llen, context, clen, out, outlen)
+}
+
+// Derive-Secret: HKDF-Expand-Label(secret, label, SHA-256(messages), 32). Writes 32 bytes.
+fn derive_secret(secret: u8[], label: u8[], llen: i64, msgs: u8[], mlen: i64, out: u8[]) {
+    derive_secret_suite(0x1301, secret, label, llen, msgs, mlen, out)
+}
+
+// HKDF-Expand-Label under the suite's hash: expand `secret` (Hash.length bytes) with the same
+// HkdfLabel for `label`/`context`, writing `outlen` bytes to `out`. The HkdfLabel structure is
+// unchanged by the suite: only the HMAC's hash differs, so the label is built once and
+// expanded with SHA-256 or SHA-384.
+fn hkdf_expand_label_suite(suite: i64, secret: u8[], label: u8[], llen: i64, context: u8[], clen: i64, out: u8[], outlen: i64) {
+    let mut info: u8[512]
+    let n = tls_hkdf_label_info(label, llen, context, clen, outlen, info[0:512])
+    // HKDF-Expand under the suite's hash.
+    let tls_suite_hkdf_expand = fn(suite: i64, prk: u8[], info: u8[], ilen: i64, okm: u8[], olen: i64) {
+        if suite == 0x1302 {
+            let mut k: u8[48]
+            tls_copy(k[0:48], 0, prk, 0, 48)
+            hkdf_expand_sha384(k, info, ilen, okm, olen)
+        } else {
+            let mut k: u8[32]
+            tls_copy(k[0:32], 0, prk, 0, 32)
+            hkdf_expand(k, info, ilen, okm, olen)
+        }
+    }
+    tls_suite_hkdf_expand(suite, secret, info[0:512], n, out, outlen)
+}
+
+// Derive-Secret under the suite's hash: HKDF-Expand-Label(secret, label, Hash(messages),
+// Hash.length). Writes Hash.length bytes (32 or 48) to `out`.
+fn derive_secret_suite(suite: i64, secret: u8[], label: u8[], llen: i64, msgs: u8[], mlen: i64, out: u8[]) {
+    let mut th: u8[48]
+    let hlen = tls_suite_hlen(suite)
+    tls_suite_hash(suite, msgs, mlen, th[0:48])
+    hkdf_expand_label_suite(suite, secret, label, llen, th[0:48], hlen, out, hlen)
+}

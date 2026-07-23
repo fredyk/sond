@@ -1,0 +1,169 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Tests for lib/any/crypto/kdf/sha384-kdf.snd: HMAC-SHA384 (RFC 2104) and HKDF-SHA384
+// (RFC 5869's construction over SHA-384).
+//
+// The HMAC vectors are RFC 4231's own (test cases 1, 2 and 6); TC6's key is 131 bytes, over
+// SHA-384's 128-byte block, which is the only input that takes the "hash the key first" branch.
+// RFC 5869 only publishes SHA-256 vectors, so the HKDF expectations here were computed with an
+// independent implementation, Python's hmac/hashlib, exactly as the command below says:
+//
+//   python3 - <<'PY'
+//   import hmac, hashlib
+//   def extract(salt, ikm):
+//       if not salt: salt = b"\x00" * 48
+//       return hmac.new(salt, ikm, hashlib.sha384).digest()
+//   def expand(prk, info, L):
+//       out, t, i = b"", b"", 1
+//       while len(out) < L:
+//           t = hmac.new(prk, t + info + bytes([i]), hashlib.sha384).digest()
+//           out += t; i += 1
+//       return out[:L]
+//   print(extract(bytes(range(13)), b"\x0b" * 22).hex())
+//   print(expand(extract(bytes(range(13)), b"\x0b" * 22), bytes(range(0xf0, 0xfa)), 42).hex())
+//   print(extract(b"", b"\x0b" * 22).hex())
+//   print(expand(extract(b"", b"\x0b" * 22), b"", 42).hex())
+//   print(extract(bytes(range(0x60, 0xb0)), bytes(range(80))).hex())
+//   print(expand(extract(bytes(range(0x60, 0xb0)), bytes(range(80))), bytes(range(0xb0, 0x100)), 82).hex())
+//   PY
+
+include "any/crypto/kdf/sha384-kdf.snd"
+include "x86_64/linux/bytes.snd"
+include "x86_64/linux/testing.snd"
+
+// RFC 4231 test case 1: key 0x0b * 20, message "Hi There".
+let TC1_KEY: string = "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b"
+let TC1_MSG: string = "4869205468657265"
+let TC1_MAC: string = "afd03944d84895626b0825f4ab46907f15f9dadbe4101ec682aa034c7cebc59cfaea9ea9076ede7f4af152e8b2fa9cb6"
+// RFC 4231 test case 2: key "Jefe", message "what do ya want for nothing?".
+let TC2_KEY: string = "4a656665"
+let TC2_MSG: string = "7768617420646f2079612077616e7420666f72206e6f7468696e673f"
+let TC2_MAC: string = "af45d2e376484031617f78d2b58a6b1b9c7ef464f5a01b47e42ec3736322445e8e2240ca5e69e2c78b3239ecfab21649"
+// RFC 4231 test case 6: a 131-byte key, longer than SHA-384's 128-byte block.
+let TC6_MSG: string = "54657374205573696e67204c6172676572205468616e20426c6f636b2d53697a65204b6579202d2048617368204b6579204669727374"
+let TC6_MAC: string = "4ece084485813e9088d2c63a041bc5b44f9ef1012a2b588f3cd11f05033ac4c60c2ef6ab4030fe8296248df163f44952"
+
+// HKDF-SHA384, salt = 0x00..0x0c, IKM = 0x0b * 22, info = 0xf0..0xf9, L = 42.
+let PRK1: string = "704b39990779ce1dc548052c7dc39f303570dd13fb39f7acc564680bef80e8dec70ee9a7e1f3e293ef68eceb072a5ade"
+let OKM1: string = "9b5097a86038b805309076a44b3a9f38063e25b516dcbf369f394cfab43685f748b6457763e4f0204fc5"
+// The same IKM with no salt and no info, L = 42: the salt behaves as 48 zero bytes.
+let PRK0: string = "10e40cf072a4c5626e43dd22c1cf727d4bb140975c9ad0cbc8e45b40068f8f0ba57cdb598af9dfa6963a96899af047e5"
+let OKM0: string = "c8c96e710f89b0d7990bca68bcdec8cf854062e54c73a7abc743fade9b242daacc1cea5670415b52849c"
+// IKM = 0x00..0x4f, salt = 0x60..0xaf, info = 0xb0..0xff, L = 82: two SHA-384 blocks, the
+// second cut, which is what proves the T(i-1) chaining and the final truncation.
+let PRK2: string = "b319f6831dff9314efb643baa29263b30e4a8d779fe31e9c901efd7de737c85b62e676d4dc87b0895c6a7dc97b52cebb"
+let OKM2: string = "484ca052b8cc724fd1c4ec64d57b4e818c7e25a8e0f4569ed72a6a05fe0649eebf69f8d5c832856bf4e4fbc17967d54975324a94987f7f41835817d8994fdbd6f4c09c5500dca24a56222fea53d8967a8b2e"
+
+let mut k_key: u8[136]
+let mut k_msg: u8[320]
+let mut k_mac: u8[48]
+let mut k_ikm: u8[80]
+let mut k_salt: u8[80]
+let mut k_info: u8[80]
+let mut k_prk: u8[48]
+let mut k_okm: u8[88]
+
+fn k_hexval(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    c - 55
+}
+
+fn k_load(hex: string, dst: u8[cap], cap: i64) -> i64 {
+    let h = bytes_from_str(hex)
+    let n = bytes_len(h) / 2
+    for i in 0..n {
+        if i < cap {
+            dst[i] = k_hexval(bytes_get(h, i * 2)) * 16 + k_hexval(bytes_get(h, i * 2 + 1))
+        }
+    }
+    n
+}
+
+fn k_eq(buf: u8[cap], cap: i64, hex: string, n: i64) -> i64 {
+    let h = bytes_from_str(hex)
+    for i in 0..n {
+        if i >= cap { return 0 }
+        if buf[i] != k_hexval(bytes_get(h, i * 2)) * 16 + k_hexval(bytes_get(h, i * 2 + 1)) { return 0 }
+    }
+    1
+}
+
+fn k_fill(p: u8[cap], cap: i64, v: i64, n: i64) {
+    for i in 0..n { if i < cap { p[i] = v } }
+}
+
+fn k_run(p: u8[cap], cap: i64, first: i64, n: i64) {
+    for i in 0..n { if i < cap { p[i] = (first + i) & 0xff } }
+}
+
+// The first `n` bytes of `buf`.
+fn upto(buf: u8[], n: i64) -> u8[] { buf[0:n] }
+
+test "RFC 4231 TC1: HMAC-SHA384 over a short key and message" {
+    let kl = k_load(TC1_KEY, k_key, 136)
+    let ml = k_load(TC1_MSG, k_msg, 320)
+    hmac_sha384(upto(k_key, kl), kl, upto(k_msg, ml), ml, k_mac)
+    assert_eq(k_eq(k_mac, 48, TC1_MAC, 48), 1)
+}
+
+test "RFC 4231 TC2: HMAC-SHA384 over the 'Jefe' key" {
+    let kl = k_load(TC2_KEY, k_key, 136)
+    let ml = k_load(TC2_MSG, k_msg, 320)
+    hmac_sha384(upto(k_key, kl), kl, upto(k_msg, ml), ml, k_mac)
+    assert_eq(k_eq(k_mac, 48, TC2_MAC, 48), 1)
+}
+
+test "RFC 4231 TC6: a key over 128 bytes is hashed first, not truncated" {
+    // Truncating the 131-byte key to the first 128 bytes would still produce 48 plausible bytes,
+    // and every MAC computed with it would be wrong. The vector is what tells the branches apart.
+    k_fill(k_key, 136, 0xaa, 131)
+    let ml = k_load(TC6_MSG, k_msg, 320)
+    hmac_sha384(k_key[0:131], 131, upto(k_msg, ml), ml, k_mac)
+    assert_eq(k_eq(k_mac, 48, TC6_MAC, 48), 1)
+}
+
+test "HKDF-SHA384 extract then expand gives the independent implementation's output" {
+    k_fill(k_ikm, 80, 0x0b, 22)
+    k_run(k_salt, 80, 0x00, 13)
+    k_run(k_info, 80, 0xf0, 10)
+    hkdf_extract_sha384(k_salt[0:13], 13, k_ikm[0:22], 22, k_prk)
+    assert_eq(k_eq(k_prk, 48, PRK1, 48), 1)
+    hkdf_expand_sha384(k_prk, k_info[0:10], 10, k_okm[0:42], 42)
+    assert_eq(k_eq(k_okm, 88, OKM1, 42), 1)
+}
+
+test "HKDF-SHA384: no salt is 48 zero bytes, not an empty key" {
+    k_fill(k_ikm, 80, 0x0b, 22)
+    hkdf_extract_sha384(k_salt[0:0], 0, k_ikm[0:22], 22, k_prk)
+    assert_eq(k_eq(k_prk, 48, PRK0, 48), 1)
+    hkdf_expand_sha384(k_prk, k_info[0:0], 0, k_okm[0:42], 42)
+    assert_eq(k_eq(k_okm, 88, OKM0, 42), 1)
+}
+
+test "HKDF-SHA384: 82 bytes span two blocks and the last is cut, not padded" {
+    k_run(k_ikm, 80, 0x00, 80)
+    k_run(k_salt, 80, 0x60, 80)
+    k_run(k_info, 80, 0xb0, 80)
+    hkdf_extract_sha384(k_salt, 80, k_ikm, 80, k_prk)
+    assert_eq(k_eq(k_prk, 48, PRK2, 48), 1)
+    for i in 0..88 { k_okm[i] = 0xee }
+    hkdf_expand_sha384(k_prk, k_info, 80, k_okm[0:82], 82)
+    assert_eq(k_eq(k_okm, 88, OKM2, 82), 1)
+    // Nothing was written past L.
+    assert_eq(k_okm[82], 0xee)
+}
+
+test "a one-bit change in the key changes the whole HMAC-SHA384" {
+    k_fill(k_key, 136, 0x0b, 20)
+    k_fill(k_msg, 320, 0x42, 16)
+    hmac_sha384(k_key[0:20], 20, k_msg[0:16], 16, k_mac)
+    let first: u8[48]
+    for i in 0..48 { first[i] = k_mac[i] }
+    k_key[0] = k_key[0] ^ 1
+    hmac_sha384(k_key[0:20], 20, k_msg[0:16], 16, k_mac)
+    let mut diff = 0
+    for i in 0..48 { diff = diff | (first[i] ^ k_mac[i]) }
+    assert(diff != 0)
+}

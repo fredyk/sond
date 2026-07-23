@@ -1,0 +1,55 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+fn main() -> i64 {
+    // SSH Binary Packet Protocol framing (RFC 4253 §6)
+    // For payload "hello" (5 bytes), block size 8:
+    //   packet_length = 1 (padding_length byte) + payload_len + padding
+    //   packet_length must be a multiple of 8, and padding >= 4
+    //   1 + 5 = 6, so padding = 10 (padding = 2 would be below 4)
+    //   packet_length = 6 + 10 = 16
+    //   total = 4 + packet_length = 20
+
+    let mut a: i64[20]
+    let mut outbuf: i64[256]
+
+    let payload_len = 5
+    let padding_length = 1
+    let block = 8
+
+    // Compute padding: (padding_length + payload_len + padding) % block == 0, padding >= 4
+    let base = padding_length + payload_len
+    // find smallest padding >= 4 such that (base + padding) % block == 0
+    let mut padding = 4
+    for (base + padding) % block != 0 {
+        padding = padding + 1
+    }
+
+    let packet_length = base + padding
+    let total = 4 + packet_length
+
+    // packet_length in big-endian (4 bytes)
+    let mut p = packet_length
+    // be32: most significant byte first
+    let b0 = (p >> 24) & 0xFF
+    let b1 = (p >> 16) & 0xFF
+    let b2 = (p >> 8) & 0xFF
+    let b3 = p & 0xFF
+
+    // Verify by reading the be32 bytes back
+
+    // Build the packet: [be32 packet_length][padding_length][payload][zero padding]
+    // For verification, read back packet_length from the be32-encoded bytes
+    let mut be_val = 0
+    be_val = b0 << 24 | b1 << 16 | b2 << 8 | b3
+
+    // Print: packet_length total padding_length
+    print_int(be_val)
+    print(" ")
+    print_int(total)
+    print(" ")
+    print_int(padding)
+    print("")
+
+    0
+}

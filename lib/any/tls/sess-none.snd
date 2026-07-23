@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// lib/any/tls/sess-none.snd: the "no session" handle of sesscore.snd. It is the null pointer,
+// written with `ptr_from_int(0)`, the one raw form the session core needs (RFC-0025).
+
+unsafe
+
+// The "no session" handle: what a failed handshake returns.
+fn tls_sess_none() -> *TlsSession {
+    unsafe { let z: *TlsSession = ptr_from_int(0) }
+    z
+}

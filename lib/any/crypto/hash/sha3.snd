@@ -1,0 +1,317 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// lib/any/crypto/hash/sha3.snd: SHA-3 and SHAKE (FIPS 202).
+// Keccak-f[1600] permutation + sponge construction.
+//
+// Public API (byte slices; each returns the bytes written, or -1 when a length does not fit):
+//   sha3_256_hash(msg, msg_len, out)                 32 bytes to out
+//   sha3_512_hash(msg, msg_len, out)                 64 bytes to out
+//   shake128(msg, msg_len, out, out_len)
+//   shake256(msg, msg_len, out, out_len)
+//   keccak_sponge(rate, domain, msg, moff, mlen, out, ooff, olen)
+//     the general form: reads msg[moff..moff+mlen), writes out[ooff..ooff+olen)
+
+// ---------------------------------------------------------------------------
+// Keccak-f[1600] round constants (RC[24])
+// ---------------------------------------------------------------------------
+
+let keccak_RC: i64[24] = {
+    0x0000000000000001, 0x0000000000008082, 0x800000000000808A, 0x8000000080008000,
+    0x000000000000808B, 0x0000000080000001, 0x8000000080008081, 0x8000000000008009,
+    0x000000000000008A, 0x0000000000000088, 0x0000000080008009, 0x000000008000000A,
+    0x000000008000808B, 0x800000000000008B, 0x8000000000008089, 0x8000000000008003,
+    0x8000000000008002, 0x8000000000000080, 0x000000000000800A, 0x800000008000000A,
+    0x8000000080008081, 0x8000000000008080, 0x0000000080000001, 0x8000000080008008
+}
+
+// ---------------------------------------------------------------------------
+// Keccak-f[1600] permutation
+// ---------------------------------------------------------------------------
+
+fn keccak_f(st: i64[25]) {
+    // State is 25 × u64 at `st` (C-order: index = x + 5*y).
+    // rho offsets per (x,y) in C-order:
+    //   (0,0)=0   (1,0)=36  (2,0)=3   (3,0)=41  (4,0)=18
+    //   (0,1)=1   (1,1)=44  (2,1)=10  (3,1)=45  (4,1)=2
+    //   (0,2)=62  (1,2)=6   (2,2)=43  (3,2)=15  (4,2)=61
+    //   (0,3)=28  (1,3)=55  (2,3)=25  (3,3)=21  (4,3)=56
+    //   (0,4)=63  (1,4)=9   (2,4)=47  (3,4)=32  (4,4)=50
+    //
+    // Combined rho+pi mapping (computed from pi(x,y)=(y, 2x+3y mod 5)):
+    // new[i'] = rotl(old[i], rho[i]) where i' = y + 5*((2*x+3*y) mod 5)
+    // and i = x + 5*y.
+
+    // Copy state into local variables.
+    let mut s0  = st[0];  let mut s1  = st[1]
+    let mut s2  = st[2];  let mut s3  = st[3]
+    let mut s4  = st[4];  let mut s5  = st[5]
+    let mut s6  = st[6];  let mut s7  = st[7]
+    let mut s8  = st[8];  let mut s9  = st[9]
+    let mut s10 = st[10]; let mut s11 = st[11]
+    let mut s12 = st[12]; let mut s13 = st[13]
+    let mut s14 = st[14]; let mut s15 = st[15]
+    let mut s16 = st[16]; let mut s17 = st[17]
+    let mut s18 = st[18]; let mut s19 = st[19]
+    let mut s20 = st[20]; let mut s21 = st[21]
+    let mut s22 = st[22]; let mut s23 = st[23]
+    let mut s24 = st[24]
+
+    let mut round: i64 = 0
+
+    for round < 24 {
+        // --- theta ---
+        let mut c0 = s0  ^ s5  ^ s10 ^ s15 ^ s20
+        let mut c1 = s1  ^ s6  ^ s11 ^ s16 ^ s21
+        let mut c2 = s2  ^ s7  ^ s12 ^ s17 ^ s22
+        let mut c3 = s3  ^ s8  ^ s13 ^ s18 ^ s23
+        let mut c4 = s4  ^ s9  ^ s14 ^ s19 ^ s24
+
+        let mut d0 = c4 ^ (c1 << 1 | c1 >>> 63)
+        let mut d1 = c0 ^ (c2 << 1 | c2 >>> 63)
+        let mut d2 = c1 ^ (c3 << 1 | c3 >>> 63)
+        let mut d3 = c2 ^ (c4 << 1 | c4 >>> 63)
+        let mut d4 = c3 ^ (c0 << 1 | c0 >>> 63)
+
+        // Every lane in column x is XORed with D[x]; x = i mod 5 for lane i.
+        s0 = s0 ^ d0
+        s1 = s1 ^ d1
+        s2 = s2 ^ d2
+        s3 = s3 ^ d3
+        s4 = s4 ^ d4
+        s5 = s5 ^ d0
+        s6 = s6 ^ d1
+        s7 = s7 ^ d2
+        s8 = s8 ^ d3
+        s9 = s9 ^ d4
+        s10 = s10 ^ d0
+        s11 = s11 ^ d1
+        s12 = s12 ^ d2
+        s13 = s13 ^ d3
+        s14 = s14 ^ d4
+        s15 = s15 ^ d0
+        s16 = s16 ^ d1
+        s17 = s17 ^ d2
+        s18 = s18 ^ d3
+        s19 = s19 ^ d4
+        s20 = s20 ^ d0
+        s21 = s21 ^ d1
+        s22 = s22 ^ d2
+        s23 = s23 ^ d3
+        s24 = s24 ^ d4
+
+        // --- rho + pi (combined) ---
+        let t0  = s0;  let t1  = s1;  let t2  = s2
+        let t3  = s3;  let t4  = s4
+        let t5  = s5;  let t6  = s6;  let t7  = s7
+        let t8  = s8;  let t9  = s9
+        let t10 = s10; let t11 = s11; let t12 = s12
+        let t13 = s13; let t14 = s14
+        let t15 = s15; let t16 = s16; let t17 = s17
+        let t18 = s18; let t19 = s19
+        let t20 = s20; let t21 = s21; let t22 = s22
+        let t23 = s23; let t24 = s24
+
+        // rho is a LEFT rotation by the lane offset (not a shift): rotl64(t, n) =
+        // (t << n) | (t >>> (64 - n)). Offset 0 is the identity.
+        s0  = t0
+        s1  = (t6 << 44) | (t6 >>> 20)
+        s2  = (t12 << 43) | (t12 >>> 21)
+        s3  = (t18 << 21) | (t18 >>> 43)
+        s4  = (t24 << 14) | (t24 >>> 50)
+        s5  = (t3 << 28) | (t3 >>> 36)
+        s6  = (t9 << 20) | (t9 >>> 44)
+        s7  = (t10 << 3) | (t10 >>> 61)
+        s8  = (t16 << 45) | (t16 >>> 19)
+        s9  = (t22 << 61) | (t22 >>> 3)
+        s10 = (t1 << 1) | (t1 >>> 63)
+        s11 = (t7 << 6) | (t7 >>> 58)
+        s12 = (t13 << 25) | (t13 >>> 39)
+        s13 = (t19 << 8) | (t19 >>> 56)
+        s14 = (t20 << 18) | (t20 >>> 46)
+        s15 = (t4 << 27) | (t4 >>> 37)
+        s16 = (t5 << 36) | (t5 >>> 28)
+        s17 = (t11 << 10) | (t11 >>> 54)
+        s18 = (t17 << 15) | (t17 >>> 49)
+        s19 = (t23 << 56) | (t23 >>> 8)
+        s20 = (t2 << 62) | (t2 >>> 2)
+        s21 = (t8 << 55) | (t8 >>> 9)
+        s22 = (t14 << 39) | (t14 >>> 25)
+        s23 = (t15 << 41) | (t15 >>> 23)
+        s24 = (t21 << 2) | (t21 >>> 62)
+
+        // --- chi ---
+        let t0  = s0  ^ ((~s1) & s2)
+        let t1  = s1  ^ ((~s2) & s3)
+        let t2  = s2  ^ ((~s3) & s4)
+        let t3  = s3  ^ ((~s4) & s0)
+        let t4  = s4  ^ ((~s0) & s1)
+        let t5  = s5  ^ ((~s6) & s7)
+        let t6  = s6  ^ ((~s7) & s8)
+        let t7  = s7  ^ ((~s8) & s9)
+        let t8  = s8  ^ ((~s9) & s5)
+        let t9  = s9  ^ ((~s5) & s6)
+        let t10 = s10 ^ ((~s11) & s12)
+        let t11 = s11 ^ ((~s12) & s13)
+        let t12 = s12 ^ ((~s13) & s14)
+        let t13 = s13 ^ ((~s14) & s10)
+        let t14 = s14 ^ ((~s10) & s11)
+        let t15 = s15 ^ ((~s16) & s17)
+        let t16 = s16 ^ ((~s17) & s18)
+        let t17 = s17 ^ ((~s18) & s19)
+        let t18 = s18 ^ ((~s19) & s15)
+        let t19 = s19 ^ ((~s15) & s16)
+        let t20 = s20 ^ ((~s21) & s22)
+        let t21 = s21 ^ ((~s22) & s23)
+        let t22 = s22 ^ ((~s23) & s24)
+        let t23 = s23 ^ ((~s24) & s20)
+        let t24 = s24 ^ ((~s20) & s21)
+        s0  = t0;  s1  = t1;  s2  = t2;  s3  = t3;  s4  = t4
+        s5  = t5;  s6  = t6;  s7  = t7;  s8  = t8;  s9  = t9
+        s10 = t10; s11 = t11; s12 = t12; s13 = t13; s14 = t14
+        s15 = t15; s16 = t16; s17 = t17; s18 = t18; s19 = t19
+        s20 = t20; s21 = t21; s22 = t22; s23 = t23; s24 = t24
+
+        // --- iota ---
+        s0 = s0 ^ keccak_RC[round]
+
+        round = round + 1
+    }
+
+    // Write state back to main memory.
+    st[0] = s0
+    st[1] = s1
+    st[2] = s2
+    st[3] = s3
+    st[4] = s4
+    st[5] = s5
+    st[6] = s6
+    st[7] = s7
+    st[8] = s8
+    st[9] = s9
+    st[10] = s10
+    st[11] = s11
+    st[12] = s12
+    st[13] = s13
+    st[14] = s14
+    st[15] = s15
+    st[16] = s16
+    st[17] = s17
+    st[18] = s18
+    st[19] = s19
+    st[20] = s20
+    st[21] = s21
+    st[22] = s22
+    st[23] = s23
+    st[24] = s24
+}
+
+// ---------------------------------------------------------------------------
+// Keccak sponge helpers
+// ---------------------------------------------------------------------------
+
+// The byte at i of b, 0 outside it (callers check the range first; this keeps the read proven).
+fn sha3_byte(b: u8[], i: i64) -> i64 {
+    if i < 0 { return 0 }
+    if i >= b.len { return 0 }
+    b[i]
+}
+
+// Stores v at b[i] when i is inside b.
+
+// XOR the `n` bytes of `data` at `off` into the first `n` bytes of the state (little-endian
+// lane layout). This is the sponge's absorb of one rate-sized block.
+fn absorb_xor(st: i64[25], data: u8[], off: i64, n: i64) {
+    let mut i: i64 = 0
+    for i < n {
+        let lane = i / 8
+        let sh = (i % 8) * 8
+        if lane >= 0 && lane < 25 {
+            st[lane] = st[lane] ^ (sha3_byte(data, off + i) << sh)
+        }
+        i = i + 1
+    }
+}
+
+// Squeeze `out_len` bytes from the state into out[ooff..], permuting between rate-sized blocks.
+fn squeeze_keccak(st: i64[25], rate: i64, out: u8[], ooff: i64, out_len: i64) {
+    let mut out_pos: i64 = 0
+    let mut remaining = out_len
+    for {
+        if remaining <= 0 { break }
+        let to_copy = if remaining < rate { remaining } else { rate }
+        let mut i = 0
+        for i < to_copy {
+            let lane_idx = i / 8
+            let byte_in_lane = i % 8
+            if lane_idx >= 0 && lane_idx < 25 {
+                let sha3_put = fn(b: u8[], i: i64, v: i64) {
+                    if i >= 0 && i < b.len { b[i] = v & 0xFF }
+                }
+                sha3_put(out, ooff + out_pos, (st[lane_idx] >>> (byte_in_lane * 8)) & 0xFF)
+            }
+            i = i + 1
+            out_pos = out_pos + 1
+        }
+        remaining = remaining - to_copy
+        if remaining > 0 {
+            keccak_f(st)
+        }
+    }
+}
+
+// The full Keccak sponge: zero the state, absorb msg[moff..moff+mlen) block by block, apply the
+// pad10*1 padding with the domain separator (0x06 for SHA-3, 0x1F for SHAKE), then squeeze
+// `olen` bytes to out[ooff..]. Handles any message length, including 0 and multiples of the rate
+// (which get their own padding block). Returns olen, or -1 when a range is outside its slice or
+// the rate is not one of Keccak's (1..200 bytes).
+fn keccak_sponge(rate: i64, domain: i64, msg: u8[], moff: i64, mlen: i64, out: u8[], ooff: i64, olen: i64) -> i64 {
+    if rate <= 0 || rate > 200 { return 0 - 1 }
+    if moff < 0 || mlen < 0 || moff + mlen > msg.len { return 0 - 1 }
+    if ooff < 0 || olen < 0 || ooff + olen > out.len { return 0 - 1 }
+    let st: i64[25]
+    for i in 0..25 { st[i] = 0 }
+    let mut off = 0
+    for mlen - off >= rate {
+        absorb_xor(st, msg, moff + off, rate)
+        keccak_f(st)
+        off = off + rate
+    }
+    let rem = mlen - off
+    let blk: u8[200]
+    for j in 0..200 { blk[j] = 0 }
+    for j in 0..200 {
+        if j < rem { blk[j] = sha3_byte(msg, moff + off + j) }
+    }
+    if rem >= 0 && rem < 200 { blk[rem] = domain }
+    let last = rate - 1
+    if last >= 0 && last < 200 { blk[last] = blk[last] ^ 0x80 }
+    absorb_xor(st, blk, 0, rate)
+    keccak_f(st)
+    squeeze_keccak(st, rate, out, ooff, olen)
+    olen
+}
+
+// ---------------------------------------------------------------------------
+// Public API
+// ---------------------------------------------------------------------------
+
+// SHA3-256: rate 136 bytes (capacity 512 bits), domain 0x06, 32-byte digest.
+fn sha3_256_hash(msg: u8[], msg_len: i64, out: u8[]) -> i64 {
+    keccak_sponge(136, 0x06, msg, 0, msg_len, out, 0, 32)
+}
+
+// SHA3-512: rate 72 bytes (capacity 1024 bits), domain 0x06, 64-byte digest.
+fn sha3_512_hash(msg: u8[], msg_len: i64, out: u8[]) -> i64 {
+    keccak_sponge(72, 0x06, msg, 0, msg_len, out, 0, 64)
+}
+
+// SHAKE128: rate 168 bytes (capacity 256 bits), domain 0x1F, arbitrary-length output.
+fn shake128(msg: u8[], msg_len: i64, out: u8[], out_len: i64) -> i64 {
+    keccak_sponge(168, 0x1F, msg, 0, msg_len, out, 0, out_len)
+}
+
+// SHAKE256: rate 136 bytes (capacity 512 bits), domain 0x1F, arbitrary-length output.
+fn shake256(msg: u8[], msg_len: i64, out: u8[], out_len: i64) -> i64 {
+    keccak_sponge(136, 0x1F, msg, 0, msg_len, out, 0, out_len)
+}

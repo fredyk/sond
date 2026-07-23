@@ -1,0 +1,80 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+// Self-test for the Poly1305 library: includes it and checks RFC 8439 2.5.2.
+
+include "any/crypto/mac/poly1305.snd"
+
+// The byte of `b` at `i`, or 0 outside it.
+fn b_at(b: u8[], i: i64) -> i64 {
+    if i < 0 || i >= b.len { return 0 }
+    b[i]
+}
+
+// Writes the byte `v` at `i` of `b`; outside it, nothing.
+fn b_put(b: u8[], i: i64, v: i64) {
+    if i >= 0 && i < b.len { b[i] = v }
+}
+
+fn main() -> i64 {
+    let key: u8[256]
+    b_put(key, 0, 0x85); b_put(key, 1, 0xd6); b_put(key, 2, 0xbe); b_put(key, 3, 0x78)
+    b_put(key, 4, 0x57); b_put(key, 5, 0x55); b_put(key, 6, 0x6d); b_put(key, 7, 0x33)
+    b_put(key, 8, 0x7f); b_put(key, 9, 0x44); b_put(key, 10, 0x52); b_put(key, 11, 0xfe)
+    b_put(key, 12, 0x42); b_put(key, 13, 0xd5); b_put(key, 14, 0x06); b_put(key, 15, 0xa8)
+    b_put(key, 16, 0x01); b_put(key, 17, 0x03); b_put(key, 18, 0x80); b_put(key, 19, 0x8a)
+    b_put(key, 20, 0xfb); b_put(key, 21, 0x0d); b_put(key, 22, 0xb2); b_put(key, 23, 0xfd)
+    b_put(key, 24, 0x4a); b_put(key, 25, 0xbf); b_put(key, 26, 0xf6); b_put(key, 27, 0xaf)
+    b_put(key, 28, 0x41); b_put(key, 29, 0x49); b_put(key, 30, 0xf5); b_put(key, 31, 0x1b)
+
+    let msg: u8[272]
+    b_put(msg, 0, 0x43); b_put(msg, 1, 0x72); b_put(msg, 2, 0x79); b_put(msg, 3, 0x70)
+    b_put(msg, 4, 0x74); b_put(msg, 5, 0x6f); b_put(msg, 6, 0x67); b_put(msg, 7, 0x72)
+    b_put(msg, 8, 0x61); b_put(msg, 9, 0x70); b_put(msg, 10, 0x68); b_put(msg, 11, 0x69)
+    b_put(msg, 12, 0x63); b_put(msg, 13, 0x20); b_put(msg, 14, 0x46); b_put(msg, 15, 0x6f)
+    b_put(msg, 16, 0x72); b_put(msg, 17, 0x75); b_put(msg, 18, 0x6d); b_put(msg, 19, 0x20)
+    b_put(msg, 20, 0x52); b_put(msg, 21, 0x65); b_put(msg, 22, 0x73); b_put(msg, 23, 0x65)
+    b_put(msg, 24, 0x61); b_put(msg, 25, 0x72); b_put(msg, 26, 0x63); b_put(msg, 27, 0x68)
+    b_put(msg, 28, 0x20); b_put(msg, 29, 0x47); b_put(msg, 30, 0x72); b_put(msg, 31, 0x6f)
+    b_put(msg, 32, 0x75); b_put(msg, 33, 0x70)
+
+    let expected_tag: u8[128]
+    b_put(expected_tag, 0, 0xa8); b_put(expected_tag, 1, 0x06); b_put(expected_tag, 2, 0x1d); b_put(expected_tag, 3, 0xc1)
+    b_put(expected_tag, 4, 0x30); b_put(expected_tag, 5, 0x51); b_put(expected_tag, 6, 0x36); b_put(expected_tag, 7, 0xc6)
+    b_put(expected_tag, 8, 0xc2); b_put(expected_tag, 9, 0x2b); b_put(expected_tag, 10, 0x8b); b_put(expected_tag, 11, 0xaf)
+    b_put(expected_tag, 12, 0x0c); b_put(expected_tag, 13, 0x01); b_put(expected_tag, 14, 0x27); b_put(expected_tag, 15, 0xa9)
+
+    let tag: u8[128]
+    poly1305_mac(msg, 34, key, tag)
+
+    // Print computed tag hex
+    let mut pass = true
+    let mut ti = 0
+    for ti < 16 {
+        let mut v = b_at(tag, ti)
+        // Print as 2-digit hex
+        let mut hi = v >> 4
+        let mut lo = v & 0x0F
+        // Convert to ASCII
+        let mut c_hi = if hi < 10 { hi + 48 } else { hi - 10 + 97 }
+        let mut c_lo = if lo < 10 { lo + 48 } else { lo - 10 + 97 }
+        print_char(c_hi)
+        print_char(c_lo)
+        if ti < 15 {
+            print_char(58)  // ':'
+        }
+        // Compare against expected
+        if b_at(tag, ti) != b_at(expected_tag, ti) {
+            pass = false
+        }
+        ti = ti + 1
+    }
+
+    if pass {
+        print(" PASS")
+    } else {
+        print(" FAIL")
+    }
+    print("")
+
+    if pass { 0 } else { 1 }
+}

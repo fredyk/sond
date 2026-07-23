@@ -1,0 +1,1073 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// lib/any/tls/testserver.snd: the SERVER side of one TLS 1.3 exchange, for driving the client
+// under test over a loopback socket. It speaks the real protocol (X25519 key share,
+// ServerHello, an EncryptedExtensions/Certificate/CertificateVerify(P-256)/Finished flight
+// under the handshake keys, then application records under the application keys), so a client
+// that completes a handshake against it completed a handshake.
+//
+// It lives here, beside the client it exercises, because it used to live inside
+// `https_test.snd` while `session_test.snd` needed exactly the same thing: the handshake half
+// of `tls_connect_fd` cannot be reached from a pipe, and the alternative to sharing this was a
+// second copy of two hundred lines that would drift from the first one silently. A copy of a
+// test server is worse than no test server: the day the protocol changes, one of them keeps
+// passing.
+//
+// The private key below is a throwaway for the self-signed "sond.test" leaf and exists only so
+// the two sides of a test can agree; it authenticates nothing outside a test run.
+
+include "any/tls/session.snd"
+include "any/tls/clienthello.snd"
+include "any/crypto/ec/ecdsa-sign.snd"
+
+// A self-signed P-256 leaf for "sond.test" (subjectAltName DNS:sond.test, CA:TRUE), valid
+// 2026-07-23 .. 2036-07-20. The server presents it and signs CertificateVerify with its key;
+// a client validates the chain [leaf] against a trust store holding this same certificate
+// (a self-signed leaf is its own trust anchor). TLSSRV_D_HEX is the matching private scalar.
+let TLSSRV_CERT_HEX: string = "3082019330820139a0030201020214361126c26701f69aca794b5e7ef3582e46f0813c300a06082a8648ce3d04030230143112301006035504030c09736f6e642e74657374301e170d3236303732333233353435305a170d3336303732303233353435305a30143112301006035504030c09736f6e642e746573743059301306072a8648ce3d020106082a8648ce3d03010703420004e4b32b719da529034b2274d5a4566a1a4e16e3065dc3dafb0880922e839e9b4a2b1bcb5dd819ee65e58dba49bfc4c4aa459d7fdc49200e0d406bd34e03bdae22a3693067301d0603551d0e0416041432874bad22703f964e5b2af2e2ca5eedb57af070301f0603551d2304183016801432874bad22703f964e5b2af2e2ca5eedb57af07030140603551d11040d300b8209736f6e642e74657374300f0603551d130101ff040530030101ff300a06082a8648ce3d0403020348003045022100bc84e54f9e04ab97472dd552d52cbed27c09bc53933d4c18c62621e6fa8af2e202201907f420dc89fa80a7ce8d1329ee1f933aadc7a076eb087d905e35e00aa800b1"
+let TLSSRV_D_HEX: string = "c57841cdb48148966bf65648b7fb7585e603b7b1e416b5dfee4b53fc1a8d502d"
+let mut tlssrv_cert_buf: u8[4096]
+let mut tlssrv_d: u8[256]
+let mut tlssrv_k: u8[256]
+let mut tlssrv_sh: u8[4096]
+let mut tlssrv_tr: u8[160000]
+let mut tlssrv_flight: u8[32768]
+let mut tlssrv_scratch: u8[32768]
+let mut tlssrv_sealed: u8[32768]
+let TLSSRV_CV_OMIT = 1
+let TLSSRV_CV_FLIP = 2          // one bit of the signature altered
+let TLSSRV_CV_SCHEME = 3        // labelled ecdsa_secp384r1_sha384, which the client never offered
+let TLSSRV_CV_PKCS1 = 4         // labelled rsa_pkcs1_sha256: offered for certificates, barred here
+let TLSSRV_CV_LENGTH = 5        // the signature claims one byte less than the message carries
+let mut tlssrv_content: u8[2048]
+let mut tlssrv_cv_mode = 0      // how to spoil CertificateVerify: TLSSRV_CV_*, 0 to send it sound
+let mut tlssrv_group = 0x001d   // the group tlssrv_serve_http_suite answers with: x25519, or 0x11ec (X25519MLKEM768)
+
+fn tlssrv_hx(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    c - 55
+}
+fn tlssrv_hex_load(text: string, dst: u8[]) -> i64 {
+    let hex: u8[] = tls_text(text)
+    let mut i = 0
+    for i >= 0 && i * 2 < hex.len {
+        tls_set(dst, i, tlssrv_hx(tls_byte(hex, i * 2)) * 16 + tlssrv_hx(tls_byte(hex, i * 2 + 1)))
+        i = i + 1
+    }
+    i
+}
+fn tlssrv_u24(buf: u8[], at: i64, v: i64) {
+    tls_set(buf, at, (v >> 16) & 0xff)
+    tls_set(buf, at + 1, (v >> 8) & 0xff)
+    tls_set(buf, at + 2, v & 0xff)
+}
+fn tlssrv_app(dst: u8[], o: i64, src: u8[], n: i64) -> i64 {
+    tls_copy(dst, o, src, 0, n)
+    o + n
+}
+// DER-encodes the 32-byte big-endian integer `val` at dst[at..]; returns the bytes written.
+fn tlssrv_der_int(dst: u8[], at: i64, val: u8[]) -> i64 {
+    let mut start = 0
+    for start < 31 { if tls_byte(val, start) != 0 { break } start = start + 1 }
+    let clen = 32 - start
+    let mut needpad = 0
+    if (tls_byte(val, start) & 0x80) != 0 { needpad = 1 }
+    tls_set(dst, at, 2)
+    tls_set(dst, at + 1, clen + needpad)
+    let mut o = 2
+    if needpad == 1 { tls_set(dst, at + o, 0); o = o + 1 }
+    let mut i = 0
+    for i < clen { tls_set(dst, at + o, tls_byte(val, start + i)); o = o + 1; i = i + 1 }
+    o
+}
+// Spoils the CertificateVerify at flight[cvstart..fl) as `mode` says; returns the new flight length.
+fn tlssrv_spoil_cv(flight: u8[], cvstart: i64, fl: i64, mode: i64) -> i64 {
+    let body = cvstart + 4
+    if mode == TLSSRV_CV_OMIT { return cvstart }
+    if mode == TLSSRV_CV_FLIP { tls_set(flight, fl - 1, tls_byte(flight, fl - 1) ^ 1) }
+    if mode == TLSSRV_CV_SCHEME { hs_put_u16(flight, body, 0x0503) }
+    if mode == TLSSRV_CV_PKCS1 { hs_put_u16(flight, body, 0x0401) }
+    if mode == TLSSRV_CV_LENGTH { hs_put_u16(flight, body + 2, fl - cvstart - 9) }
+    fl
+}
+fn tlssrv_build_sh(random: u8[], spub: u8[], dst: u8[]) -> i64 {
+    tlssrv_build_sh_suite(random, spub, dst, 0x1303)
+}
+
+// Same ServerHello, with the cipher suite open: a test server that answers AES-128-GCM
+// drives the client's suite negotiation end to end.
+fn tlssrv_build_sh_suite(random: u8[], spub: u8[], dst: u8[], suite: i64) -> i64 {
+    tlssrv_build_sh_kx(random, 0x001d, spub, 32, dst, suite)
+}
+
+// Same ServerHello, with the key share open: `group` and its `sharelen`-byte share.
+fn tlssrv_build_sh_kx(random: u8[], group: i64, share: u8[], sharelen: i64, dst: u8[], suite: i64) -> i64 {
+    tls_set(dst, 0, 2)
+    let body = 4
+    let mut o = 0
+    hs_put_u16(dst, body + o, 0x0303)
+    o = o + 2
+    let mut i = 0
+    for i < 32 { tls_set(dst, body + o + i, tls_byte(random, i)); i = i + 1 }
+    o = o + 32
+    tls_set(dst, body + o, 0)
+    o = o + 1
+    hs_put_u16(dst, body + o, suite)
+    o = o + 2
+    tls_set(dst, body + o, 0)
+    o = o + 1
+    let extlen_at = o
+    o = o + 2
+    let ext_start = o
+    hs_put_u16(dst, body + o, 43)
+    o = o + 2
+    hs_put_u16(dst, body + o, 2)
+    o = o + 2
+    hs_put_u16(dst, body + o, 0x0304)
+    o = o + 2
+    hs_put_u16(dst, body + o, 51)
+    o = o + 2
+    hs_put_u16(dst, body + o, 4 + sharelen)
+    o = o + 2
+    hs_put_u16(dst, body + o, group)
+    o = o + 2
+    hs_put_u16(dst, body + o, sharelen)
+    o = o + 2
+    i = 0
+    for i < sharelen { tls_set(dst, body + o + i, tls_byte(share, i)); i = i + 1 }
+    o = o + sharelen
+    hs_put_u16(dst, body + extlen_at, o - ext_start)
+    hs_put_u24(dst, 1, o)
+    4 + o
+}
+
+// A HelloRetryRequest (RFC 8446 4.1.4): the ServerHello shape with the magic random, no key
+// bytes, and a key_share extension naming the ONE group the server wants a share for. The
+// client under test must recognize it, and answer with a ClientHello that carries only that
+// group's share.
+let TLSSRV_HRR_RANDOM_HEX: string = "cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c"
+let mut tlssrv_hrr_random: u8[256]
+
+fn tlssrv_build_sh_hrr(srand: u8[], group: i64, dst: u8[]) -> i64 {
+    // The magic random IS the whole random; `srand` is ignored but kept in the signature so
+    // an HRR and a plain ServerHello build the same way.
+    tls_set(dst, 0, 2)
+    let body = 4
+    let mut o = 0
+    hs_put_u16(dst, body + o, 0x0303)
+    o = o + 2
+    let mut i = 0
+    for i < 32 { tls_set(dst, body + o + i, tls_byte(tlssrv_hrr_random, i)); i = i + 1 }
+    o = o + 32
+    tls_set(dst, body + o, 0)
+    o = o + 1
+    hs_put_u16(dst, body + o, 0x1303)
+    o = o + 2
+    tls_set(dst, body + o, 0)
+    o = o + 1
+    let extlen_at = o
+    o = o + 2
+    let ext_start = o
+    hs_put_u16(dst, body + o, 43)
+    o = o + 2
+    hs_put_u16(dst, body + o, 2)
+    o = o + 2
+    hs_put_u16(dst, body + o, 0x0304)
+    o = o + 2
+    hs_put_u16(dst, body + o, 51)
+    o = o + 2
+    hs_put_u16(dst, body + o, 2)
+    o = o + 2               // one entry, group only, NO key bytes
+    hs_put_u16(dst, body + o, group)
+    o = o + 2
+    hs_put_u16(dst, body + extlen_at, o - ext_start)
+    hs_put_u24(dst, 1, o)
+    4 + o
+}
+
+// The whole server side of one TLS 1.3 exchange on `afd`: ServerHello, the signed flight
+// (EncryptedExtensions / Certificate / CertificateVerify / Finished), then it reads the client
+// Finished and GET and serves the HTTP response `resp` (`resplen` bytes). When `split` falls
+// inside that response it goes out as TWO application records, so a client can be driven with a
+// body that arrives in pieces. Guards every client read so it exits cleanly if the client aborts
+// (e.g. after rejecting the certificate chain) rather than writing to a dead socket. Meant to run
+// in a forked child, with the client under test in the parent.
+fn tlssrv_serve_http(afd: i64, certlen: i64, resp: u8[], resplen: i64, split: i64) {
+    tlssrv_serve_http_suite(afd, certlen, resp, resplen, split, 0x1303)
+}
+
+// The same server, with the cipher suite the SERVER picks: driving the client's suite
+// negotiation with AES-128-GCM needs a server that answers with it.
+fn tlssrv_serve_http_suite(afd: i64, certlen: i64, resp: u8[], resplen: i64, split: i64, suite: i64) {
+    let mut crec: u8[4096]
+    let crl = tls_read_record(fd_from_int(afd), crec, 2048)
+    let crecw: u8[] = crec
+    if crl <= 5 || crl > crecw.len { return }
+    let cmsg: u8[] = crecw[5:crl]
+    let cmsglen = crl - 5
+    // the client's key share for the group this server answers with, wherever the
+    // ClientHello builder put it today: no share for it, no answer
+    let mut srnd: u8[64]
+    tls_random(srnd, 64)
+    let mut cshare: u8[1216]
+    let cslen = tls_ch_key_share(crec, crl, tlssrv_group, cshare, 1216)
+    let mut sshare: u8[1216]
+    let mut shared: u8[256]
+    // no share (cslen 0 or -1) is a length no group takes: refused like a bad one
+    let sslen = tls_kx_server(tlssrv_group, srnd, cshare, cslen, sshare, shared)
+    if sslen < 0 { return }
+    let sharedlen = tls_kx_secret_len(tlssrv_group)
+    let mut srand: u8[256]
+    tls_random(srand, 32)
+    let shlen = tlssrv_build_sh_kx(srand, tlssrv_group, sshare, sslen, tlssrv_sh, suite)
+    let mut z = 0
+    tls_send_plain_handshake(fd_from_int(afd), tlssrv_sh, shlen, tlssrv_scratch)
+    z = 0
+    for z < cmsglen { tls_set(tlssrv_tr, z, tls_byte(cmsg, z)); z = z + 1 }
+    z = 0
+    for z < shlen { tls_set(tlssrv_tr, cmsglen + z, tls_byte(tlssrv_sh, z)); z = z + 1 }
+    let trlen = cmsglen + shlen
+    let hlen = tls_suite_hlen(suite)
+    let mut early: u8[64]
+    tls_early_secret_suite(suite, early, 0, early)
+    let mut hs: u8[64]
+    tls_derive_handshake_secret_suite(suite, early, shared, sharedlen, hs)
+    let mut s_hs: u8[64]
+    tls_server_hs_traffic_suite(suite, hs, tlssrv_tr, trlen, s_hs)
+    let mut skey: u8[32]
+    let mut siv: u8[16]
+    tls_traffic_key_iv_suite(suite, s_hs, skey, siv)
+
+    // build the flight: EE
+    let mut fl = 0
+    tls_set(tlssrv_flight, 0, 8)
+    tls_set(tlssrv_flight, 1, 0)
+    tls_set(tlssrv_flight, 2, 0)
+    tls_set(tlssrv_flight, 3, 2)
+    tls_set(tlssrv_flight, 4, 0)
+    tls_set(tlssrv_flight, 5, 0)
+    fl = 6
+    // Certificate
+    let cmstart = fl
+    tls_set(tlssrv_flight, fl, 11)
+    fl = fl + 4
+    let cbody = fl
+    tls_set(tlssrv_flight, fl, 0)
+    fl = fl + 1
+    tlssrv_u24(tlssrv_flight, fl, certlen + 5)
+    fl = fl + 3
+    tlssrv_u24(tlssrv_flight, fl, certlen)
+    fl = fl + 3
+    fl = tlssrv_app(tlssrv_flight, fl, tlssrv_cert_buf, certlen)
+    hs_put_u16(tlssrv_flight, fl, 0)
+    fl = fl + 2
+    tlssrv_u24(tlssrv_flight, cmstart + 1, fl - cbody)
+    // CertificateVerify: sign transcript-through-Certificate. The transcript hash is the
+    // suite's (48 bytes for 0x1302), but the signature scheme is ecdsa_secp256r1_sha256, so the
+    // signed CONTENT is hashed with SHA-256 before signing.
+    z = 0
+    for z < fl { tls_set(tlssrv_tr, trlen + z, tls_byte(tlssrv_flight, z)); z = z + 1 }
+    let mut th: u8[64]
+    tls_suite_hash(suite, tlssrv_tr, trlen + fl, th)
+    z = 0
+    for z < 64 { tls_set(tlssrv_content, z, 0x20); z = z + 1 }
+    let lbl_text: string = "TLS 1.3, server CertificateVerify"
+    let lbl = tls_text(lbl_text)
+    z = 0
+    for z < 33 { tls_set(tlssrv_content, 64 + z, tls_byte(lbl, z)); z = z + 1 }
+    tls_set(tlssrv_content, 97, 0)
+    z = 0
+    for z < hlen { tls_set(tlssrv_content, 98 + z, tls_byte(th, z)); z = z + 1 }
+    let mut ce: u8[256]
+    sha256_hash(tlssrv_content, 98 + hlen, ce)
+    let mut sr: u8[256]
+    let mut ss: u8[256]
+    ecdsa_sign(tlssrv_d, ce, tlssrv_k, sr, ss)
+    let mut der: u8[640]
+    let n1 = tlssrv_der_int(der, 2, sr)
+    let n2 = tlssrv_der_int(der, 2 + n1, ss)
+    tls_set(der, 0, 0x30)
+    tls_set(der, 1, n1 + n2)
+    let derlen = 2 + n1 + n2
+    let cvstart = fl
+    tls_set(tlssrv_flight, fl, 15)
+    fl = fl + 4
+    let cvbody = fl
+    hs_put_u16(tlssrv_flight, fl, 0x0403)
+    fl = fl + 2
+    hs_put_u16(tlssrv_flight, fl, derlen)
+    fl = fl + 2
+    fl = tlssrv_app(tlssrv_flight, fl, der, derlen)
+    tlssrv_u24(tlssrv_flight, cvstart + 1, fl - cvbody)
+    fl = tlssrv_spoil_cv(tlssrv_flight, cvstart, fl, tlssrv_cv_mode)
+    // server Finished: HMAC(finished_key, transcript-through-CertVerify), under the suite's hash
+    z = 0
+    for z < fl { tls_set(tlssrv_tr, trlen + z, tls_byte(tlssrv_flight, z)); z = z + 1 }
+    let mut thcv: u8[64]
+    tls_suite_hash(suite, tlssrv_tr, trlen + fl, thcv)
+    let mut empty: u8[8]
+    let mut sfk: u8[64]
+    let __lit0: string = "finished"
+    hkdf_expand_label_suite(suite, s_hs, tls_text(__lit0), 8, empty, 0, sfk, hlen)
+    let mut sfin: u8[64]
+    tls_suite_hmac(suite, sfk, hlen, thcv, hlen, sfin)
+    tls_set(tlssrv_flight, fl, 20)
+    tls_set(tlssrv_flight, fl + 1, 0)
+    tls_set(tlssrv_flight, fl + 2, 0)
+    tls_set(tlssrv_flight, fl + 3, hlen)
+    fl = fl + 4
+    fl = tlssrv_app(tlssrv_flight, fl, sfin, hlen)
+    // seal + send the whole flight
+    let sl = tls_seal_suite(suite, skey, siv, 0, 22, tlssrv_flight, fl, tlssrv_sealed)
+    unix_send_all(fd_from_int(afd), tlssrv_sealed, sl)
+    // app keys: transcript = CH || SH || flight (through server Finished)
+    z = 0
+    for z < fl { tls_set(tlssrv_tr, trlen + z, tls_byte(tlssrv_flight, z)); z = z + 1 }
+    let mut master: u8[64]
+    tls_derive_master_secret_suite(suite, hs, master)
+    let mut s_ap: u8[64]
+    let __lit1: string = "s ap traffic"
+    derive_secret_suite(suite, master, tls_text(__lit1), 12, tlssrv_tr, trlen + fl, s_ap)
+    let mut c_ap: u8[64]
+    let __lit2: string = "c ap traffic"
+    derive_secret_suite(suite, master, tls_text(__lit2), 12, tlssrv_tr, trlen + fl, c_ap)
+    let mut sakey: u8[32]
+    let mut saiv: u8[16]
+    tls_traffic_key_iv_suite(suite, s_ap, sakey, saiv)
+    let mut cakey: u8[32]
+    let mut caiv: u8[16]
+    tls_traffic_key_iv_suite(suite, c_ap, cakey, caiv)
+    // The client's handshake key, to open and CHECK its Finished. A test server that only reads
+    // the client Finished and throws it away tests nothing: the one message the client alone
+    // produces would never be verified by anything, here or on the wire, and that is exactly how
+    // a broken Finished reaches production looking green.
+    let mut c_hs2: u8[64]
+    let __lit3: string = "c hs traffic"
+    derive_secret_suite(suite, hs, tls_text(__lit3), 12, tlssrv_tr, trlen, c_hs2)
+    let mut chkey: u8[32]
+    let mut chiv: u8[16]
+    tls_traffic_key_iv_suite(suite, c_hs2, chkey, chiv)
+
+    // read client's CCS, Finished, GET; bail if the client aborted (rejected our certificate)
+    let mut rb: u8[4096]
+    let mut rr = tls_read_record(fd_from_int(afd), rb, 2048)
+    if rr <= 0 { return }
+    if tls_byte(rb, 0) == 20 { rr = tls_read_record(fd_from_int(afd), rb, 2048) }   // skip CCS -> client Finished
+    if rr <= 0 { return }
+
+    // Verify it, the way a real server does: HMAC of the transcript through OUR Finished, under
+    // a key derived from the client handshake traffic secret. A mismatch means we hang up
+    // without serving, which is what the real servers did.
+    let mut cfdec: u8[2048]
+    let cm = tls_open_suite(suite, chkey, chiv, 0, rb, rr, cfdec)
+    let mut cfk2: u8[64]
+    let __lit4: string = "finished"
+    hkdf_expand_label_suite(suite, c_hs2, tls_text(__lit4), 8, empty, 0, cfk2, hlen)
+    let mut thc: u8[64]
+    tls_suite_hash(suite, tlssrv_tr, trlen + fl, thc)
+    let mut want: u8[64]
+    tls_suite_hmac(suite, cfk2, hlen, thc, hlen, want)
+    if cm < 0 || tls_byte(cfdec, 0) != 20 { return }                             // must be a Finished message
+    z = 0
+    for z < hlen {
+        if tls_byte(cfdec, 4 + z) != tls_byte(want, z) { return }
+        z = z + 1
+    }
+
+    rr = tls_read_record(fd_from_int(afd), rb, 2048)                          // client GET
+    if rr <= 0 { return }
+    let mut gdec: u8[4096]
+    tls_open_suite(suite, cakey, caiv, 0, rb, rr, gdec)
+    // serve the caller's HTTP response (application_data, server app seq 1, after a
+    // NewSessionTicket). `resp` is sealed straight from the caller's buffer, so the response
+    // length is whatever was passed and never a hand-counted constant: that mismatch already
+    // shipped once, sending "h" while the header promised "hi".
+    let mut nst: u8[48]
+    tls_set(nst, 0, 4)
+    tls_set(nst, 1, 0)
+    tls_set(nst, 2, 0)
+    tls_set(nst, 3, 2)
+    tls_set(nst, 4, 0)
+    tls_set(nst, 5, 0)
+    let mut ns: u8[1024]
+    let nsl = tls_seal_suite(suite, sakey, saiv, 0, 22, nst, 6, ns)
+    unix_send_all(fd_from_int(afd), ns, nsl)
+    let hs2: u8[] = tlssrv_sealed
+    let mut seq = 1
+    if resplen > 0 {
+        if split > 0 && split < resplen {
+            let hsl = tls_seal_suite(suite, sakey, saiv, seq, 23, resp, split, hs2)
+            unix_send_all(fd_from_int(afd), hs2, hsl)
+            seq = seq + 1
+            let hs3: u8[] = tlssrv_scratch
+            if split < 0 || split > resplen || resplen > resp.len { return }
+            let tail: u8[] = resp[split:resplen]
+            let hsl2 = tls_seal_suite(suite, sakey, saiv, seq, 23, tail, resplen - split, hs3)
+            unix_send_all(fd_from_int(afd), hs3, hsl2)
+            seq = seq + 1
+        } else {
+            let hsl = tls_seal_suite(suite, sakey, saiv, seq, 23, resp, resplen, hs2)
+            unix_send_all(fd_from_int(afd), hs2, hsl)
+            seq = seq + 1
+        }
+    }
+    // a close_notify alert (inner type 21) at the next server sequence, as a real server sends
+    let mut alert: u8[16]
+    tls_set(alert, 0, 1)
+    tls_set(alert, 1, 0)         // warning, close_notify
+    let mut an: u8[512]
+    let anl = tls_seal_suite(suite, sakey, saiv, seq, 21, alert, 2, an)
+    unix_send_all(fd_from_int(afd), an, anl)
+}
+
+// Serve the default Content-Length response over `afd`. The entry point the existing suites call.
+fn tlssrv_serve(afd: i64, certlen: i64) {
+    let resp: string = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi"
+    let rb: u8[] = tls_text(resp)
+    tlssrv_serve_http(afd, certlen, rb, rb.len, 0)
+}
+
+// Load the certificate, its private scalar and the per-signature nonce into this module's
+// buffers, and return the certificate's length in bytes. Call it before `tlssrv_serve`, in the
+// PARENT: the child inherits the loaded buffers across the fork, and the parent needs the
+// certificate anyway to use it as its trust anchor.
+fn tlssrv_setup() -> i64 {
+    let n = tlssrv_hex_load(TLSSRV_CERT_HEX, tlssrv_cert_buf)
+    tlssrv_hex_load(TLSSRV_D_HEX, tlssrv_d)
+    tlssrv_hex_load(TLSSRV_HRR_RANDOM_HEX, tlssrv_hrr_random)
+    // A fixed ECDSA nonce, which is exactly what a real signer must never do: it hands out the
+    // private key to anyone with two signatures. It is here so a run is reproducible, and this
+    // key signs nothing that exists outside the test.
+    let mut i = 0
+    for i < 32 { tls_set(tlssrv_k, i, 0x33 + i); i = i + 1 }
+    n
+}
+
+// The loaded certificate, to be used as the single trust anchor of the client under test.
+fn tlssrv_cert() -> u8[] { tlssrv_cert_buf }
+
+// A TLS 1.2 ServerHello builder: legacy_version 0x0303 (the whole version answer), the
+// caller's random, empty session id, `suite`, null compression, and ONE extension: the
+// extended-master-secret echo (23, empty). No supported_versions: a 1.2-only server does
+// not send it, and its absence is how the client reads a 0x0303 answer.
+fn tlssrv12_build_sh(random: u8[], suite: i64, dst: u8[]) -> i64 {
+    tlssrv12_build_sh_ems(random, suite, dst, 1)
+}
+
+// The same ServerHello, with the extended-master-secret echo optional: a server that does
+// not send it drives the client's CLASSIC master secret path (RFC 5246 8.1).
+fn tlssrv12_build_sh_ems(random: u8[], suite: i64, dst: u8[], with_ems: i64) -> i64 {
+    tls_set(dst, 0, 2)
+    let body = 4
+    let mut o = 0
+    hs_put_u16(dst, body + o, 0x0303)
+    o = o + 2
+    let mut i = 0
+    for i < 32 { tls_set(dst, body + o + i, tls_byte(random, i)); i = i + 1 }
+    o = o + 32
+    tls_set(dst, body + o, 0)
+    o = o + 1
+    hs_put_u16(dst, body + o, suite)
+    o = o + 2
+    tls_set(dst, body + o, 0)
+    o = o + 1
+    if with_ems == 1 {
+        hs_put_u16(dst, body + o, 2)
+        o = o + 2                 // extensions length
+        hs_put_u16(dst, body + o, 23)
+        o = o + 2                // extended_master_secret
+        hs_put_u16(dst, body + o, 0)
+        o = o + 2                 // empty
+    } else {
+        hs_put_u16(dst, body + o, 0)
+        o = o + 2                 // no extensions at all
+    }
+    hs_put_u24(dst, 1, o)
+    4 + o
+}
+
+// Parses a TLS 1.2 ClientKeyExchange (RFC 5246 7.4.7, RFC 8422 5.4) in msg[0..n): type 16 |
+// uint24 body | ECPoint. The ECPoint is ONE length octet followed by an uncompressed
+// secp256r1 point (length octet 0x41, the point 04 || X || Y). Returns 1 and writes the
+// point's offset into tls_byte(dst, 0), or 0 for anything cut, mislabelled, or whose length octet does
+// not account for the whole body, exactly the malformed shape (0x00 0x41 || point) this
+// client used to send, when the loopback parsed its own convention and every real server
+// refused it.
+fn tlssrv12_cke_point(msg: u8[], n: i64, out: i64[1]) -> i64 {
+    if n < 5 { return 0 }
+    if tls_byte(msg, 0) != 16 { return 0 }
+    let mlen = tls_read_u24(msg, 1)
+    if 4 + mlen > n { return 0 }
+    if mlen < 1 { return 0 }
+    let plen = tls_byte(msg, 4)
+    if mlen != 1 + plen { return 0 }
+    if plen != 65 { return 0 }
+    if tls_byte(msg, 5) != 4 { return 0 }
+    out[0] = 5
+    1
+}
+
+// The server side of one TLS 1.2 exchange (RFC 5246 7.3) on `afd`: ServerHello (0x0303,
+// ECDHE-ECDSA ChaCha20-Poly1305, EMS), the 1.2 Certificate, a ServerKeyExchange for
+// secp256r1 signed with the leaf's key, ServerHelloDone; then it verifies the client's
+// key exchange, ChangeCipherSpec and Finished, seals its own Finished, and serves the HTTP
+// response `resp` (`resplen` bytes). Meant to run in a forked child, like tlssrv_serve_http.
+fn tlssrv12_serve_http(afd: i64, certlen: i64, resp: u8[], resplen: i64, split: i64) {
+    tlssrv12_serve_http_ems(afd, certlen, resp, resplen, split, 1)
+}
+
+// The same 1.2 server, with the extended-master-secret echo optional: without it the
+// client falls back to the classic master secret, and the server must derive the same one.
+fn tlssrv12_serve_http_ems(afd: i64, certlen: i64, resp: u8[], resplen: i64, split: i64, with_ems: i64) {
+    tlssrv12_serve_http_suite(afd, certlen, resp, resplen, split, with_ems, 0xCCA9)
+}
+
+// The suite-parameterized 1.2 server. `suite` picks the record layer (0xCCA9 ChaCha20-Poly1305
+// with SHA-256, 0xC030 ECDHE-RSA-AES256-GCM-SHA384 with SHA-384) and therefore the key block
+// layout, the PRF and the Finished hash, so the same scripted flight drives the client's
+// AES-256 path end to end instead of only its functions.
+fn tlssrv12_serve_http_suite(afd: i64, certlen: i64, resp: u8[], resplen: i64, split: i64, with_ems: i64, suite: i64) {
+    // read the ClientHello (the client already sent it), keep its message for the transcript
+    let mut crec: u8[4096]
+    let crl = tls_read_record(fd_from_int(afd), crec, 2048)
+    let crecw: u8[] = crec
+    if crl <= 5 || crl > crecw.len { return }
+    let cmsg: u8[] = crecw[5:crl]
+    let cmsglen = crl - 5
+    if cmsglen < 38 || cmsglen > cmsg.len { return }
+    let crand: u8[] = cmsg[6:38]
+    let mut z = 0
+    // the client's secp256r1 share, from the key_share the dual-offer ClientHello carries
+    let mut cpub256: u8[520]
+    let shl = tls_ch_key_share(crec, crl, 0x0017, cpub256, 65)
+    if shl != 65 { return }
+
+    // the server's P-256 key pair; the ECDHE shared secret is computed below, from the point
+    // the client's ClientKeyExchange actually carries (RFC 8422: that is the 1.2 key exchange)
+    let mut spriv256: u8[256]
+    tls_random(spriv256, 32)
+    let mut spub256: u8[520]
+    tls_p256_pubkey(spriv256, spub256)
+    let mut srand: u8[256]
+    tls_random(srand, 32)
+
+    // the suite decides the record layer, the key block and the PRF hash
+    let alg = tls12_suite_alg(suite)
+    if alg == 0 { return }
+    let hlen = tls12_suite_hlen(alg)
+    let keylen = tls12_keylen(alg)
+    let ivlen = tls12_ivlen(alg)
+    let kblen = 2 * keylen + 2 * ivlen
+
+    // build the server flight: ServerHello, Certificate (1.2 shape), ServerKeyExchange,
+    // ServerHelloDone: all plaintext handshake records, one message per record
+    let mut sh: u8[1024]
+    let shlen = tlssrv12_build_sh_ems(srand, suite, sh, with_ems)
+    tls_send_plain_handshake(fd_from_int(afd), sh, shlen, tlssrv_scratch)
+
+    let mut certmsg: u8[4800]
+    tls_set(certmsg, 0, 11)
+    // 1.2 Certificate: type | uint24 length | uint24 certificate_list length | entry
+    tlssrv_u24(certmsg, 1, 6 + certlen)
+    tlssrv_u24(certmsg, 4, 3 + certlen)
+    tlssrv_u24(certmsg, 7, certlen)
+    z = 0
+    for z < certlen { tls_set(certmsg, 10 + z, tls_byte(tlssrv_cert_buf, z)); z = z + 1 }
+    tls_send_plain_handshake(fd_from_int(afd), certmsg, 10 + certlen, tlssrv_scratch)
+
+    // ServerKeyExchange in the RFC 8422 wire shape: curve_type 3 | group 0x0017 |
+    // point length (ONE byte, `opaque point <1..2^8-1>`) | 65-byte point | scheme 0x0403 | sig.
+    // Real servers send this 1-byte length; the 2-byte form the parser also accepts is not
+    // what a client meets on the wire, so this server must speak the real one.
+    let mut params: u8[560]
+    tls_set(params, 0, 3)
+    tls_set(params, 1, 0)
+    tls_set(params, 2, 0x17)
+    tls_set(params, 3, 65)
+    z = 0
+    for z < 65 { tls_set(params, 4 + z, tls_byte(spub256, z)); z = z + 1 }
+    // the signed content: client_random || server_random || params (69 bytes)
+    let mut content: u8[2048]
+    z = 0
+    for z < 32 { tls_set(content, z, tls_byte(crand, z)); z = z + 1 }
+    z = 0
+    for z < 32 { tls_set(content, 32 + z, tls_byte(srand, z)); z = z + 1 }
+    z = 0
+    for z < 69 { tls_set(content, 64 + z, tls_byte(params, z)); z = z + 1 }
+    let mut e: u8[256]
+    sha256_hash(content, 133, e)
+    let mut sr: u8[256]
+    let mut ss: u8[256]
+    if ecdsa_sign(tlssrv_d, e, tlssrv_k, sr, ss) == 0 { return }
+    let mut der: u8[640]
+    let n1 = tlssrv_der_int(der, 2, sr)
+    let n2 = tlssrv_der_int(der, 2 + n1, ss)
+    tls_set(der, 0, 0x30)
+    tls_set(der, 1, n1 + n2)
+    let derlen = 2 + n1 + n2
+    let mut ske: u8[1280]
+    tls_set(ske, 0, 12)
+    let bodylen = 1 + 2 + 1 + 65 + 2 + 2 + derlen
+    tlssrv_u24(ske, 1, bodylen)
+    tls_set(ske, 4, 3)
+    tls_set(ske, 5, 0)
+    tls_set(ske, 6, 0x17)
+    tls_set(ske, 7, 65)
+    z = 0
+    for z < 65 { tls_set(ske, 8 + z, tls_byte(spub256, z)); z = z + 1 }
+    let o = 8 + 65
+    tls_set(ske, o, 0x04)
+    tls_set(ske, o + 1, 0x03)
+    tls_set(ske, o + 2, (derlen >> 8) & 0xff)
+    tls_set(ske, o + 3, derlen & 0xff)
+    z = 0
+    for z < derlen { tls_set(ske, o + 4 + z, tls_byte(der, z)); z = z + 1 }
+    tls_send_plain_handshake(fd_from_int(afd), ske, 4 + bodylen, tlssrv_scratch)
+
+    // ServerHelloDone
+    let mut shd: u8[32]
+    tls_set(shd, 0, 14)
+    tls_set(shd, 1, 0)
+    tls_set(shd, 2, 0)
+    tls_set(shd, 3, 0)
+    tls_send_plain_handshake(fd_from_int(afd), shd, 4, tlssrv_scratch)
+
+    // read the client's flight: ClientKeyExchange (plaintext), CCS, sealed Finished
+    let mut krec: u8[4096]
+    let krl = tls_read_record(fd_from_int(afd), krec, 2048)
+    if krl <= 0 { return }
+    if tls_byte(krec, 0) != 22 { return }
+    let kwhole: u8[] = krec
+    if krl < 5 || krl > kwhole.len { return }
+    let cke: u8[] = kwhole[5:krl]
+    let ckemsglen = krl - 5
+    let mut pt: i64[1]
+    if tlssrv12_cke_point(cke, ckemsglen, pt) == 0 { return }
+    // the ECDHE secret from the point the client actually sent, not from the ClientHello's
+    // key_share: in 1.2 the ClientKeyExchange is what agrees the key.
+    let mut cpx: u8[32]
+    let mut cpy: u8[32]
+    tls_copy(cpx, 0, cke, pt[0] + 1, 32)
+    tls_copy(cpy, 0, cke, pt[0] + 33, 32)
+    let mut shared: u8[256]
+    if tls_p256_dh(spriv256, cpx, cpy, shared) == 0 { return }
+    let ckeclen = ckemsglen - 4
+
+    let mut ccs: u8[4096]
+    let crl2 = tls_read_record(fd_from_int(afd), ccs, 2048)
+    if crl2 <= 0 { return }
+    if tls_byte(ccs, 0) != 20 { return }                      // the client's ChangeCipherSpec
+
+    // the transcript through ClientKeyExchange, hashed once under the suite's PRF hash:
+    // the EMS session hash AND the Finished input are the same hash of CH..CKE
+    let tr: u8[] = tlssrv_tr
+    let mut p = 0
+    z = 0
+    for z < cmsglen { tls_set(tr, p, tls_byte(cmsg, z)); p = p + 1; z = z + 1 }
+    z = 0
+    for z < shlen { tls_set(tr, p, tls_byte(sh, z)); p = p + 1; z = z + 1 }
+    z = 0
+    for z < 10 + certlen { tls_set(tr, p, tls_byte(certmsg, z)); p = p + 1; z = z + 1 }
+    z = 0
+    for z < 4 + bodylen { tls_set(tr, p, tls_byte(ske, z)); p = p + 1; z = z + 1 }
+    z = 0
+    for z < 4 { tls_set(tr, p, tls_byte(shd, z)); p = p + 1; z = z + 1 }
+    z = 0
+    for z < 4 + ckeclen { tls_set(tr, p, tls_byte(cke, z)); p = p + 1; z = z + 1 }
+    let trlen = p
+
+    // master secret: the server echoed EMS, so both sides use the extended one
+    let mut shash: u8[384]
+    tls12_hash(hlen, tr, trlen, shash)
+    let mut ms: u8[384]
+    if with_ems == 1 {
+        tls12_ems(shared, 32, shash, ms, hlen)
+    } else {
+        tls12_ms(shared, 32, crand, srand, ms, hlen)
+    }
+    // key block: client key, server key, client iv, server iv, per the suite
+    let mut kb: u8[704]
+    tls12_key_block(ms, crand, srand, kb, kblen, hlen)
+    let mut ckey: u8[32]
+    let mut skey: u8[32]
+    let mut ckeyiv: u8[12]
+    let mut skeyiv: u8[12]
+    tls_copy(ckey, 0, kb, 0, keylen)
+    tls_copy(skey, 0, kb, keylen, keylen)
+    tls_copy(ckeyiv, 0, kb, 2 * keylen, ivlen)
+    tls_copy(skeyiv, 0, kb, 2 * keylen + ivlen, ivlen)
+
+    // the client's Finished, sealed with the client write key at sequence 0
+    let mut fin: u8[2048]
+    let frl = tls_read_record(fd_from_int(afd), fin, 256)
+    if frl <= 0 { return }
+    let mut cfdec: u8[512]
+    let m = tls12_open(alg, ckey, ckeyiv, 0, fin, frl, cfdec)
+    if m < 0 { return }
+    if (m >> 32) != 22 { return }
+    if (m & 0xffffffff) != 16 { return }                // a Finished message, 12-byte body
+    // its verify_data hashes CH..CKE
+    let mut want: u8[96]
+    tls12_verify_data(ms, 1, shash, want, hlen)
+    z = 0
+    for z < 12 {
+        if tls_byte(cfdec, 4 + z) != tls_byte(want, z) { return }
+        z = z + 1
+    }
+
+    // the server's ChangeCipherSpec and Finished (transcript through the client Finished)
+    tls_set(ccs, 0, 20)
+    tls_set(ccs, 1, 3)
+    tls_set(ccs, 2, 3)
+    tls_set(ccs, 3, 0)
+    tls_set(ccs, 4, 1)
+    tls_set(ccs, 5, 1)
+    unix_send_all(fd_from_int(afd), ccs, 6)
+    z = 0
+    for z < 16 { tls_set(tr, trlen + z, tls_byte(cfdec, z)); z = z + 1 }
+    let mut th: u8[384]
+    tls12_hash(hlen, tr, trlen + 16, th)
+    let mut sfin: u8[96]
+    tls12_verify_data(ms, 0, th, sfin, hlen)
+    let mut sfinmsg: u8[128]
+    tls_set(sfinmsg, 0, 20)
+    tls_set(sfinmsg, 1, 0)
+    tls_set(sfinmsg, 2, 0)
+    tls_set(sfinmsg, 3, 12)
+    z = 0
+    for z < 12 { tls_set(sfinmsg, 4 + z, tls_byte(sfin, z)); z = z + 1 }
+    let mut sealed: u8[512]
+    let sl = tls12_seal(alg, skey, skeyiv, 0, 22, sfinmsg, 16, sealed)
+    unix_send_all(fd_from_int(afd), sealed, sl)
+
+    // the client's GET (application data, client seq 1), then the response, then a
+    // close_notify under the server write key
+    let mut greq: u8[4096]
+    let grl = tls_read_record(fd_from_int(afd), greq, 2048)
+    if grl <= 0 { return }
+    let mut gdec: u8[4096]
+    tls12_open(alg, ckey, ckeyiv, 1, greq, grl, gdec)
+    let mut seq = 1
+    let hs2: u8[] = tlssrv_sealed
+    if resplen > 0 {
+        if split > 0 && split < resplen {
+            let hsl = tls12_seal(alg, skey, skeyiv, seq, 23, resp, split, hs2)
+            unix_send_all(fd_from_int(afd), hs2, hsl)
+            seq = seq + 1
+            let hs3: u8[] = tlssrv_scratch
+            if split < 0 || split > resplen || resplen > resp.len { return }
+            let tail: u8[] = resp[split:resplen]
+            let hsl2 = tls12_seal(alg, skey, skeyiv, seq, 23, tail, resplen - split, hs3)
+            unix_send_all(fd_from_int(afd), hs3, hsl2)
+            seq = seq + 1
+        } else {
+            let hsl = tls12_seal(alg, skey, skeyiv, seq, 23, resp, resplen, hs2)
+            unix_send_all(fd_from_int(afd), hs2, hsl)
+            seq = seq + 1
+        }
+    }
+    let mut alert: u8[16]
+    tls_set(alert, 0, 1)
+    tls_set(alert, 1, 0)                // warning, close_notify
+    let mut an: u8[512]
+    let anl = tls12_seal(alg, skey, skeyiv, seq, 21, alert, 2, an)
+    unix_send_all(fd_from_int(afd), an, anl)
+}
+
+// The 1.2 counterpart of tlssrv_serve: the default Content-Length response.
+fn tlssrv12_serve(afd: i64, certlen: i64) {
+    let resp: string = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi"
+    let rb: u8[] = tls_text(resp)
+    tlssrv12_serve_http(afd, certlen, rb, rb.len, 0)
+}
+
+// The same default response served over 0xC030 (ECDHE-RSA-AES256-GCM-SHA384): PRF, key block
+// and Finished in SHA-384, so a client's AES-256 path is exercised by a whole handshake.
+fn tlssrv12_serve_aes256(afd: i64, certlen: i64) {
+    let resp: string = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi"
+    let rb: u8[] = tls_text(resp)
+    tlssrv12_serve_http_suite(afd, certlen, rb, rb.len, 0, 1, 0xC030)
+}
+
+// The 1.3 ServerHello with a secp256r1 key share (65 bytes), for driving the P-256 ECDHE
+// path and the HelloRetryRequest follow-up.
+fn tlssrv_build_sh_p256(random: u8[], spub256: u8[], dst: u8[]) -> i64 {
+    tls_set(dst, 0, 2)
+    let body = 4
+    let mut o = 0
+    hs_put_u16(dst, body + o, 0x0303)
+    o = o + 2
+    let mut i = 0
+    for i < 32 { tls_set(dst, body + o + i, tls_byte(random, i)); i = i + 1 }
+    o = o + 32
+    tls_set(dst, body + o, 0)
+    o = o + 1
+    hs_put_u16(dst, body + o, 0x1303)
+    o = o + 2
+    tls_set(dst, body + o, 0)
+    o = o + 1
+    let extlen_at = o
+    o = o + 2
+    let ext_start = o
+    hs_put_u16(dst, body + o, 43)
+    o = o + 2
+    hs_put_u16(dst, body + o, 2)
+    o = o + 2
+    hs_put_u16(dst, body + o, 0x0304)
+    o = o + 2
+    hs_put_u16(dst, body + o, 51)
+    o = o + 2
+    hs_put_u16(dst, body + o, 69)
+    o = o + 2                 // 2 group + 2 len + 65 key
+    hs_put_u16(dst, body + o, 0x0017)
+    o = o + 2
+    hs_put_u16(dst, body + o, 65)
+    o = o + 2
+    i = 0
+    for i < 65 { tls_set(dst, body + o + i, tls_byte(spub256, i)); i = i + 1 }
+    o = o + 65
+    hs_put_u16(dst, body + extlen_at, o - ext_start)
+    hs_put_u24(dst, 1, o)
+    4 + o
+}
+
+// A server that answers the client's first ClientHello with a HelloRetryRequest asking for
+// secp256r1 (RFC 8446 4.1.4), then completes the handshake with the P-256 key exchange the
+// retry produces. The transcript both sides compute is message_hash(CH1) || HRR || CH2 ||
+// SH2 (RFC 8446 4.4.1), which is the part a test can get wrong silently: the flight below
+// is sealed under keys derived from exactly that transcript, so a client and a server that
+// disagree about the transcript fail the server Finished, loudly.
+fn tlssrv_hrr_serve_http(afd: i64, certlen: i64, resp: u8[], resplen: i64) {
+    let mut z = 0
+    // CH1
+    let mut crec: u8[4096]
+    let crl = tls_read_record(fd_from_int(afd), crec, 2048)
+    if crl <= 0 { return }
+    let ch1len = crl - 5
+    let mut ch1: u8[4096]
+    z = 0
+    for z < ch1len { tls_set(ch1, z, tls_byte(crec, 5 + z)); z = z + 1 }
+
+    // HRR asking for secp256r1
+    let mut srand: u8[256]
+    tls_random(srand, 32)
+    let mut hrr: u8[768]
+    let hrrlen = tlssrv_build_sh_hrr(srand, 0x0017, hrr)
+    tls_send_plain_handshake(fd_from_int(afd), hrr, hrrlen, tlssrv_scratch)
+
+    // CH2: the retry, carrying the P-256 share
+    let mut crec2: u8[4096]
+    let crl2 = tls_read_record(fd_from_int(afd), crec2, 2048)
+    if crl2 <= 0 { return }
+    let cmsg2len = crl2 - 5
+    let c2whole: u8[] = crec2
+    if crl2 < 5 || crl2 > c2whole.len { return }
+    let cmsg2: u8[] = c2whole[5:crl2]
+    let mut cpub256: u8[520]
+    let shl2 = tls_ch_key_share(crec2, crl2, 0x0017, cpub256, 65)
+    if shl2 != 65 { return }
+
+    // the P-256 key exchange and the real ServerHello (with the P-256 share)
+    let mut spriv256: u8[256]
+    tls_random(spriv256, 32)
+    let mut spub256: u8[520]
+    tls_p256_pubkey(spriv256, spub256)
+    let mut shared: u8[256]
+    let mut hx: u8[32]
+    let mut hy: u8[32]
+    tls_copy(hx, 0, cpub256, 1, 32)
+    tls_copy(hy, 0, cpub256, 33, 32)
+    if tls_p256_dh(spriv256, hx, hy, shared) == 0 { return }
+    let mut sh2: u8[1024]
+    let sh2len = tlssrv_build_sh_p256(srand, spub256, sh2)
+    tls_send_plain_handshake(fd_from_int(afd), sh2, sh2len, tlssrv_scratch)
+
+    // transcript: message_hash(CH1) || HRR || CH2 || SH2
+    let tr: u8[] = tlssrv_tr
+    tls_set(tr, 0, 0xfe)
+    tls_set(tr, 1, 0)
+    tls_set(tr, 2, 0)
+    tls_set(tr, 3, 32)
+    let mut ch1h: u8[32]
+    sha256_hash(ch1, ch1len, ch1h)
+    tls_copy(tr, 4, ch1h, 0, 32)
+    let mut p = 36
+    z = 0
+    for z < hrrlen { tls_set(tr, p + z, tls_byte(hrr, z)); z = z + 1 }
+    p = p + hrrlen
+    z = 0
+    for z < cmsg2len { tls_set(tr, p + z, tls_byte(cmsg2, z)); z = z + 1 }
+    p = p + cmsg2len
+    z = 0
+    for z < sh2len { tls_set(tr, p + z, tls_byte(sh2, z)); z = z + 1 }
+    let trlen = p + sh2len
+    let mut dbgth: u8[256]
+    sha256_hash(tr, trlen, dbgth)
+
+    // the flight: EE, Certificate, CertificateVerify (the leaf's key), Finished
+    let mut early: u8[256]
+    tls_early_secret(early, 0, early)
+    let mut hs: u8[256]
+    tls_derive_handshake_secret(early, shared, 32, hs)
+    let mut s_hs: u8[256]
+    tls_server_hs_traffic(hs, tr, trlen, s_hs)
+    let mut skey: u8[256]
+    let mut siv: u8[96]
+    tls_traffic_key_iv(s_hs, skey, siv)
+
+    let mut fl = 0
+    tls_set(tlssrv_flight, 0, 8)
+    tls_set(tlssrv_flight, 1, 0)
+    tls_set(tlssrv_flight, 2, 0)
+    tls_set(tlssrv_flight, 3, 2)
+    tls_set(tlssrv_flight, 4, 0)
+    tls_set(tlssrv_flight, 5, 0)
+    fl = 6
+    let cmstart = fl
+    tls_set(tlssrv_flight, fl, 11)
+    fl = fl + 4
+    let cbody = fl
+    tls_set(tlssrv_flight, fl, 0)
+    fl = fl + 1
+    tlssrv_u24(tlssrv_flight, fl, certlen + 5)
+    fl = fl + 3
+    tlssrv_u24(tlssrv_flight, fl, certlen)
+    fl = fl + 3
+    fl = tlssrv_app(tlssrv_flight, fl, tlssrv_cert_buf, certlen)
+    hs_put_u16(tlssrv_flight, fl, 0)
+    fl = fl + 2
+    tlssrv_u24(tlssrv_flight, cmstart + 1, fl - cbody)
+    z = 0
+    for z < fl { tls_set(tr, trlen + z, tls_byte(tlssrv_flight, z)); z = z + 1 }
+    let mut th: u8[256]
+    sha256_hash(tr, trlen + fl, th)
+    z = 0
+    for z < 64 { tls_set(tlssrv_content, z, 0x20); z = z + 1 }
+    let lbl_text: string = "TLS 1.3, server CertificateVerify"
+    let lbl = tls_text(lbl_text)
+    z = 0
+    for z < 33 { tls_set(tlssrv_content, 64 + z, tls_byte(lbl, z)); z = z + 1 }
+    tls_set(tlssrv_content, 97, 0)
+    z = 0
+    for z < 32 { tls_set(tlssrv_content, 98 + z, tls_byte(th, z)); z = z + 1 }
+    let mut ce: u8[256]
+    sha256_hash(tlssrv_content, 130, ce)
+    let mut sr: u8[256]
+    let mut ss: u8[256]
+    if ecdsa_sign(tlssrv_d, ce, tlssrv_k, sr, ss) == 0 { return }
+    let mut der: u8[640]
+    let n1 = tlssrv_der_int(der, 2, sr)
+    let n2 = tlssrv_der_int(der, 2 + n1, ss)
+    tls_set(der, 0, 0x30)
+    tls_set(der, 1, n1 + n2)
+    let derlen = 2 + n1 + n2
+    let cvstart = fl
+    tls_set(tlssrv_flight, fl, 15)
+    fl = fl + 4
+    let cvbody = fl
+    hs_put_u16(tlssrv_flight, fl, 0x0403)
+    fl = fl + 2
+    hs_put_u16(tlssrv_flight, fl, derlen)
+    fl = fl + 2
+    fl = tlssrv_app(tlssrv_flight, fl, der, derlen)
+    tlssrv_u24(tlssrv_flight, cvstart + 1, fl - cvbody)
+    z = 0
+    for z < fl { tls_set(tr, trlen + z, tls_byte(tlssrv_flight, z)); z = z + 1 }
+    let mut thcv: u8[256]
+    sha256_hash(tr, trlen + fl, thcv)
+    let mut sfk: u8[256]
+    let __lit0: string = "finished"
+    hkdf_expand_label(s_hs, tls_text(__lit0), 8, sfk, 0, sfk, 32)
+    let mut sfin: u8[256]
+    hmac_sha256(sfk, 32, thcv, 32, sfin)
+    tls_set(tlssrv_flight, fl, 20)
+    tls_set(tlssrv_flight, fl + 1, 0)
+    tls_set(tlssrv_flight, fl + 2, 0)
+    tls_set(tlssrv_flight, fl + 3, 32)
+    fl = fl + 4
+    fl = tlssrv_app(tlssrv_flight, fl, sfin, 32)
+    let sl = tls_seal(skey, siv, 0, 22, tlssrv_flight, fl, tlssrv_sealed)
+    unix_send_all(fd_from_int(afd), tlssrv_sealed, sl)
+
+    // app keys over the SAME transcript
+    z = 0
+    for z < fl { tls_set(tr, trlen + z, tls_byte(tlssrv_flight, z)); z = z + 1 }
+    let mut master: u8[256]
+    tls_derive_master_secret(hs, master)
+    let mut s_ap: u8[256]
+    let __lit1: string = "s ap traffic"
+    derive_secret(master, tls_text(__lit1), 12, tr, trlen + fl, s_ap)
+    let mut c_ap: u8[256]
+    let __lit2: string = "c ap traffic"
+    derive_secret(master, tls_text(__lit2), 12, tr, trlen + fl, c_ap)
+    let mut sakey: u8[256]
+    let mut saiv: u8[96]
+    tls_traffic_key_iv(s_ap, sakey, saiv)
+    let mut cakey: u8[256]
+    let mut caiv: u8[96]
+    tls_traffic_key_iv(c_ap, cakey, caiv)
+    let mut c_hs2: u8[256]
+    let __lit3: string = "c hs traffic"
+    derive_secret(hs, tls_text(__lit3), 12, tr, trlen, c_hs2)
+    let mut chkey: u8[256]
+    let mut chiv: u8[96]
+    tls_traffic_key_iv(c_hs2, chkey, chiv)
+
+    // the client's CCS + Finished + GET, verified the same way tlssrv_serve_http does
+    let mut rb: u8[4096]
+    let mut rr = tls_read_record(fd_from_int(afd), rb, 2048)
+    if rr <= 0 { return }
+    if tls_byte(rb, 0) == 20 { rr = tls_read_record(fd_from_int(afd), rb, 2048) }
+    if rr <= 0 { return }
+    let mut cfdec: u8[2048]
+    let cm = tls_open(chkey, chiv, 0, rb, rr, cfdec)
+    let mut cfk2: u8[256]
+    let __lit4: string = "finished"
+    hkdf_expand_label(c_hs2, tls_text(__lit4), 8, cfk2, 0, cfk2, 32)
+    let mut thc: u8[256]
+    sha256_hash(tr, trlen + fl, thc)
+    let mut want: u8[256]
+    hmac_sha256(cfk2, 32, thc, 32, want)
+    if cm < 0 || tls_byte(cfdec, 0) != 20 { return }
+    z = 0
+    for z < 32 {
+        if tls_byte(cfdec, 4 + z) != tls_byte(want, z) { return }
+        z = z + 1
+    }
+    rr = tls_read_record(fd_from_int(afd), rb, 2048)
+    if rr <= 0 { return }
+    let mut gdec: u8[4096]
+    tls_open(cakey, caiv, 0, rb, rr, gdec)
+    let mut nst: u8[48]
+    tls_set(nst, 0, 4)
+    tls_set(nst, 1, 0)
+    tls_set(nst, 2, 0)
+    tls_set(nst, 3, 2)
+    tls_set(nst, 4, 0)
+    tls_set(nst, 5, 0)
+    let mut ns: u8[1024]
+    let nsl = tls_seal(sakey, saiv, 0, 22, nst, 6, ns)
+    unix_send_all(fd_from_int(afd), ns, nsl)
+    let mut seq = 1
+    let hs2: u8[] = tlssrv_sealed
+    if resplen > 0 {
+        let hsl = tls_seal(sakey, saiv, seq, 23, resp, resplen, hs2)
+        unix_send_all(fd_from_int(afd), hs2, hsl)
+        seq = seq + 1
+    }
+    let mut alert: u8[16]
+    tls_set(alert, 0, 1)
+    tls_set(alert, 1, 0)
+    let mut an: u8[512]
+    let anl = tls_seal(sakey, saiv, seq, 21, alert, 2, an)
+    unix_send_all(fd_from_int(afd), an, anl)
+}
+
+// The HRR server with the default response, matching tlssrv_serve.
+fn tlssrv_hrr_serve(afd: i64, certlen: i64) {
+    let resp: string = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi"
+    let rb: u8[] = tls_text(resp)
+    tlssrv_hrr_serve_http(afd, certlen, rb, rb.len)
+}

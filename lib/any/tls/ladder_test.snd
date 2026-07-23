@@ -1,0 +1,248 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Test of tls/ladder.snd: the TLS 1.3 key-schedule ladder (RFC 8446 section 7.1).
+//
+// The primitives this builds on (hkdf_extract, hkdf_expand_label, derive_secret) are each
+// verified against their own RFC vectors in their own suites. What the ladder adds is only
+// the wiring of section 7.1: which Extract salt/IKM, which Derive-Secret label, and where
+// the transcript goes. So every test here reproduces the expected primitive call BY HAND
+// and asserts byte-for-byte, rather than pinning a borrowed RFC 8448 trace.
+
+include "any/tls/ladder.snd"
+include "x86_64/linux/testing.snd"
+
+let mut lz: u8[256]          // 32 zero bytes
+let mut lpsk: u8[256]        // a stand-in PSK
+let mut learly: u8[256]      // a stand-in early secret
+let mut lecdhe: u8[256]      // a stand-in (EC)DHE shared secret
+let mut lhs: u8[256]         // a stand-in handshake secret
+let mut ltr: u8[256]         // a stand-in transcript
+let mut lsec: u8[256]        // a stand-in traffic secret
+let mut lderived: u8[256]    // by-hand Derive-Secret(., "derived", "")
+let mut lempty: u8[8]       // a valid pointer for the empty transcript / empty context
+let mut la: u8[256]          // result under test
+let mut lb: u8[256]          // by-hand expected
+let mut lc: u8[256]          // second by-hand expected / server side
+let mut lkey: u8[256]        // traffic key under test
+let mut liv: u8[128]         // traffic iv under test (12 used)
+
+fn fill(buf: u8[], n: i64, val: i64) {
+    let mut i = 0
+    for i < n { tls_set(buf, i, val); i = i + 1 }
+}
+
+// Early-Secret = HKDF-Extract(salt = 0^32, IKM = 0^32) when there is no PSK.
+test "tls ladder: early secret with empty PSK is Extract(0^32, 0^32)" {
+    fill(lz, 32, 0)
+    tls_early_secret(lz, 0, la)
+    hkdf_extract(lz, 32, lz, 32, lb)
+    let mut i = 0
+    for i < 32 { assert_eq(la[i], lb[i]); i = i + 1 }
+}
+
+// With a PSK: Early-Secret = HKDF-Extract(salt = 0^32, IKM = psk).
+test "tls ladder: early secret with a PSK is Extract(0^32, psk)" {
+    fill(lz, 32, 0)
+    fill(lpsk, 16, 0xab)
+    tls_early_secret(lpsk, 16, la)
+    hkdf_extract(lz, 32, lpsk, 16, lb)
+    let mut i = 0
+    for i < 32 { assert_eq(la[i], lb[i]); i = i + 1 }
+}
+
+// Handshake-Secret = HKDF-Extract(Derive-Secret(early, "derived", ""), (EC)DHE).
+test "tls ladder: handshake secret = Extract(Derive(early,'derived'), ecdhe)" {
+    fill(learly, 32, 0x11)
+    fill(lecdhe, 32, 0x22)
+    let __lit0: string = "derived"
+    derive_secret(learly, tls_text(__lit0), 7, lempty, 0, lderived)
+    hkdf_extract(lderived, 32, lecdhe, 32, lb)
+    tls_derive_handshake_secret(learly, lecdhe, 32, la)
+    let mut i = 0
+    for i < 32 { assert_eq(la[i], lb[i]); i = i + 1 }
+}
+
+// Master-Secret = HKDF-Extract(Derive-Secret(handshake, "derived", ""), 0^32).
+test "tls ladder: master secret = Extract(Derive(hs,'derived'), 0^32)" {
+    fill(lhs, 32, 0x33)
+    fill(lz, 32, 0)
+    let __lit1: string = "derived"
+    derive_secret(lhs, tls_text(__lit1), 7, lempty, 0, lderived)
+    hkdf_extract(lderived, 32, lz, 32, lb)
+    tls_derive_master_secret(lhs, la)
+    let mut i = 0
+    for i < 32 { assert_eq(la[i], lb[i]); i = i + 1 }
+}
+
+// client_handshake_traffic_secret = Derive-Secret(handshake, "c hs traffic", transcript);
+// and it must differ from the server side, which uses the "s hs traffic" label.
+test "tls ladder: client hs traffic matches Derive-Secret and differs from server" {
+    fill(lhs, 32, 0x44)
+    // transcript = "hello"
+    ltr[0] = 104
+    ltr[1] = 101
+    ltr[2] = 108
+    ltr[3] = 108
+    ltr[4] = 111
+    let __lit2: string = "c hs traffic"
+    derive_secret(lhs, tls_text(__lit2), 12, ltr, 5, lb)
+    tls_client_hs_traffic(lhs, ltr, 5, la)
+    let mut i = 0
+    for i < 32 { assert_eq(la[i], lb[i]); i = i + 1 }
+    // server side matches its own label, and differs from the client side.
+    let __lit3: string = "s hs traffic"
+    derive_secret(lhs, tls_text(__lit3), 12, ltr, 5, lc)
+    tls_server_hs_traffic(lhs, ltr, 5, la)
+    i = 0
+    for i < 32 { assert_eq(la[i], lc[i]); i = i + 1 }
+    let mut diff = 0
+    i = 0
+    for i < 32 { if lb[i] != lc[i] { diff = 1 }; i = i + 1 }
+    assert_eq(diff, 1)
+}
+
+// Per-record key/iv = HKDF-Expand-Label(secret, "key"/"iv", "", 32/12).
+test "tls ladder: traffic key and iv are Expand-Label('key'/'iv')" {
+    fill(lsec, 32, 0x55)
+    let __lit4: string = "key"
+    hkdf_expand_label(lsec, tls_text(__lit4), 3, lempty, 0, lb, 32)
+    let __lit5: string = "iv"
+    hkdf_expand_label(lsec, tls_text(__lit5), 2, lempty, 0, lc, 12)
+    tls_traffic_key_iv(lsec, lkey, liv)
+    let mut i = 0
+    for i < 32 { assert_eq(lkey[i], lb[i]); i = i + 1 }
+    i = 0
+    for i < 12 { assert_eq(liv[i], lc[i]); i = i + 1 }
+}
+
+// ---- the per-suite traffic key, against RFC 8448 section 3 (TLS_AES_128_GCM_SHA256): the
+// server application traffic secret and the 16-byte key and iv published for it.
+
+let mut a_prk: u8[32]
+let mut a_key: u8[32]
+let mut a_iv: u8[16]
+let SAP_PRK: string = "a11af9f05531f856ad47116b45a950328204b4f44bfb6b3a4b4f1f3fcb631643"
+let SAP_KEY: string = "9f02283b6c9c07efc26bb9f2ac92e356"
+let SAP_IV: string = "cf782b88dd83549aadf1e984"
+
+fn a_hexval(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    c - 55
+}
+
+fn a_unhex(hexstr: u8[], n: i64, out: u8[]) {
+    for i in 0..n {
+        tls_set(out, i, a_hexval(tls_byte(hexstr, i * 2)) * 16 + a_hexval(tls_byte(hexstr, i * 2 + 1)))
+    }
+}
+
+fn a_eq_hex(buf: u8[], n: i64, hexstr: u8[]) -> i64 {
+    for i in 0..n {
+        if tls_byte(buf, i) != a_hexval(tls_byte(hexstr, i * 2)) * 16 + a_hexval(tls_byte(hexstr, i * 2 + 1)) { return 0 }
+    }
+    1
+}
+
+test "the 16-byte traffic key and iv of RFC 8448 come out of the server application secret" {
+    a_unhex(tls_text(SAP_PRK), 32, a_prk)
+    tls_traffic_key_iv_suite(0x1301, a_prk, a_key, a_iv)
+    assert_eq(a_eq_hex(a_key, 16, tls_text(SAP_KEY)), 1)
+    assert_eq(a_eq_hex(a_iv, 12, tls_text(SAP_IV)), 1)
+}
+
+test "a ChaCha20-Poly1305 traffic key is the 32-byte one tls_traffic_key_iv derives" {
+    a_unhex(tls_text(SAP_PRK), 32, a_prk)
+    tls_traffic_key_iv_suite(0x1303, a_prk, lkey, liv)
+    tls_traffic_key_iv(a_prk, la, lb)
+    for i in 0..32 { assert_eq(lkey[i], la[i]) }
+    for i in 0..12 { assert_eq(liv[i], lb[i]) }
+    // and its first 16 bytes are NOT the AES-128 key: the length is inside the label
+    assert_eq(a_eq_hex(lkey, 16, tls_text(SAP_KEY)), 0)
+}
+
+// The easy mistake of this area: the two suites' keys are expanded from the SAME secret, but the
+// requested length is part of HkdfLabel, so the 16-byte AES-128 key of 0x1301 is NOT the first
+// 16 bytes of the 32-byte ChaCha20 key of 0x1303. Derive both and prove they differ.
+test "the 16-byte key of 0x1301 is not the prefix of the 32-byte key of 0x1303" {
+    a_unhex(tls_text(SAP_PRK), 32, a_prk)
+    tls_traffic_key_iv_suite(0x1301, a_prk, a_key, a_iv)
+    tls_traffic_key_iv_suite(0x1303, a_prk, lkey, liv)
+    let mut same = 1
+    for i in 0..16 { if a_key[i] != lkey[i] { same = 0 } }
+    assert_eq(same, 0)
+}
+
+// ---- TLS_AES_256_GCM_SHA384 (0x1302): the SAME ladder over SHA-384, so every secret is 48
+// bytes (the SHA-384 digest) and the traffic key is 32. RFC 8448 is all SHA-256 and cannot pin
+// this; the expected bytes below were generated with an independent implementation, Python's
+// hmac/hashlib over SHA-384:
+//
+//   python3 - <<'PY'
+//   import hmac, hashlib
+//   def hkdf_extract(salt, ikm): return hmac.new(salt, ikm, hashlib.sha384).digest()
+//   def hkdf_expand(prk, info, n):
+//       t=b""; okm=b""; i=1
+//       while len(okm)<n:
+//           t=hmac.new(prk, t+info+bytes([i]), hashlib.sha384).digest(); okm+=t; i+=1
+//       return okm[:n]
+//   def hkdf_expand_label(secret, label, context, length):
+//       full=b"tls13 "+label
+//       info=length.to_bytes(2,'big')+bytes([len(full)])+full+bytes([len(context)])+context
+//       return hkdf_expand(secret, info, length)
+//   def derive_secret(secret, label, messages):
+//       return hkdf_expand_label(secret, label, hashlib.sha384(messages).digest(), 48)
+//   z=bytes(48)
+//   early=hkdf_extract(z,z)
+//   ecdhe=bytes([0x20+i for i in range(32)])
+//   hs=hkdf_extract(derive_secret(early,b"derived",b""),ecdhe)
+//   master=hkdf_extract(derive_secret(hs,b"derived",b""),z)
+//   print(early.hex()); print(hs.hex()); print(master.hex())
+//   print(derive_secret(hs,b"c hs traffic",b"hello").hex())
+//   print(derive_secret(hs,b"s hs traffic",b"hello").hex())
+//   shs=derive_secret(hs,b"s hs traffic",b"hello")
+//   print(hkdf_expand_label(shs,b"key",b"",32).hex())
+//   print(hkdf_expand_label(shs,b"iv",b"",12).hex())
+//   PY
+
+let mut b_zeros48: u8[64]     // 48 zero bytes
+let mut b_ecdh: u8[32]        // the 0x20..0x3f (EC)DHE shared secret
+let mut b_early: u8[64]       // 48-byte early secret
+let mut b_hs: u8[64]          // 48-byte handshake secret
+let mut b_master: u8[64]      // 48-byte master secret
+let mut b_shs: u8[64]         // 48-byte server hs traffic secret
+let mut b_chs: u8[64]         // 48-byte client hs traffic secret
+let mut b_key: u8[32]         // 32-byte traffic key
+let mut b_iv: u8[16]          // 12-byte iv (12 used)
+let B_EARLY48: string = "7ee8206f5570023e6dc7519eb1073bc4e791ad37b5c382aa10ba18e2357e716971f9362f2c2fe2a76bfd78dfec4ea9b5"
+let B_HS48: string = "0c2e1e993afa6291bccc0cedf99e28548e4e3049929f3549766018a5016933cc445fc195a9c9fa94d8c65a96e980cf78"
+let B_MASTER48: string = "d32424656ddbf11a6f4aeae3f48a6206dd421add0efa731ee75c397ef450993954f1ecd1d7ca5453f320c57db46bfa1c"
+let B_CHS48: string = "f4a02435b5a4b6ccf3bf981dbda962a44f45d7aa8c6d22f6015912c3711775fa664efcd908a5fed625b10d1b293fe825"
+let B_SHS48: string = "ef5c3bb5daf1c497deac2d7e1d825f653147c181c1661140712a5e9962843d40cd18b5b8e44e3d3c6acd1ef24d09d1a0"
+let B_KEY48: string = "ace33aae61440a8027a3b5fcaf58bd5fc8ac2a6b87ba5bf067f5027006144c4b"
+let B_IV48: string = "6012979a0a1380d21273cd88"
+
+test "the whole TLS_AES_256_GCM_SHA384 ladder matches an independent SHA-384 vector" {
+    for i in 0..48 { b_zeros48[i] = 0 }
+    for i in 0..32 { b_ecdh[i] = 0x20 + i }
+    // Early-Secret = Extract(0^48, 0^48) when there is no PSK (Hash.length is 48 here)
+    tls_early_secret_suite(0x1302, b_zeros48, 0, b_early)
+    assert_eq(a_eq_hex(b_early, 48, tls_text(B_EARLY48)), 1)
+    // Handshake-Secret = Extract(Derive(early,'derived'), (EC)DHE)
+    tls_derive_handshake_secret_suite(0x1302, b_early, b_ecdh, 32, b_hs)
+    assert_eq(a_eq_hex(b_hs, 48, tls_text(B_HS48)), 1)
+    // Master-Secret = Extract(Derive(hs,'derived'), 0^48)
+    tls_derive_master_secret_suite(0x1302, b_hs, b_master)
+    assert_eq(a_eq_hex(b_master, 48, tls_text(B_MASTER48)), 1)
+    // the per-direction handshake traffic secrets, from the "hello" transcript
+    let tr: string = "hello"
+    tls_server_hs_traffic_suite(0x1302, b_hs, tls_text(tr), 5, b_shs)
+    assert_eq(a_eq_hex(b_shs, 48, tls_text(B_SHS48)), 1)
+    tls_client_hs_traffic_suite(0x1302, b_hs, tls_text(tr), 5, b_chs)
+    assert_eq(a_eq_hex(b_chs, 48, tls_text(B_CHS48)), 1)
+    // the 32-byte AES-256 key and the 12-byte iv from the server traffic secret
+    tls_traffic_key_iv_suite(0x1302, b_shs, b_key, b_iv)
+    assert_eq(a_eq_hex(b_key, 32, tls_text(B_KEY48)), 1)
+    assert_eq(a_eq_hex(b_iv, 12, tls_text(B_IV48)), 1)
+}

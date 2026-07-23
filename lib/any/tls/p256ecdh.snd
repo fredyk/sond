@@ -1,0 +1,67 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// lib/any/tls/p256ecdh.snd: the ECDHE side of secp256r1 for the TLS client, over the P-256
+// arithmetic in p256.snd. It lives in its own file so its view of the crypto layer holds
+// ONLY p256.snd: p384.snd defines scalar_mult_jac and jac_to_affine under the same names,
+// and a file that sees both (the session does, through the X.509 chain) cannot call either
+// without qualification, which only reaches `pub` names. Wrapping the two calls here gives
+// the session exactly two unambiguous functions.
+
+include "any/crypto/ec/p256.snd"
+
+// The client's 65-byte uncompressed secp256r1 public key (04 || X || Y) for `prv` (32
+// bytes, big-endian scalar).
+fn tls_p256_pubkey(prv: u8[32], out: u8[65]) {
+    let mut k: i64[16]
+    bn_from_bytes(k, prv)
+    let mut P: i64[48]
+    scalar_mult_jac(P, k, P256_GX, P256_GY)
+    let mut sx: i64[16]
+    let mut sy: i64[16]
+    jac_to_affine(sx, sy, P)
+    let mut xb: u8[32]
+    let mut yb: u8[32]
+    bn_to_bytes(xb, sx)
+    bn_to_bytes(yb, sy)
+    out[0] = 4
+    let mut i = 0
+    for i < 32 {
+        out[1 + i] = xb[i]
+        i = i + 1
+    }
+    i = 0
+    for i < 32 {
+        out[33 + i] = yb[i]
+        i = i + 1
+    }
+}
+
+// The ECDHE shared secret: the X coordinate of `prv` * (pubx, puby), as 32 big-endian
+// bytes. `prv` is this client's 32-byte scalar, (pubx, puby) the server's affine point as
+// 32-byte big-endian strings, which are converted to 16-limb words first, because
+// scalar_mult_jac takes its point in the LIMB form the curve's own constants use (the
+// generator call works with P256_GX/P256_GY as they are; a wire point does not).
+// Returns 32, or 0 when the point is the point at infinity (a server share off the curve
+// carries no secret and the handshake cannot continue).
+fn tls_p256_dh(prv: u8[32], pubx: u8[32], puby: u8[32], out: u8[32]) -> i64 {
+    let mut k: i64[16]
+    bn_from_bytes(k, prv)
+    let mut px: i64[16]
+    let mut py: i64[16]
+    bn_from_bytes(px, pubx)
+    bn_from_bytes(py, puby)
+    let mut P: i64[48]
+    scalar_mult_jac(P, k, px, py)
+    let mut sx: i64[16]
+    let mut sy: i64[16]
+    if jac_to_affine(sx, sy, P) != 0 { return 0 }
+    let mut xb: u8[32]
+    bn_to_bytes(xb, sx)
+    let mut i = 0
+    for i < 32 {
+        out[i] = xb[i]
+        i = i + 1
+    }
+    32
+}

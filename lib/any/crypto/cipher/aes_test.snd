@@ -1,0 +1,94 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Tests for lib/any/crypto/cipher/aes.snd against the FIPS-197 known answers (Appendix B and
+// Appendix C.1/C.3), not against this implementation's own output.
+
+include "any/crypto/cipher/aes.snd"
+include "x86_64/linux/bytes.snd"
+include "x86_64/linux/testing.snd"
+
+let mut t_key: u8[32]
+let mut t_in: u8[16]
+let mut t_out: u8[16]
+let mut t_rk: u8[240]
+
+fn t_hexval(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    c - 55
+}
+
+fn t_unhex(hexstr: string, n: i64, out: u8[cap], cap: i64) {
+    let h = bytes_from_str(hexstr)
+    for i in 0..n {
+        if i < cap {
+            out[i] = t_hexval(bytes_get(h, i * 2)) * 16 + t_hexval(bytes_get(h, i * 2 + 1))
+        }
+    }
+}
+
+fn t_eq_hex(buf: u8[16], hexstr: string) -> i64 {
+    let h = bytes_from_str(hexstr)
+    for i in 0..16 {
+        if buf[i] != t_hexval(bytes_get(h, i * 2)) * 16 + t_hexval(bytes_get(h, i * 2 + 1)) { return 0 }
+    }
+    1
+}
+
+test "the S-box is the FIPS-197 one at its corners" {
+    // computed at first use, not typed in: check a few published entries
+    assert_eq(aes_sbox_at(0x00), 0x63)
+    assert_eq(aes_sbox_at(0x01), 0x7c)
+    assert_eq(aes_sbox_at(0x53), 0xed)
+    assert_eq(aes_sbox_at(0xff), 0x16)
+}
+
+test "AES-128 encrypts the FIPS-197 Appendix B block" {
+    let k: string = "2b7e151628aed2a6abf7158809cf4f3c"
+    let p: string = "3243f6a8885a308d313198a2e0370734"
+    t_unhex(k, 16, t_key, 32)
+    t_unhex(p, 16, t_in, 16)
+    assert_eq(aes_expand_key(t_key, 16, t_rk), 10)
+    aes_encrypt_block(t_rk, 10, t_in, t_out)
+    let c: string = "3925841d02dc09fbdc118597196a0b32"
+    assert_eq(t_eq_hex(t_out, c), 1)
+}
+
+test "AES-128 encrypts the FIPS-197 C.1 block" {
+    let k: string = "000102030405060708090a0b0c0d0e0f"
+    let p: string = "00112233445566778899aabbccddeeff"
+    t_unhex(k, 16, t_key, 32)
+    t_unhex(p, 16, t_in, 16)
+    let r = aes_expand_key(t_key, 16, t_rk)
+    aes_encrypt_block(t_rk, r, t_in, t_out)
+    let c: string = "69c4e0d86a7b0430d8cdb78070b4c55a"
+    assert_eq(t_eq_hex(t_out, c), 1)
+}
+
+test "AES-256 encrypts the FIPS-197 C.3 block" {
+    let k: string = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+    let p: string = "00112233445566778899aabbccddeeff"
+    t_unhex(k, 32, t_key, 32)
+    t_unhex(p, 16, t_in, 16)
+    assert_eq(aes_expand_key(t_key, 32, t_rk), 14)
+    aes_encrypt_block(t_rk, 14, t_in, t_out)
+    let c: string = "8ea2b7ca516745bfeafc49904b496089"
+    assert_eq(t_eq_hex(t_out, c), 1)
+}
+
+test "encrypting in place gives the same block" {
+    let k: string = "000102030405060708090a0b0c0d0e0f"
+    let p: string = "00112233445566778899aabbccddeeff"
+    t_unhex(k, 16, t_key, 32)
+    t_unhex(p, 16, t_in, 16)
+    let r = aes_expand_key(t_key, 16, t_rk)
+    aes_encrypt_block(t_rk, r, t_in, t_in)
+    let c: string = "69c4e0d86a7b0430d8cdb78070b4c55a"
+    assert_eq(t_eq_hex(t_in, c), 1)
+}
+
+test "a key length other than 16 or 32 bytes is refused" {
+    assert_eq(aes_expand_key(t_key, 24, t_rk), 0 - 1)
+    assert_eq(aes_expand_key(t_key, 0, t_rk), 0 - 1)
+}

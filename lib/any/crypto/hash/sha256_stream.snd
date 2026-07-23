@@ -1,0 +1,96 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// lib/any/crypto/hash/sha256_stream.snd: SHA-256 (FIPS 180-4) over a message fed in pieces, for
+// a message too large to hold in memory at once. The state is a caller-owned i64[18] array:
+// nothing is global, so independent streams can run side by side.
+//
+//   let st: i64[18]
+//   sha256_stream_init(st)
+//   sha256_stream_update(st, p, n)      // as many times as needed: 1, or 0 for n < 0
+//   sha256_stream_final(st, out)        // writes the 32 digest bytes to out, returns 32
+//
+// Layout: words 0..8 the chaining value, word 8 the bytes fed so far, word 9 the bytes waiting in
+// the block buffer, words 10..18 the block buffer itself (8 bytes per word, little-endian).
+// Final pads the message, so the state is spent once it has been called; init starts it again.
+
+include "any/crypto/hash/sha256.snd"
+
+// Starts a fresh stream in `st`.
+pub fn sha256_stream_init(st: i64[18]) {
+    st[0] = 0x6a09e667
+    st[1] = 0xbb67ae85
+    st[2] = 0x3c6ef372
+    st[3] = 0xa54ff53a
+    st[4] = 0x510e527f
+    st[5] = 0x9b05688c
+    st[6] = 0x1f83d9ab
+    st[7] = 0x5be0cd19
+    st[8] = 0
+    st[9] = 0
+}
+
+// The full block buffer is compressed into the chaining value.
+fn sha256_stream_compress(st: i64[18]) {
+    let hv: i64[8]
+    for i in 0..8 {
+        hv[i] = st[i]
+    }
+    let blk: u8[64]
+    for k in 0..64 {
+        let wi = 10 + k / 8
+        if wi >= 10 && wi < 18 {
+            blk[k] = (st[wi] >> (8 * (k & 7))) & 0xFF
+        }
+    }
+    sha256_process_block(hv, blk)
+    for i in 0..8 {
+        st[i] = hv[i]
+    }
+}
+
+// One byte into the block buffer; a full block is compressed and the buffer emptied.
+fn sha256_stream_push(st: i64[18], c: i64) {
+    let k = st[9] & 63
+    let wi = 10 + k / 8
+    let sh = 8 * (k & 7)
+    if wi >= 10 && wi < 18 {
+        st[wi] = (st[wi] & ~(255 << sh)) | ((c & 255) << sh)
+    }
+    if k == 63 {
+        sha256_stream_compress(st)
+        st[9] = 0
+    } else {
+        st[9] = k + 1
+    }
+}
+
+// Feeds the `n` bytes of `p`, one at a time through the block buffer.
+pub fn sha256_stream_update(st: i64[18], p: u8[n], n: i64) -> i64 {
+    if n < 0 {
+        return 0
+    }
+    for i in 0..n {
+        sha256_stream_push(st, p[i])
+    }
+    st[8] = st[8] + n
+    1
+}
+
+// The padding (0x80, zeros up to 56 mod 64, the bit length big-endian) and the digest bytes.
+pub fn sha256_stream_final(st: i64[18], out: u8[32]) -> i64 {
+    let bits = st[8] * 8
+    sha256_stream_push(st, 0x80)
+    for st[9] != 56 {
+        sha256_stream_push(st, 0)
+    }
+    for i in 0..8 {
+        sha256_stream_push(st, (bits >> (56 - i * 8)) & 0xFF)
+    }
+    let hv: i64[8]
+    for i in 0..8 {
+        hv[i] = st[i]
+    }
+    sha256_digest_out(hv, out)
+    32
+}

@@ -1,0 +1,295 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// lib/any/crypto/noise/noise-ik.snd: handshake Noise IK, suite
+// Noise_IK_25519_ChaChaPoly_SHA256 (Noise Protocol Framework rev 34).
+// Authenticates client(initiator)+relay(responder), provides forward secrecy, and hides the
+// client's static identity from observers. Composes X25519 + SHA-256 +
+// HKDF + ChaCha20-Poly1305 (all verified).
+//
+// IK: the initiator transmits its static ("I") and knows in advance the
+// responder's ("K"). Messages:  → e, es, s, ss    ← e, ee, se
+//
+// State `st`: a 320-byte view reserved by the caller (let st: u8[320]). Keys and messages are
+// byte views; nothing is read or written outside them.
+
+include "any/crypto/dh/x25519.snd"
+include "any/crypto/hash/sha256.snd"
+include "any/crypto/kdf/hkdf-sha256.snd"
+include "any/crypto/aead/chacha20poly1305.snd"
+include "any/text.snd"
+
+// Layout of `st` (offsets in bytes).
+let NS_CK = 0        // chaining key (32)
+let NS_H = 32        // handshake hash (32)
+let NS_TK = 64       //     temp key for current AEAD (32)
+let NS_N = 96        // nonce counter (8, i64)
+let NS_EPRIV = 104   // ephemeral priv (32)
+let NS_EPUB = 136    // ephemeral pub (32)
+let NS_SPRIV = 168   // static priv (32)
+let NS_SPUB = 200    // static pub (32)
+let NS_RS = 232      // peer static pub (32)
+let NS_RE = 264      // peer ephemeral pub (32)
+
+// The `n` bytes of `b` from `at`, or the empty view when they do not fit.
+fn ns_view(b: u8[], at: i64, n: i64) -> u8[] {
+    if at < 0 || n < 0 || at + n > b.len { return b[0:0] }
+    b[at:at + n]
+}
+
+// A 32-byte field of the state.
+fn ns_f(st: u8[], at: i64) -> u8[] {
+    ns_view(st, at, 32)
+}
+
+// Copies `n` bytes of `src` from `sat` into `dst` from `dat`; a byte outside either view is
+// neither read nor written.
+fn ns_copy(dst: u8[], dat: i64, src: u8[], sat: i64, n: i64) {
+    let mut i = 0
+    for i < n {
+        let d = dat + i
+        let s = sat + i
+        if d >= 0 && d < dst.len && s >= 0 && s < src.len { dst[d] = src[s] }
+        i = i + 1
+    }
+}
+
+// The nonce counter n, 8 bytes little-endian at NS_N.
+fn ns_get_n(st: u8[]) -> i64 {
+    let mut v = 0
+    let mut i = 7
+    for i >= 0 {
+        let at = NS_N + i
+        if at < st.len { v = (v << 8) | st[at] }
+        i = i - 1
+    }
+    v
+}
+
+fn ns_set_n(st: u8[], v: i64) {
+    let mut c = v
+    for i in 0..8 {
+        let at = NS_N + i
+        if at < st.len { st[at] = c & 0xff }
+        c = c >>> 8
+    }
+}
+
+fn ns_x25519(scalar: u8[], u: u8[], out: u8[]) {
+    x25519(scalar, u, out)
+}
+
+fn ns_basepoint(b: u8[]) {
+    for i in 0..b.len {
+        b[i] = 0
+    }
+    if b.len > 0 { b[0] = 9 }
+}
+
+// h = SHA256(h || data[0:dlen])
+fn ns_mixhash(st: u8[], data: u8[], dlen: i64) {
+    let buf: u8[4096]
+    if dlen < 0 || dlen > data.len || 32 + dlen > 4096 { return }
+    ns_copy(buf, 0, st, NS_H, 32)
+    ns_copy(buf, 32, data, 0, dlen)
+    let bv: u8[] = ns_view(buf, 0, 32 + dlen)
+    sha256_hash(bv, 32 + dlen, ns_f(st, NS_H))
+}
+
+// ck, temp_k = HKDF(ck, input, 2); nonce n = 0
+fn ns_mixkey(st: u8[], input: u8[], ilen: i64) {
+    let prk: u8[32]
+    hkdf_extract(ns_f(st, NS_CK), 32, input, ilen, prk)
+    let out64: u8[64]
+    let noinfo: u8[] = out64[0:0]
+    hkdf_expand(prk, noinfo, 0, out64, 64)
+    ns_copy(st, NS_CK, out64, 0, 32)
+    ns_copy(st, NS_TK, out64, 32, 32)
+    ns_set_n(st, 0)
+}
+
+// 12B nonce = 4 zero bytes + 8B counter n (little-endian).
+fn ns_nonce(st: u8[], nbuf: u8[]) {
+    let mut c = ns_get_n(st)
+    for i in 0..12 {
+        if i < nbuf.len {
+            if i < 4 {
+                nbuf[i] = 0
+            } else {
+                nbuf[i] = c & 0xff
+                c = c >>> 8
+            }
+        }
+    }
+}
+
+// c = AEAD_enc(tk, nonce, ad=h, pt) into out[at..]; MixHash(c); n++. Returns len(c)=ptlen+16,
+// or -1 when it does not fit `out`.
+fn ns_encrypt_and_hash(st: u8[], pt: u8[], ptlen: i64, out: u8[], at: i64) -> i64 {
+    if ptlen < 0 || ptlen > pt.len || at < 0 || at + ptlen + 16 > out.len { return 0 - 1 }
+    let nb: u8[12]
+    ns_nonce(st, nb)
+    let ptv: u8[] = ns_view(pt, 0, ptlen)
+    let ctv: u8[] = ns_view(out, at, ptlen)
+    let tagv: u8[] = ns_view(out, at + ptlen, 16)
+    aead_seal(ns_f(st, NS_TK), nb, ns_f(st, NS_H), 32, ptv, ptlen, ctv, tagv)
+    let clen = ptlen + 16
+    ns_mixhash(st, ns_view(out, at, clen), clen)
+    ns_set_n(st, ns_get_n(st) + 1)
+    clen
+}
+
+// p = AEAD_dec(tk, nonce, ad=h, c = inb[at..at+clen]) into out; MixHash(c); n++. Returns ptlen,
+// or -1 if the tag fails or the message does not fit.
+fn ns_decrypt_and_hash(st: u8[], inb: u8[], at: i64, clen: i64, out: u8[]) -> i64 {
+    let ptlen = clen - 16
+    if ptlen < 0 || at < 0 || at + clen > inb.len || ptlen > out.len { return 0 - 1 }
+    let nb: u8[12]
+    ns_nonce(st, nb)
+    let ctv: u8[] = ns_view(inb, at, ptlen)
+    let tagv: u8[] = ns_view(inb, at + ptlen, 16)
+    let ptv: u8[] = ns_view(out, 0, ptlen)
+    let r = aead_open(ns_f(st, NS_TK), nb, ns_f(st, NS_H), 32, ctv, ptlen, tagv, ptv)
+    if r != 0 {
+        return -1
+    }
+    ns_mixhash(st, ns_view(inb, at, clen), clen)
+    ns_set_n(st, ns_get_n(st) + 1)
+    ptlen
+}
+
+// InitializeSymmetric + MixHash(empty prologue).
+fn ns_init(st: u8[]) {
+    let name_text: string = "Noise_IK_25519_ChaChaPoly_SHA256"   // 32 bytes exactly
+    let name: u8[] = text_view(name_text)
+    ns_copy(st, NS_H, name, 0, 32)
+    ns_copy(st, NS_CK, name, 0, 32)
+    ns_set_n(st, 0)
+    ns_mixhash(st, st[0:0], 0)   // MixHash(prologue = empty)
+}
+
+// ── Client (initiator) ──────────────────────────────────────────────
+fn noise_ik_client_init(st: u8[], s_priv: u8[], s_relay_pub: u8[], e_priv: u8[]) {
+    ns_init(st)
+    let bp: u8[32]
+    ns_basepoint(bp)
+    ns_copy(st, NS_SPRIV, s_priv, 0, 32)
+    ns_x25519(s_priv, bp, ns_f(st, NS_SPUB))
+    ns_copy(st, NS_RS, s_relay_pub, 0, 32)
+    ns_copy(st, NS_EPRIV, e_priv, 0, 32)
+    ns_x25519(e_priv, bp, ns_f(st, NS_EPUB))
+    ns_mixhash(st, ns_f(st, NS_RS), 32)   // pre-message: responder's static key
+}
+
+// msg1: -> e, es, s, ss, (empty payload). Returns len (96).
+fn noise_ik_client_msg1(st: u8[], out: u8[]) -> i64 {
+    let dh: u8[32]
+    // e
+    ns_copy(out, 0, st, NS_EPUB, 32)
+    ns_mixhash(st, ns_f(st, NS_EPUB), 32)
+    let mut p = 32
+    // es
+    ns_x25519(ns_f(st, NS_EPRIV), ns_f(st, NS_RS), dh)
+    ns_mixkey(st, dh, 32)
+    // s (client static key, encrypted → 48B)
+    let clen = ns_encrypt_and_hash(st, ns_f(st, NS_SPUB), 32, out, p)
+    p = p + clen
+    // ss
+    ns_x25519(ns_f(st, NS_SPRIV), ns_f(st, NS_RS), dh)
+    ns_mixkey(st, dh, 32)
+    // empty payload (handshake tag, 16B)
+    let tlen = ns_encrypt_and_hash(st, out[0:0], 0, out, p)
+    p = p + tlen
+    p
+}
+
+// Read msg2: e, ee, se, payload. 0 ok, !=0 error.
+fn noise_ik_client_msg2(st: u8[], msg2: u8[], len: i64) -> i64 {
+    if len < 48 || len > msg2.len { return 1 }
+    let dh: u8[32]
+    // e
+    ns_copy(st, NS_RE, msg2, 0, 32)
+    ns_mixhash(st, ns_f(st, NS_RE), 32)
+    // ee
+    ns_x25519(ns_f(st, NS_EPRIV), ns_f(st, NS_RE), dh)
+    ns_mixkey(st, dh, 32)
+    // se: DH(initiator static, responder ephemeral)
+    ns_x25519(ns_f(st, NS_SPRIV), ns_f(st, NS_RE), dh)
+    ns_mixkey(st, dh, 32)
+    // empty payload
+    let tmp: u8[128]
+    if ns_decrypt_and_hash(st, msg2, 32, 16, tmp) != 0 {
+        return 1
+    }
+    0
+}
+
+// ── Server (responder) ─────────────────────────────────────────────
+fn noise_ik_server_init(st: u8[], s_priv: u8[], e_priv: u8[]) {
+    ns_init(st)
+    let bp: u8[32]
+    ns_basepoint(bp)
+    ns_copy(st, NS_SPRIV, s_priv, 0, 32)
+    ns_x25519(s_priv, bp, ns_f(st, NS_SPUB))
+    ns_copy(st, NS_EPRIV, e_priv, 0, 32)
+    ns_x25519(e_priv, bp, ns_f(st, NS_EPUB))
+    ns_mixhash(st, ns_f(st, NS_SPUB), 32)   // pre-message: own static key
+}
+
+// Read msg1: e, es, s, ss, payload. Writes the client's static key. 0 ok, !=0 error.
+fn noise_ik_server_msg1(st: u8[], msg1: u8[], len: i64, s_client_pub_out: u8[]) -> i64 {
+    if len < 96 || len > msg1.len { return 1 }
+    let dh: u8[32]
+    // e
+    ns_copy(st, NS_RE, msg1, 0, 32)
+    ns_mixhash(st, ns_f(st, NS_RE), 32)
+    // es
+    ns_x25519(ns_f(st, NS_SPRIV), ns_f(st, NS_RE), dh)
+    ns_mixkey(st, dh, 32)
+    // s: decrypt client's static key (48B → 32B)
+    let rsi: u8[256]
+    if ns_decrypt_and_hash(st, msg1, 32, 48, rsi) != 32 {
+        return 1
+    }
+    ns_copy(st, NS_RS, rsi, 0, 32)
+    ns_copy(s_client_pub_out, 0, rsi, 0, 32)
+    // ss
+    ns_x25519(ns_f(st, NS_SPRIV), ns_f(st, NS_RS), dh)
+    ns_mixkey(st, dh, 32)
+    // empty payload
+    let tmp: u8[128]
+    if ns_decrypt_and_hash(st, msg1, 80, 16, tmp) != 0 {
+        return 1
+    }
+    0
+}
+
+// msg2: <- e, ee, se, empty payload. Returns len (48).
+fn noise_ik_server_msg2(st: u8[], out: u8[]) -> i64 {
+    let dh: u8[32]
+    // e
+    ns_copy(out, 0, st, NS_EPUB, 32)
+    ns_mixhash(st, ns_f(st, NS_EPUB), 32)
+    let mut p = 32
+    // ee
+    ns_x25519(ns_f(st, NS_EPRIV), ns_f(st, NS_RE), dh)
+    ns_mixkey(st, dh, 32)
+    // se: DH(responder ephemeral, initiator static)
+    ns_x25519(ns_f(st, NS_EPRIV), ns_f(st, NS_RS), dh)
+    ns_mixkey(st, dh, 32)
+    // empty payload (handshake tag)
+    let tlen = ns_encrypt_and_hash(st, out[0:0], 0, out, p)
+    p = p + tlen
+    p
+}
+
+// Split(): k_c2s (client→relay) and k_s2c (relay→client), 32B each.
+fn noise_ik_session_keys(st: u8[], k_c2s: u8[], k_s2c: u8[]) {
+    let prk: u8[32]
+    let none: u8[] = prk[0:0]
+    hkdf_extract(ns_f(st, NS_CK), 32, none, 0, prk)
+    let out64: u8[64]
+    hkdf_expand(prk, none, 0, out64, 64)
+    ns_copy(k_c2s, 0, out64, 0, 32)
+    ns_copy(k_s2c, 0, out64, 32, 32)
+}

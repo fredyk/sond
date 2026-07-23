@@ -1,0 +1,82 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// A real HTTP request/response over a loopback TCP socket, end to end in Sond: the byte
+// buffer, the arena, the HTTP layer and the socket wrappers working together. A forked child
+// is the client (sends a GET, checks the status line); the parent is the server (accepts,
+// parses the path, echoes it in a 200 response). Exit code 0 iff the client verified the
+// reply, so it doubles as an executable test of the whole stack.
+//
+//   sondc examples/host/net/http-echo/http-echo.snd -o http-echo && ./http-echo ; echo $?
+
+include "x86_64/linux/io.snd"
+include "x86_64/linux/net.snd"
+include "x86_64/linux/http.snd"
+include "x86_64/linux/sys.snd"
+include "x86_64/linux/os.snd"
+
+fn main() -> i64 {
+    let port = 48219
+    let ip = 0x7f000001                 // 127.0.0.1
+
+    let sfd = sock(AF_INET, SOCK_STREAM, 0)
+    if sfd < 0 { return 1 }
+    // The error is behind us: the listening socket is owned from here, one close_fd on
+    // every path: including the bind and listen failures.
+    let s: Sock = sfd
+    set_reuseaddr(s)
+    let sa: i64[2]
+    sockaddr_in_build(sa, ip, port)
+    if bind_sock(s, sa, 16) < 0 {
+        close_fd(s)
+        return 1
+    }
+    if listen_sock(s, 4) < 0 {
+        close_fd(s)
+        return 1
+    }
+
+    let pid = sys_fork()
+    if pid == 0 {
+        // CLIENT: connect, send a request, verify the status line, exit accordingly.
+        let cfd = sock(AF_INET, SOCK_STREAM, 0)
+        let ca: i64[2]
+        sockaddr_in_build(ca, ip, port)
+        if connect_sock(cfd, ca, 16) < 0 { os_exit(2) }
+        let request = bytes_from_str("GET /hello HTTP/1.1\r\n\r\n")
+        write_buf(cfd, bytes_data(request), bytes_len(request))
+        let rbuf: u8[256]
+        let rn = read_buf(cfd, rbuf, 256)
+        close_fd(cfd)
+        let resp = bytes_from_prefix(rbuf, rn)
+        let want = bytes_from_str("HTTP/1.1 200 OK")
+        let mut ok = 1
+        for i in 0..bytes_len(want) {
+            if bytes_get(resp, i) != bytes_get(want, i) { ok = 0 }
+        }
+        if ok == 1 { os_exit(0) } else { os_exit(3) }
+    }
+
+    // SERVER: accept one connection, parse the path, echo it back in a 200.
+    let afd = accept_sock(s, 0, 0)
+    if afd < 0 {
+        close_fd(s)
+        return 1
+    }
+    // The error is behind us: the connection is owned from here too.
+    let a: Sock = afd
+    let reqbuf: u8[256]
+    let reqn = read_buf(a, reqbuf, 256)
+    let req = bytes_from_prefix(reqbuf, reqn)
+    let body = bytes_new()
+    bytes_append_str(body, "you asked for ")
+    bytes_append(body, http_path(req))
+    let resp = http_response("200 OK", body)
+    write_buf(a, bytes_data(resp), bytes_len(resp))
+    close_fd(a)
+
+    let st: i64[1]
+    sys_wait4(pid, st, 0)
+    close_fd(s)
+    sys_exit_code(st[0])                // the client's exit status: 0 = it verified the reply
+}

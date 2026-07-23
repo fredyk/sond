@@ -1,0 +1,69 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Build SSH_MSG_NEWKEYS (message number 21), the packet the server sends right
+// after KEX_ECDH_REPLY to signal that subsequent traffic uses the newly derived
+// keys. It is a 1-byte payload wrapped in an SSH binary packet (RFC 4253 §6):
+//   [packet_length:be32][padding_length:1][payload:1][padding]
+// with the whole packet padded to a multiple of the cipher block size (8 for the
+// "none" cipher used during KEX), and padding_length in [4, 255].
+
+// The byte of `b` at `i`, or 0 outside it.
+fn b_at(b: u8[], i: i64) -> i64 {
+    if i < 0 || i >= b.len { return 0 }
+    b[i]
+}
+
+// Writes the byte `v` at `i` of `b`; outside it, nothing.
+fn b_put(b: u8[], i: i64, v: i64) {
+    if i >= 0 && i < b.len { b[i] = v }
+}
+
+fn read_be32(b: u8[], off: i64) -> i64 {
+    (b_at(b, off) << 24) | (b_at(b, off + 1) << 16) | (b_at(b, off + 2) << 8) | b_at(b, off + 3)
+}
+
+fn put32be(b: u8[], off: i64, v: i64) {
+    b_put(b, off, (v >> 24) & 0xFF)
+    b_put(b, off + 1, (v >> 16) & 0xFF)
+    b_put(b, off + 2, (v >> 8) & 0xFF)
+    b_put(b, off + 3, v & 0xFF)
+}
+
+// Wrap the 1-byte message number `msg` into an SSH packet in `buf`. Returns the
+// total wire length. Padding is zeroed here (a real server uses random bytes).
+fn build_packet1(buf: u8[], msg: i64) -> i64 {
+    let payload_len = 1
+    // Padding length so that 4 + 1 + payload_len + pad is a multiple of 8, pad >= 4.
+    let pad_len = fn(payload_len: i64) -> i64 {
+        let mut pad = 8 - ((5 + payload_len) % 8)
+        if pad < 4 { pad = pad + 8 }
+        pad
+    }
+    let pad = pad_len(payload_len)
+    let packet_length = 1 + payload_len + pad
+    put32be(buf, 0, packet_length)
+    b_put(buf, 4, pad) // padding_length
+    b_put(buf, 5, msg) // payload: the message number
+    let mut i = 0
+    for i < pad {
+        b_put(buf, 6 + i, 0)
+        i = i + 1
+    }
+    4 + packet_length
+}
+
+fn main() -> i64 {
+    let buf: u8[16] // 16 bytes is enough for a 1-byte-payload packet
+    let total = build_packet1(buf, 21) // SSH_MSG_NEWKEYS = 21
+
+    let mut ok = 1
+    if total != 16 { ok = 0 }             // 4 + 1 + 1 + 10
+    if (total % 8) != 0 { ok = 0 }        // block-aligned
+    if read_be32(buf, 0) != 12 { ok = 0 } // packet_length = padlen(1)+payload(1)+pad(10)
+    if b_at(buf, 4) != 10 { ok = 0 }      // padding_length
+    if b_at(buf, 5) != 21 { ok = 0 }      // SSH_MSG_NEWKEYS
+    if ok == 1 { print("PASS newkeys: SSH_MSG_NEWKEYS packet valid (16 bytes, block-aligned)\n") }
+    else { print("FAIL newkeys\n") }
+    0
+}

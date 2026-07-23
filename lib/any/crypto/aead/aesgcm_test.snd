@@ -1,0 +1,175 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Tests for lib/any/crypto/aead/aesgcm.snd against the test cases of the GCM specification
+// (McGrew and Viega, "The Galois/Counter Mode of Operation", test cases 1-4, 13 and 14), which
+// NIST SP 800-38D also reproduces: published answers, not this implementation's output.
+
+include "any/crypto/aead/aesgcm.snd"
+include "x86_64/linux/bytes.snd"
+include "x86_64/linux/testing.snd"
+
+let K3: string = "feffe9928665731c6d6a8f9467308308"
+let IV3: string = "cafebabefacedbaddecaf888"
+let P3: string = "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b391aafd255"
+let C3: string = "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091473f5985"
+let T3: string = "4d5c2af327cd64a62cf35abd2ba6fab4"
+let A4: string = "feedfacedeadbeeffeedfacedeadbeefabaddad2"
+let T4: string = "5bc94fbc3221a5db94fae95ae7121a47"
+
+let mut g_key: u8[32]
+let mut g_key16: u8[16]
+let mut g_iv: u8[12]
+let mut g_aad: u8[20]
+let mut g_pt: u8[64]
+let mut g_ct: u8[64]
+let mut g_back: u8[64]
+let mut g_tag: u8[16]
+
+fn g_hexval(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    c - 55
+}
+
+fn g_unhex(hexstr: string, n: i64, out: u8[cap], cap: i64) {
+    let h = bytes_from_str(hexstr)
+    for i in 0..n {
+        if i < cap {
+            out[i] = g_hexval(bytes_get(h, i * 2)) * 16 + g_hexval(bytes_get(h, i * 2 + 1))
+        }
+    }
+}
+
+fn g_eq_hex(buf: u8[cap], cap: i64, n: i64, hexstr: string) -> i64 {
+    let h = bytes_from_str(hexstr)
+    for i in 0..n {
+        if i >= cap { return 0 }
+        if buf[i] != g_hexval(bytes_get(h, i * 2)) * 16 + g_hexval(bytes_get(h, i * 2 + 1)) { return 0 }
+    }
+    1
+}
+
+fn g_zero(p: u8[n], n: i64) {
+    for i in 0..n { p[i] = 0 }
+}
+
+test "test case 1: zero key, empty message, the tag alone" {
+    g_zero(g_key[0:16], 16)
+    g_zero(g_iv[0:12], 12)
+    aes128gcm_seal(g_key[0:16], g_iv, g_aad[0:0], 0, g_pt[0:0], 0, g_ct[0:0], g_tag)
+    let t: string = "58e2fccefa7e3061367f1d57a4e7455a"
+    assert_eq(g_eq_hex(g_tag, 16, 16, t), 1)
+}
+
+test "test case 2: zero key, one zero block" {
+    g_zero(g_key[0:16], 16)
+    g_zero(g_iv[0:12], 12)
+    g_zero(g_pt[0:16], 16)
+    aes128gcm_seal(g_key[0:16], g_iv, g_aad[0:0], 0, g_pt[0:16], 16, g_ct[0:16], g_tag)
+    let c: string = "0388dace60b6a392f328c2b971b2fe78"
+    let t: string = "ab6e47d42cec13bdf53a67b21257bddf"
+    assert_eq(g_eq_hex(g_ct, 64, 16, c), 1)
+    assert_eq(g_eq_hex(g_tag, 16, 16, t), 1)
+}
+
+test "test case 3: four whole blocks without associated data" {
+    g_unhex(K3, 16, g_key, 32)
+    g_unhex(IV3, 12, g_iv, 12)
+    g_unhex(P3, 64, g_pt, 64)
+    aes128gcm_seal(g_key[0:16], g_iv, g_aad[0:0], 0, g_pt[0:64], 64, g_ct[0:64], g_tag)
+    assert_eq(g_eq_hex(g_ct, 64, 64, C3), 1)
+    assert_eq(g_eq_hex(g_tag, 16, 16, T3), 1)
+}
+
+test "test case 4: a partial last block and 20 bytes of associated data" {
+    g_unhex(K3, 16, g_key, 32)
+    g_unhex(IV3, 12, g_iv, 12)
+    g_unhex(P3, 60, g_pt, 64)
+    g_unhex(A4, 20, g_aad, 20)
+    aes128gcm_seal(g_key[0:16], g_iv, g_aad[0:20], 20, g_pt[0:60], 60, g_ct[0:60], g_tag)
+    assert_eq(g_eq_hex(g_ct, 64, 60, C3), 1)
+    assert_eq(g_eq_hex(g_tag, 16, 16, T4), 1)
+}
+
+test "test case 4 opens back to its plaintext" {
+    g_unhex(K3, 16, g_key, 32)
+    g_unhex(IV3, 12, g_iv, 12)
+    g_unhex(A4, 20, g_aad, 20)
+    g_unhex(C3, 60, g_ct, 64)
+    g_unhex(T4, 16, g_tag, 16)
+    assert_eq(aes128gcm_open(g_key[0:16], g_iv, g_aad[0:20], 20, g_ct[0:60], 60, g_tag, g_back[0:60]), 0)
+    assert_eq(g_eq_hex(g_back, 64, 60, P3), 1)
+}
+
+test "a flipped bit in the tag, the ciphertext or the associated data is refused" {
+    g_unhex(K3, 16, g_key, 32)
+    g_unhex(IV3, 12, g_iv, 12)
+    g_unhex(A4, 20, g_aad, 20)
+    g_unhex(C3, 60, g_ct, 64)
+    g_unhex(T4, 16, g_tag, 16)
+    g_tag[15] = g_tag[15] ^ 0x80
+    assert(aes128gcm_open(g_key[0:16], g_iv, g_aad[0:20], 20, g_ct[0:60], 60, g_tag, g_back[0:60]) != 0)
+    g_unhex(T4, 16, g_tag, 16)
+    g_ct[59] = g_ct[59] ^ 1
+    assert(aes128gcm_open(g_key[0:16], g_iv, g_aad[0:20], 20, g_ct[0:60], 60, g_tag, g_back[0:60]) != 0)
+    g_unhex(C3, 60, g_ct, 64)
+    g_aad[0] = g_aad[0] ^ 1
+    assert(aes128gcm_open(g_key[0:16], g_iv, g_aad[0:20], 20, g_ct[0:60], 60, g_tag, g_back[0:60]) != 0)
+}
+
+test "test cases 13 and 14: AES-256 with a zero key" {
+    g_zero(g_key[0:32], 32)
+    g_zero(g_iv[0:12], 12)
+    gcm_seal(g_key[0:32], 32, g_iv, g_aad[0:0], 0, g_pt[0:0], 0, g_ct[0:0], g_tag)
+    let t13: string = "530f8afbc74536b9a963b4f1c4cb738b"
+    assert_eq(g_eq_hex(g_tag, 16, 16, t13), 1)
+    g_zero(g_pt[0:16], 16)
+    gcm_seal(g_key[0:32], 32, g_iv, g_aad[0:0], 0, g_pt[0:16], 16, g_ct[0:16], g_tag)
+    let c14: string = "cea7403d4d606b6e074ec5d3baf39d18"
+    let t14: string = "d0d1c8a799996bf0265b98b5d48ab919"
+    assert_eq(g_eq_hex(g_ct, 64, 16, c14), 1)
+    assert_eq(g_eq_hex(g_tag, 16, 16, t14), 1)
+    assert_eq(gcm_open(g_key[0:32], 32, g_iv, g_aad[0:0], 0, g_ct[0:16], 16, g_tag, g_back[0:16]), 0)
+}
+
+test "a bad key length seals nothing and opens nothing" {
+    assert_eq(gcm_seal(g_key[0:24], 24, g_iv, g_aad[0:0], 0, g_pt[0:16], 16, g_ct[0:16], g_tag), 0 - 1)
+    assert(gcm_open(g_key[0:24], 24, g_iv, g_aad[0:0], 0, g_ct[0:16], 16, g_tag, g_back[0:16]) != 0)
+}
+
+// Test case 15 of the GCM specification / NIST SP 800-38D: a 32-byte key, 60 bytes of
+// plaintext (a partial last block) and 20 bytes of associated data. The wrappers are what the
+// TLS 1.2 record layer calls, so they get the vector, not just gcm_seal with klen 32.
+let K15: string = "feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308"
+let P15: string = "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39"
+let A15: string = "feedfacedeadbeeffeedfacedeadbeefabaddad2"
+let C15: string = "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f662"
+let T15: string = "76fc6ece0f4e1768cddf8853bb2d551b"
+
+test "test case 15: AES-256-GCM through the 256-bit wrappers" {
+    g_unhex(K15, 32, g_key, 32)
+    g_unhex(IV3, 12, g_iv, 12)
+    g_unhex(P15, 60, g_pt, 64)
+    g_unhex(A15, 20, g_aad, 20)
+    aes256gcm_seal(g_key, g_iv, g_aad[0:20], 20, g_pt[0:60], 60, g_ct[0:60], g_tag)
+    assert_eq(g_eq_hex(g_ct, 64, 60, C15), 1)
+    assert_eq(g_eq_hex(g_tag, 16, 16, T15), 1)
+    // and opens back through the matching wrapper
+    g_unhex(C15, 60, g_ct, 64)
+    g_unhex(T15, 16, g_tag, 16)
+    assert_eq(aes256gcm_open(g_key, g_iv, g_aad[0:20], 20, g_ct[0:60], 60, g_tag, g_back[0:60]), 0)
+    assert_eq(g_eq_hex(g_back, 64, 60, P15), 1)
+    // a flipped bit in the tag is refused
+    g_tag[0] = g_tag[0] ^ 1
+    assert(aes256gcm_open(g_key, g_iv, g_aad[0:20], 20, g_ct[0:60], 60, g_tag, g_back[0:60]) != 0)
+}
+
+test "test case 13: AES-256-GCM over an empty message through the wrapper" {
+    g_zero(g_key[0:32], 32)
+    g_zero(g_iv[0:12], 12)
+    aes256gcm_seal(g_key, g_iv, g_aad[0:0], 0, g_pt[0:0], 0, g_ct[0:0], g_tag)
+    let t13: string = "530f8afbc74536b9a963b4f1c4cb738b"
+    assert_eq(g_eq_hex(g_tag, 16, 16, t13), 1)
+    assert_eq(aes256gcm_open(g_key, g_iv, g_aad[0:0], 0, g_ct[0:0], 0, g_tag, g_back[0:0]), 0)
+}

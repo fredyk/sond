@@ -1,0 +1,404 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Test of x509/chain.snd against a generated ECDSA chain (lib/any/x509/gen-testchain.py): an
+// example.com leaf, its issuer CA P256, the self-signed Root P384 above it, and Root P384
+// cross-signed by Root RSA.
+
+include "any/x509/chain.snd"
+include "x86_64/linux/bytes.snd"
+include "x86_64/linux/testing.snd"
+
+let LEAF_HEX: string = "308201d230820177a003020102021469f51eb064053698dda17047e6a714830f2ea569300a06082a8648ce3d0403023048310b3009060355040613025553311f301d060355040a0c164578616d706c652054727573742053657276696365733118301606035504030c0f4578616d706c652043412050323536301e170d3236303730313030303030305a170d3236303932393030303030305a30163114301206035504030c0b6578616d706c652e636f6d3059301306072a8648ce3d020106082a8648ce3d0301070342000443aec75bc64e7dd94ffb103587504b7ed5238294f9caa78cc69cd41f74d7310aecc185f32f6bd72b82833db0e9de55dfaf60d2e5d13eb0cddfc04d4b98c96ae3a371306f300e0603551d0f0101ff04040302078030130603551d25040c300a06082b06010505070301300c0603551d130101ff04023000303a0603551d1104333031820b6578616d706c652e636f6d820f7777772e6578616d706c652e636f6d82112a2e6170692e6578616d706c652e636f6d300a06082a8648ce3d0403020349003046022100e692eeade947ff2faa95fe747aeba47ab9817321c94ea34cd51ca707abf6cf0d0221009aca629013d35325790543ed94383148834957243c6c1188146af5c14b684814"
+let CA_P256_HEX: string = "308202183082019ea00302010202147c9e837bf7c855ee5e8b4bb8df37749ace801b37300a06082a8648ce3d040303304a310b3009060355040613025553311f301d060355040a0c164578616d706c65205472757374205365727669636573311a301806035504030c114578616d706c6520526f6f742050333834301e170d3234303130313030303030305a170d3239303130313030303030305a3048310b3009060355040613025553311f301d060355040a0c164578616d706c652054727573742053657276696365733118301606035504030c0f4578616d706c6520434120503235363059301306072a8648ce3d020106082a8648ce3d03010703420004bbc3e7e14d0b19d55e892ca131bbb2acc0aab57b66d0316e9951db212bf7f4803bcf000a4c42546af6b230242e9c6e934006e1199a9b8dbba1bdb38fa22a3a83a364306230120603551d130101ff040830060101ff020100300e0603551d0f0101ff040403020186301d0603551d0e0416041462f92f092653f02959e89a8af1a75ad353c7d924301d0603551d250416301406082b0601050507030106082b06010505070302300a06082a8648ce3d04030303680030650231008aafd4ccac816c9f78cc7c24e51760afd0496a6352d9726a03340aace0457a657a97d3619683ce207e3a4eaed88fba3e023026ada876bb49c842c6787313d12da150f5266bd505ea055d2c8c469b4d9da525b2259bf9203dbc691cd3ccb554912ae8"
+// Root P384 (P-384), the self-signed root that signs CA P256: the chain is leaf <- CA P256 <- Root P384.
+let ROOT_P384_HEX: string = "308202143082019ba0030201020214555d6bce91e838b04aa964ee2414329c491f7ae3300a06082a8648ce3d040303304a310b3009060355040613025553311f301d060355040a0c164578616d706c65205472757374205365727669636573311a301806035504030c114578616d706c6520526f6f742050333834301e170d3136303130313030303030305a170d3336303130313030303030305a304a310b3009060355040613025553311f301d060355040a0c164578616d706c65205472757374205365727669636573311a301806035504030c114578616d706c6520526f6f7420503338343076301006072a8648ce3d020106052b810400220362000476bac277ca4f88dfd0df74171e75655b3f758156419f14b56987e48ad93fbf6436c7557692994f82c8f9e792d0893d514bc3d5d8945a076a3111099d5743db043c53eb6c0400ca99a157413f002535097df7f8c638ec36b280f941a1292402fea3423040300f0603551d130101ff040530030101ff300e0603551d0f0101ff040403020106301d0603551d0e04160414fae351e9df1df580e1577648950a362845635c1a300a06082a8648ce3d0403030367003064023022aae5976c13d74d42e61b065dd6389003583040e1a196d3fee6b95595caff658b82f46e4d7214d0d900292272841a1a0230541d362e1b005f46f52acd802ba21f19c11bdeee10c4cd43676af3623397ce6ebe18450feaa73dc9d99bbc2b5e802457"
+// A self-signed P-256 certificate for nonca.test with basicConstraints CA:FALSE: an
+// end-entity, NOT a CA. Used to check that a non-CA is refused as a trust anchor / issuer.
+let NONCA_HEX: string = "3082019330820139a00302010202143550f3f36faf4283b56d5e7ed7647849798070cb300a06082a8648ce3d04030230153113301106035504030c0a6e6f6e63612e74657374301e170d3236303732343031303231345a170d3336303732313031303231345a30153113301106035504030c0a6e6f6e63612e746573743059301306072a8648ce3d020106082a8648ce3d030107034200049e2870e5cb9c263eb2d0ea673564494f23dec6ec9c514afb207e30a281ce26a3505464aedbb3252d31f2728ff32318887f49fa8771fd3dd08f4b0f36267952b8a3673065301d0603551d0e04160414cea573e6c8cf3eaaacf75248dd12927f7c985379301f0603551d23041830168014cea573e6c8cf3eaaacf75248dd12927f7c98537930150603551d11040e300c820a6e6f6e63612e74657374300c0603551d130101ff04023000300a06082a8648ce3d0403020348003045022100c917e6186b7c943ee9bb1c9df3a60893784c20f485873dee02f239b227e2f1b402203bdc5b5c6900f2ad003ca364d5643fc8818e7cff4aa27aba5693a1f85f3628b1"
+// A self-signed CA:TRUE cert whose extendedKeyUsage is clientAuth only (no serverAuth): it
+// must be refused as a TLS server leaf even though everything else about it checks out.
+let CLIENTONLY_HEX: string = "308201bb30820162a00302010202145431bde47993cfcf26d33adf3669ab52321ad189300a06082a8648ce3d040302301a3118301606035504030c0f636c69656e746f6e6c792e74657374301e170d3236303732343031303933335a170d3336303732313031303933335a301a3118301606035504030c0f636c69656e746f6e6c792e746573743059301306072a8648ce3d020106082a8648ce3d03010703420004f28d9baf0e326e056e3baf59a8e2f9e9d3342cc4ce8f4ef7505613eb6ff28f0f024045df0f0e991ffb376a78e848e1cce58b44c9ed8dbbebb65c03e2aaefb149a38185308182301d0603551d0e041604146f050fa1e0dfacd17989e987a11fd28293418979301f0603551d230418301680146f050fa1e0dfacd17989e987a11fd28293418979301a0603551d1104133011820f636c69656e746f6e6c792e74657374300f0603551d130101ff040530030101ff30130603551d25040c300a06082b06010505070302300a06082a8648ce3d0403020347003044022077efa1f8f9e45cdd1682912e0cd1c6a167a95fad7be72e020274db4aa0d29f30022023c12b7ca70108fbe7b9acabca9301e3e730efdf49e88a7a8e84ff1b76aa0cb0"
+// nocertsign.test: self-signed CA:TRUE with keyUsage digitalSignature only (NO keyCertSign),
+// SAN and EKU serverAuth, so it fails only the keyCertSign requirement as a trust anchor.
+let NOCERTSIGN_HEX: string = "308201cc30820172a00302010202146f483cf9e4c90b7ccfaba9819027a481f1c5e1ee300a06082a8648ce3d040302301a3118301606035504030c0f6e6f636572747369676e2e74657374301e170d3236303732343031313835345a170d3336303732313031313835345a301a3118301606035504030c0f6e6f636572747369676e2e746573743059301306072a8648ce3d020106082a8648ce3d0301070342000465e64be65af5cf54d75df32b0eda88607295a1427ee1e5638bfe5e1db9b0bdc71d2d8d8f667a5d0fae657c21441490c32947c23476878902ab00cc08125e300ba38195308192301d0603551d0e041604144c77d72a4b89e1927b752a9ab5e71529310adc2b301f0603551d230418301680144c77d72a4b89e1927b752a9ab5e71529310adc2b301a0603551d1104133011820f6e6f636572747369676e2e74657374300f0603551d130101ff040530030101ff300e0603551d0f0101ff04040302078030130603551d25040c300a06082b06010505070301300a06082a8648ce3d0403020348003045022100aa8500d15f341145a74ddaeb66029c12d900a1af2d4284b689b3338297a2f1ca02204a436315a5d195bc67c957c72a16494572d09362fbfd8640aeddfe26bdddc14b"
+// Root P384 CROSS-SIGNED by Root RSA. Same subject and same key as the self-signed Root P384 above,
+// but issued by an older root: this is the certificate public servers send as the LAST link so
+// that clients whose store predates Root P384 still build a path. Root RSA is deliberately NOT in
+// the store here: the point is that a client must anchor below it and never look at this
+// certificate at all.
+let CROSS_P384_HEX: string = "308202b53082019da003020102021404058d035364f16e65f82006ff0835d686983573300d06092a864886f70d01010b05003049310b3009060355040613025553311f301d060355040a0c164578616d706c652054727573742053657276696365733119301706035504030c104578616d706c6520526f6f7420525341301e170d3234303130313030303030305a170d3238303130313030303030305a304a310b3009060355040613025553311f301d060355040a0c164578616d706c65205472757374205365727669636573311a301806035504030c114578616d706c6520526f6f7420503338343076301006072a8648ce3d020106052b810400220362000476bac277ca4f88dfd0df74171e75655b3f758156419f14b56987e48ad93fbf6436c7557692994f82c8f9e792d0893d514bc3d5d8945a076a3111099d5743db043c53eb6c0400ca99a157413f002535097df7f8c638ec36b280f941a1292402fea3423040300f0603551d130101ff040530030101ff300e0603551d0f0101ff040403020106301d0603551d0e04160414fae351e9df1df580e1577648950a362845635c1a300d06092a864886f70d01010b0500038201010027838af8d9da1b917608aa249508fe73213bc55c3681d2f4211646e682d655e4ff2d6a85ba1fd539e7c26ac89d0bd1e6a92c4cae3948cb7f9de3f9f3a5bde14e48f89889e89be41fd82c4424a595113088ced65cd8ceaf0b0106d3d044c99b9900a0f6df46a82aa06515ba2e950f7aac98fb2d45ad0acf89803c89072de2393c27a57b69520176bfb2936627f1ffaa9dac0b9f63553cb203217b15fe9d628608c524cc5f1ea576f8babe04437679fee35e2847a603e252fc451a4279dde39f49626ffc012054ec04ed4aba24d291bcadcd7c4df6d149b314010f52b8bd27f5d8c389f6a2a5c3157153fbd6f960b216d1968703fedc70b0d67502ff19aece5326"
+let mut c_cross384: u8[11200]
+let mut c_leaf: u8[8800]
+let mut c_ca256: u8[8800]
+let mut c_root384: u8[8800]
+let mut c_nonca: u8[8800]
+let mut c_conly: u8[8800]
+let mut c_ncs: u8[8800]
+let mut c_host: u8[512]
+
+fn chx(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    c - 55
+}
+fn cload(hex: string, dst: u8[]) -> i64 {
+    let h = bytes_from_str(hex)
+    let n = bytes_len(h) / 2
+    for i in 0..n {
+        if i < dst.len { dst[i] = (chx(bytes_get(h, 2 * i)) << 4) | chx(bytes_get(h, 2 * i + 1)) }
+    }
+    n
+}
+fn cseth(text: string) -> i64 {
+    let t = bytes_from_str(text)
+    for i in 0..bytes_len(t) { if i < 512 { c_host[i] = bytes_get(t, i) } }
+    bytes_len(t)
+}
+
+test "x509 chain: accept the example.com leaf under its issuer CA P256" {
+    cload(LEAF_HEX, c_leaf)
+    cload(CA_P256_HEX, c_ca256)
+    // signed by CA P256, names example.com, valid on 2026-07-23
+    let __s0_61: string = "example.com"
+    let __s1_61: string = "20260723000000"
+    assert_eq(x509_accept_leaf(c_leaf, 0, c_ca256, 0, c_host, cseth(__s0_61), bytes_data(bytes_from_str(__s1_61))), 1)
+    // a host it does not name is rejected
+    let __s2_65: string = "evil.example"
+    let __s3_65: string = "20260723000000"
+    assert_eq(x509_accept_leaf(c_leaf, 0, c_ca256, 0, c_host, cseth(__s2_65), bytes_data(bytes_from_str(__s3_65))), 0)
+    // outside the validity window is rejected
+    let __s4_69: string = "example.com"
+    let __s5_69: string = "20270101000000"
+    assert_eq(x509_accept_leaf(c_leaf, 0, c_ca256, 0, c_host, cseth(__s4_69), bytes_data(bytes_from_str(__s5_69))), 0)
+    // a wrong issuer (the leaf as its own issuer) fails the signature
+    let __s6_73: string = "example.com"
+    let __s7_73: string = "20260723000000"
+    assert_eq(x509_accept_leaf(c_leaf, 0, c_leaf, 0, c_host, cseth(__s6_73), bytes_data(bytes_from_str(__s7_73))), 0)
+}
+
+test "x509 chain: verify the example.com chain up to the Root P384 trust anchor" {
+    let c_chain = x509_list_new()
+    let c_roots = x509_list_new()
+    cload(LEAF_HEX, c_leaf)
+    cload(CA_P256_HEX, c_ca256)
+    cload(ROOT_P384_HEX, c_root384)
+    x509_list_set(c_chain, 0, c_leaf, c_leaf.len)
+    x509_list_set(c_chain, 1, c_ca256, c_ca256.len)
+    x509_list_set(c_roots, 0, c_root384, c_root384.len)
+    // leaf <- CA P256 (ECDSA P-256) <- Root P384 (ECDSA P-384), names example.com, valid
+    // 2026-09-01 (inside every certificate's window).
+    let __s0_87: string = "example.com"
+    let __s1_87: string = "20260901000000"
+    assert_eq(x509_verify_chain(c_chain, 2, c_roots, 1, c_host, cseth(__s0_87), bytes_data(bytes_from_str(__s1_87))), 1)
+    // a host the leaf does not name is rejected
+    let __s2_91: string = "evil.example"
+    let __s3_91: string = "20260901000000"
+    assert_eq(x509_verify_chain(c_chain, 2, c_roots, 1, c_host, cseth(__s2_91), bytes_data(bytes_from_str(__s3_91))), 0)
+    // outside the leaf's validity window is rejected
+    let __s4_95: string = "example.com"
+    let __s5_95: string = "20261101000000"
+    assert_eq(x509_verify_chain(c_chain, 2, c_roots, 1, c_host, cseth(__s4_95), bytes_data(bytes_from_str(__s5_95))), 0)
+    // an empty trust store: the top of the chain is anchored to nothing trusted
+    let __s6_99: string = "example.com"
+    let __s7_99: string = "20260901000000"
+    assert_eq(x509_verify_chain(c_chain, 2, c_roots, 0, c_host, cseth(__s6_99), bytes_data(bytes_from_str(__s7_99))), 0)
+    // Trusting the INTERMEDIATE directly is legitimate and must work: a trust anchor is a name
+    // and a key (RFC 5280 6.1.1), not necessarily a self-signed certificate, and putting CA P256 in
+    // the store is an explicit statement that CA P256 is trusted. This assertion used to expect 0,
+    // which was not a security property but an accident of requiring the TOP of the chain to be
+    // signed by a root: CA P256 does not sign itself, so it could never anchor its own leaf.
+    x509_list_set(c_roots, 0, c_ca256, c_ca256.len)
+    let __s8_108: string = "example.com"
+    let __s9_108: string = "20260901000000"
+    assert_eq(x509_verify_chain(c_chain, 2, c_roots, 1, c_host, cseth(__s8_108), bytes_data(bytes_from_str(__s9_108))), 1)
+    // But an unrelated CA in the store anchors nothing, which is the property that assertion was
+    // reaching for: Root P384 signs CA P256, it does not sign the leaf, so a chain of just the leaf
+    // has no path to it.
+    x509_list_set(c_roots, 0, c_root384, c_root384.len)
+    let __s10_115: string = "example.com"
+    let __s11_115: string = "20260901000000"
+    assert_eq(x509_verify_chain(c_chain, 1, c_roots, 1, c_host, cseth(__s10_115), bytes_data(bytes_from_str(__s11_115))), 0)
+    // an empty chain is rejected
+    let __s12_119: string = "example.com"
+    let __s13_119: string = "20260901000000"
+    assert_eq(x509_verify_chain(c_chain, 0, c_roots, 1, c_host, cseth(__s12_119), bytes_data(bytes_from_str(__s13_119))), 0)
+}
+
+test "x509 chain: basicConstraints is enforced (issuers and anchors must be CAs)" {
+    let c_chain = x509_list_new()
+    let c_roots = x509_list_new()
+    cload(LEAF_HEX, c_leaf)
+    cload(CA_P256_HEX, c_ca256)
+    cload(ROOT_P384_HEX, c_root384)
+    cload(NONCA_HEX, c_nonca)
+    // the intermediate and root are CAs; the leaf is an end-entity
+    assert_eq(x509_is_ca(c_ca256, 0), 1)
+    assert_eq(x509_is_ca(c_root384, 0), 1)
+    assert_eq(x509_is_ca(c_leaf, 0), 0)
+    assert_eq(x509_is_ca(c_nonca, 0), 0)
+    // a self-signed non-CA certificate names its host and its signature verifies, but it must
+    // NOT be accepted as a trust anchor: a non-CA cannot vouch for a chain.
+    x509_list_set(c_chain, 0, c_nonca, c_nonca.len)
+    x509_list_set(c_roots, 0, c_nonca, c_nonca.len)
+    let __s14_138: string = "nonca.test"
+    let __s15_138: string = "20270101000000"
+    assert_eq(x509_verify_chain(c_chain, 1, c_roots, 1, c_host, cseth(__s14_138), bytes_data(bytes_from_str(__s15_138))), 0)
+}
+
+test "x509 chain: a leaf whose EKU lacks serverAuth is rejected" {
+    let c_chain = x509_list_new()
+    let c_roots = x509_list_new()
+    cload(CLIENTONLY_HEX, c_conly)
+    // clientonly.test is self-signed, CA:TRUE, names its host and is valid, but its EKU is
+    // clientAuth only: it must not be accepted to authenticate a TLS server.
+    x509_list_set(c_chain, 0, c_conly, c_conly.len)
+    x509_list_set(c_roots, 0, c_conly, c_conly.len)
+    let __s16_149: string = "clientonly.test"
+    let __s17_149: string = "20270101000000"
+    assert_eq(x509_verify_chain(c_chain, 1, c_roots, 1, c_host, cseth(__s16_149), bytes_data(bytes_from_str(__s17_149))), 0)
+}
+
+test "x509 chain: a CA anchor without keyCertSign is rejected" {
+    let c_chain = x509_list_new()
+    let c_roots = x509_list_new()
+    cload(NOCERTSIGN_HEX, c_ncs)
+    // nocertsign.test is self-signed, CA:TRUE, names its host, valid, EKU serverAuth, and its
+    // signature verifies, but its keyUsage lacks keyCertSign: it must not anchor a chain.
+    x509_list_set(c_chain, 0, c_ncs, c_ncs.len)
+    x509_list_set(c_roots, 0, c_ncs, c_ncs.len)
+    let __s18_160: string = "nocertsign.test"
+    let __s19_160: string = "20270101000000"
+    assert_eq(x509_verify_chain(c_chain, 1, c_roots, 1, c_host, cseth(__s18_160), bytes_data(bytes_from_str(__s19_160))), 0)
+}
+
+// A server may append certificates ABOVE the trust anchor. Every public CA does it: the last
+// link is the anchor cross-signed by an older root, so that a client whose store predates the
+// new root can still build a path. A client that insists the TOP of the presented chain be
+// signed by a trusted root rejects those servers outright, even though the anchor is sitting
+// right there in the middle of the chain and every link below it verifies.
+//
+// This is not a corner case. Public servers send exactly this while passing the handshake and
+// the identity check, and it is the same shape as the AddTrust expiry that broke a large part
+// of the web in 2020: the certificate past the anchor was expired, and only the clients that
+// kept reading it failed.
+test "x509 chain: a certificate above the trust anchor is ignored" {
+    let c_chain = x509_list_new()
+    let c_roots = x509_list_new()
+    cload(LEAF_HEX, c_leaf)
+    cload(CA_P256_HEX, c_ca256)
+    cload(ROOT_P384_HEX, c_root384)
+    cload(CROSS_P384_HEX, c_cross384)
+    x509_list_set(c_chain, 0, c_leaf, c_leaf.len)
+    x509_list_set(c_chain, 1, c_ca256, c_ca256.len)
+    x509_list_set(c_chain, 2, c_cross384, c_cross384.len)           // Root P384 as issued by Root RSA, which is NOT trusted here
+    x509_list_set(c_roots, 0, c_root384, c_root384.len)             // Root P384 itself is trusted, and it signs CA P256
+    let __s20_184: string = "example.com"
+    let __s21_184: string = "20260901000000"
+    assert_eq(x509_verify_chain(c_chain, 3, c_roots, 1, c_host, cseth(__s20_184), bytes_data(bytes_from_str(__s21_184))), 1)
+    // and the anchor still has to be reached through verified links: break the host and it fails
+    let __s22_188: string = "evil.example"
+    let __s23_188: string = "20260901000000"
+    assert_eq(x509_verify_chain(c_chain, 3, c_roots, 1, c_host, cseth(__s22_188), bytes_data(bytes_from_str(__s23_188))), 0)
+    // with nothing trusted, three certificates are no better than two
+    let __s24_192: string = "example.com"
+    let __s25_192: string = "20260901000000"
+    assert_eq(x509_verify_chain(c_chain, 3, c_roots, 0, c_host, cseth(__s24_192), bytes_data(bytes_from_str(__s25_192))), 0)
+}
+
+// The anchor may also be the LAST certificate presented, which is what a server sends when it
+// includes its own self-signed root. Reaching it must still work, and must still be a real
+// verification rather than "it is the last one, trust it".
+test "x509 chain: the trust anchor may be the last certificate presented" {
+    let c_chain = x509_list_new()
+    let c_roots = x509_list_new()
+    cload(LEAF_HEX, c_leaf)
+    cload(CA_P256_HEX, c_ca256)
+    cload(ROOT_P384_HEX, c_root384)
+    x509_list_set(c_chain, 0, c_leaf, c_leaf.len)
+    x509_list_set(c_chain, 1, c_ca256, c_ca256.len)
+    x509_list_set(c_chain, 2, c_root384, c_root384.len)
+    x509_list_set(c_roots, 0, c_root384, c_root384.len)
+    let __s26_208: string = "example.com"
+    let __s27_208: string = "20260901000000"
+    assert_eq(x509_verify_chain(c_chain, 3, c_roots, 1, c_host, cseth(__s26_208), bytes_data(bytes_from_str(__s27_208))), 1)
+}
+
+// A trust anchor is only tried for a certificate whose issuer it names. Trying each root's key
+// on every certificate cost one signature verification per root per link (a P-384 one takes
+// hundreds of milliseconds here), and a handshake against a store of several roots ran out of
+// time before any of them could be the right one.
+test "x509 chain: a certificate names its issuer by the issuer's subject" {
+    cload(LEAF_HEX, c_leaf)
+    cload(CA_P256_HEX, c_ca256)
+    cload(ROOT_P384_HEX, c_root384)
+    cload(CROSS_P384_HEX, c_cross384)
+    assert_eq(x509_named_issuer(c_leaf, c_ca256), 1)
+    assert_eq(x509_named_issuer(c_leaf, c_root384), 0)
+    assert_eq(x509_named_issuer(c_ca256, c_root384), 1)
+    assert_eq(x509_named_issuer(c_ca256, c_cross384), 1)        // same subject, issued by Root RSA
+    assert_eq(x509_named_issuer(c_cross384, c_root384), 0)    // its issuer is Root RSA
+    assert_eq(x509_named_issuer(c_root384, c_root384), 1)     // self-signed
+}
+
+test "x509 chain: an anchor that does not name the top issuer is skipped, the right one still anchors" {
+    let c_chain = x509_list_new()
+    let c_roots = x509_list_new()
+    cload(LEAF_HEX, c_leaf)
+    cload(CA_P256_HEX, c_ca256)
+    cload(ROOT_P384_HEX, c_root384)
+    x509_list_set(c_chain, 0, c_leaf, c_leaf.len)
+    x509_list_set(c_chain, 1, c_ca256, c_ca256.len)
+    x509_list_set(c_roots, 0, c_ca256, c_ca256.len)
+    x509_list_set(c_roots, 1, c_root384, c_root384.len)
+    let h: string = "example.com"
+    let t: string = "20260901000000"
+    assert_eq(x509_verify_chain(c_chain, 2, c_roots, 2, c_host, cseth(h), bytes_data(bytes_from_str(t))), 1)
+    x509_list_set(c_roots, 0, c_root384, c_root384.len)
+    assert_eq(x509_verify_chain(c_chain, 1, c_roots, 1, c_host, cseth(h), bytes_data(bytes_from_str(t))), 0)
+}
+
+// no-digsig.test: a self-signed P-256 server certificate whose keyUsage is
+// keyEncipherment + dataEncipherment but NOT digitalSignature. Generated for this test
+// (command written here, openssl 3.0):
+//   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+//     -keyout noddedig.key -out noddedig.pem -subj "/CN=no-digsig.test" -days 9000 \
+//     -set_serial 514529260 -sha256 -addext keyUsage=critical,keyEncipherment,dataEncipherment \
+//     -addext extendedKeyUsage=serverAuth
+let NODIGSIG_HEX: string = "308201bb30820161a00302010202041eab17ed300a06082a8648ce3d04030230193117301506035504030c0e6e6f2d6469677369672e746573743020170d3236313230383231303235315a180f32303531303733303231303235315a30193117301506035504030c0e6e6f2d6469677369672e746573743059301306072a8648ce3d020106082a8648ce3d03010703420004ca183dc32b566a0e38c7a74ecb8fcdd4a6ff4f1e5aa6dd979a2efc6ed01777c9a40bf679c14c1c972b39743fcbae74c1245f42bbf6d57cada8cf8a5ac8e9b067a38194308191301d0603551d0e04160414911a5814c60eb387a001b01adbee56b71d16ec73301f0603551d23041830168014911a5814c60eb387a001b01adbee56b71d16ec73300f0603551d130101ff040530030101ff300e0603551d0f0101ff04040302043030130603551d25040c300a06082b0601050507030130190603551d1104123010820e6e6f2d6469677369672e74657374300a06082a8648ce3d0403020348003045022100a1618417dc974fe3424284e055f1a426c9fe7e4c52a2f241335d2e3b513bee8902205e5a3284a1f6b7f06de483e9275163003c46c64ad2141ffd1a4487d4502fb168"
+let mut c_nodig: u8[8800]
+
+test "x509 chain: a leaf whose keyUsage lacks digitalSignature is rejected" {
+    let c_chain = x509_list_new()
+    let c_roots = x509_list_new()
+    cload(NODIGSIG_HEX, c_nodig)
+    // everything else about the leaf is right (self-signed, names its host, valid, EKU
+    // serverAuth), but keyUsage has no digitalSignature, which a TLS 1.3 CertificateVerify
+    // needs. It must be refused as a server leaf.
+    x509_list_set(c_chain, 0, c_nodig, c_nodig.len)
+    x509_list_set(c_roots, 0, c_nodig, c_nodig.len)
+    let __s20_1: string = "no-digsig.test"
+    let __s21_1: string = "20270101000000"
+    assert_eq(x509_verify_chain(c_chain, 1, c_roots, 1, c_host, cseth(__s20_1), bytes_data(bytes_from_str(__s21_1))), 0)
+}
+
+test "x509 chain: a next certificate that is not a CA is rejected" {
+    let c_chain = x509_list_new()
+    let c_roots = x509_list_new()
+    cload(LEAF_HEX, c_leaf)
+    cload(NONCA_HEX, c_nonca)
+    cload(ROOT_P384_HEX, c_root384)
+    // the leaf names example.com and is valid, but no root here signs it, and the only
+    // next certificate is an end-entity, never a signer of another certificate.
+    x509_list_set(c_chain, 0, c_leaf, c_leaf.len)
+    x509_list_set(c_chain, 1, c_nonca, c_nonca.len)
+    x509_list_set(c_roots, 0, c_root384, c_root384.len)
+    let __s22_2: string = "example.com"
+    let __s23_2: string = "20260723000000"
+    assert_eq(x509_verify_chain(c_chain, 2, c_roots, 1, c_host, cseth(__s22_2), bytes_data(bytes_from_str(__s23_2))), 0)
+}
+
+test "x509 chain: a next certificate without keyCertSign is rejected" {
+    let c_chain = x509_list_new()
+    let c_roots = x509_list_new()
+    cload(LEAF_HEX, c_leaf)
+    cload(NOCERTSIGN_HEX, c_ncs)
+    cload(ROOT_P384_HEX, c_root384)
+    // nocertsign.test is a CA, but its keyUsage lacks keyCertSign: it must not be trusted
+    // to sign anything up the chain, anchor or not.
+    x509_list_set(c_chain, 0, c_leaf, c_leaf.len)
+    x509_list_set(c_chain, 1, c_ncs, c_ncs.len)
+    x509_list_set(c_roots, 0, c_root384, c_root384.len)
+    let __s24_3: string = "example.com"
+    let __s25_3: string = "20260723000000"
+    assert_eq(x509_verify_chain(c_chain, 2, c_roots, 1, c_host, cseth(__s24_3), bytes_data(bytes_from_str(__s25_3))), 0)
+}
+
+test "x509 chain: a CA that does not sign the certificate below it is rejected" {
+    let c_chain = x509_list_new()
+    let c_roots = x509_list_new()
+    cload(LEAF_HEX, c_leaf)
+    cload(CROSS_P384_HEX, c_cross384)
+    cload(ROOT_P384_HEX, c_root384)
+    // cross384 is a CA with keyCertSign, but it signed Root P384, not this leaf: the
+    // signature check up the chain must fail and the path reach nothing trusted.
+    x509_list_set(c_chain, 0, c_leaf, c_leaf.len)
+    x509_list_set(c_chain, 1, c_cross384, c_cross384.len)
+    x509_list_set(c_roots, 0, c_root384, c_root384.len)
+    let __s26_4: string = "example.com"
+    let __s27_4: string = "20260723000000"
+    assert_eq(x509_verify_chain(c_chain, 2, c_roots, 1, c_host, cseth(__s26_4), bytes_data(bytes_from_str(__s27_4))), 0)
+}
+
+// a test writes its fixture at computed offsets: the guard is what the prover needs
+fn tput(dst: u8[], i: i64, v: i64) {
+    if i >= 0 && i < dst.len { dst[i] = v }
+}
+
+// Hand-built Name structures of EQUAL length with different content, to pin the
+// byte-for-byte compare in x509_named_issuer (a length mismatch alone never reaches it).
+// Shape per certificate, version absent:
+//   serial 02 01 01, signature 30 02 05 00, issuer 30 05 04 03 xx xx xx, validity
+//   30 06 17 01 41 17 01 42, subject 30 05 04 03 yy yy yy, SPKI 30 0C 30 04 06 02 2A 03
+//   03 04 00 AA BB CC
+fn cnames_build(dst: u8[], issuer_last: i64, subject_last: i64) {
+    tput(dst, 0, 0x30)
+    tput(dst, 1, 0x2a)
+    tput(dst, 2, 0x30)
+    tput(dst, 3, 0x28)
+    tput(dst, 4, 0x02)
+    tput(dst, 5, 0x01)
+    tput(dst, 6, 0x01)
+    tput(dst, 7, 0x30)
+    tput(dst, 8, 0x02)
+    tput(dst, 9, 0x05)
+    tput(dst, 10, 0x00)
+    tput(dst, 11, 0x30)
+    tput(dst, 12, 0x05)
+    tput(dst, 13, 0x04)
+    tput(dst, 14, 0x03)
+    tput(dst, 15, 0x11)
+    tput(dst, 16, 0x22)
+    tput(dst, 17, issuer_last)
+    tput(dst, 18, 0x30)
+    tput(dst, 19, 0x06)
+    tput(dst, 20, 0x17)
+    tput(dst, 21, 0x01)
+    tput(dst, 22, 0x41)
+    tput(dst, 23, 0x17)
+    tput(dst, 24, 0x01)
+    tput(dst, 25, 0x42)
+    tput(dst, 26, 0x30)
+    tput(dst, 27, 0x05)
+    tput(dst, 28, 0x04)
+    tput(dst, 29, 0x03)
+    tput(dst, 30, 0x11)
+    tput(dst, 31, 0x22)
+    tput(dst, 32, subject_last)
+    tput(dst, 33, 0x30)
+    tput(dst, 34, 0x0c)
+    tput(dst, 35, 0x30)
+    tput(dst, 36, 0x04)
+    tput(dst, 37, 0x06)
+    tput(dst, 38, 0x02)
+    tput(dst, 39, 0x2a)
+    tput(dst, 40, 0x03)
+    tput(dst, 41, 0x03)
+    tput(dst, 42, 0x04)
+    tput(dst, 43, 0x00)
+    tput(dst, 44, 0xaa)
+    tput(dst, 45, 0xbb)
+    tput(dst, 46, 0xcc)
+}
+
+let mut cn_a: u8[64]
+let mut cn_b: u8[64]
+
+test "x509 chain: equal-length names that differ in a byte do not match" {
+    // A's issuer and B's subject are both 30 05 04 03 11 22 XX: same length, last byte apart.
+    cnames_build(cn_a, 0x33, 0x44)
+    cnames_build(cn_b, 0x55, 0x33)          // B's subject == A's issuer: must match
+    assert_eq(x509_named_issuer(cn_a, cn_b), 1)
+    cnames_build(cn_b, 0x55, 0x34)          // one byte different: must not match
+    assert_eq(x509_named_issuer(cn_a, cn_b), 0)
+}

@@ -1,0 +1,122 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// lib/any/crypto/hash/sha3_test.snd: SHA-3 / SHAKE tests against NIST FIPS 202 vectors.
+
+include "any/text.snd"
+include "any/crypto/hash/sha3.snd"
+include "x86_64/linux/testing.snd"
+
+// The hex digit h as its value (lower case).
+fn hex_byte(h: i64) -> i64 {
+    if h >= 48 && h <= 57 { return h - 48 }
+    if h >= 97 && h <= 102 { return h - 87 }
+    h - 55
+}
+
+// 1 when the first `n` bytes of `out` spell the lowercase hex `hex`.
+fn buf_eq_hex(out: u8[], n: i64, hex: string) -> i64 {
+    let hx: u8[] = text_view(hex)
+    if n < 0 || n > out.len { return 0 }
+    let mut d = 0
+    for i in 0..n {
+        if i < out.len {
+            let b = (hex_byte(if i * 2 < hx.len { hx[i * 2] } else { 0 }) << 4) | hex_byte(if i * 2 + 1 < hx.len { hx[i * 2 + 1] } else { 0 })
+            if out[i] != b { d = 1 }
+        }
+    }
+    1 - d
+}
+
+// The three bytes of "abc".
+fn abc(msg: u8[3]) {
+    msg[0] = 97
+    msg[1] = 98
+    msg[2] = 99
+}
+
+// SHA3-256 of "" = a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a
+test "sha3_256_empty" {
+    let empty: u8[1]
+    let out: u8[32]
+    assert_eq(sha3_256_hash(empty, 0, out), 32)
+    let want: string = "a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a"
+    assert_eq(buf_eq_hex(out, 32, want), 1)
+}
+
+// SHA3-256 of "abc" = 3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532
+test "sha3_256_abc" {
+    let msg: u8[3]
+    abc(msg)
+    let out: u8[32]
+    assert_eq(sha3_256_hash(msg, 3, out), 32)
+    let want: string = "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532"
+    assert_eq(buf_eq_hex(out, 32, want), 1)
+}
+
+// SHA3-512 of "" = a69f73cca23a9ac5c8b567dc185a756e97c982164fe25859e0d1dcc1475c80a615b2123af1f5f94c11e3e9402c3ac558f500199d95b6d3e301758586281dcd26
+test "sha3_512_empty" {
+    let empty: u8[1]
+    let out: u8[64]
+    assert_eq(sha3_512_hash(empty, 0, out), 64)
+    let want: string = "a69f73cca23a9ac5c8b567dc185a756e97c982164fe25859e0d1dcc1475c80a615b2123af1f5f94c11e3e9402c3ac558f500199d95b6d3e301758586281dcd26"
+    assert_eq(buf_eq_hex(out, 64, want), 1)
+}
+
+// SHA3-512 of "abc" = b751850b1a57168a5693cd924b6b096e08f621827444f70d884f5d0240d2712e10e116e9192af3c91a7ec57647e3934057340b4cf408d5a56592f8274eec53f0
+test "sha3_512_abc" {
+    let msg: u8[3]
+    abc(msg)
+    let out: u8[64]
+    assert_eq(sha3_512_hash(msg, 3, out), 64)
+    let want: string = "b751850b1a57168a5693cd924b6b096e08f621827444f70d884f5d0240d2712e10e116e9192af3c91a7ec57647e3934057340b4cf408d5a56592f8274eec53f0"
+    assert_eq(buf_eq_hex(out, 64, want), 1)
+}
+
+// SHAKE128 of "" (32 bytes) = 7f9c2ba4e88f827d616045507605853ed73b8093f6efbc88eb1a6eacfa66ef26
+test "shake128_empty_32" {
+    let empty: u8[1]
+    let out: u8[32]
+    assert_eq(shake128(empty, 0, out, 32), 32)
+    let want: string = "7f9c2ba4e88f827d616045507605853ed73b8093f6efbc88eb1a6eacfa66ef26"
+    assert_eq(buf_eq_hex(out, 32, want), 1)
+}
+
+// SHAKE256 of "" (32 bytes) = 46b9dd2b0ba88d13233b3feb743eeb243fcd52ea62b81b82b50c27646ed5762f
+test "shake256_empty_32" {
+    let empty: u8[1]
+    let out: u8[32]
+    assert_eq(shake256(empty, 0, out, 32), 32)
+    let want: string = "46b9dd2b0ba88d13233b3feb743eeb243fcd52ea62b81b82b50c27646ed5762f"
+    assert_eq(buf_eq_hex(out, 32, want), 1)
+}
+
+// SHAKE256 of "" (64 bytes): full NIST vector
+test "shake256_empty_64" {
+    let empty: u8[1]
+    let out: u8[64]
+    assert_eq(shake256(empty, 0, out, 64), 64)
+    let want: string = "46b9dd2b0ba88d13233b3feb743eeb243fcd52ea62b81b82b50c27646ed5762fd75dc4ddd8c0f200cb05019d67b592f6fc821c49479ab48640292eacb3b7c4be"
+    assert_eq(buf_eq_hex(out, 64, want), 1)
+}
+
+// SHA3-256 of 200 bytes of 0x00
+test "sha3_256_200_zeroes" {
+    let msg: u8[200]
+    for i in 0..200 { msg[i] = 0 }
+    let out: u8[32]
+    assert_eq(sha3_256_hash(msg, 200, out), 32)
+    let want: string = "2b43036c229ba512995f91fdb46fcd5327a4dc834d86d6e0f58a08053346dc2e"
+    assert_eq(buf_eq_hex(out, 32, want), 1)
+}
+
+// A range that does not fit its slice writes nothing and says so.
+test "sha3: a message or a digest that does not fit is refused" {
+    let msg: u8[3]
+    abc(msg)
+    let short: u8[16]
+    assert_eq(sha3_256_hash(msg, 3, short), 0 - 1)
+    let out: u8[32]
+    assert_eq(sha3_256_hash(msg, 4, out), 0 - 1)
+    assert_eq(shake128(msg, 3, out, 33), 0 - 1)
+}

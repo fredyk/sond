@@ -1,0 +1,368 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// lib/any/crypto/rsa/rsa.snd: RSA signature VERIFICATION for any modulus from 2048 to 4096
+// bits (RFC 8017), with PKCS#1 v1.5 (§8.2.2) and PSS (§8.1.2, MGF1 on the same hash, salt
+// length = hash length, which is what TLS 1.3 and X.509 use), each over SHA-256, SHA-384 or
+// SHA-512, and any odd public exponent >= 3.
+//
+// The size comes from the modulus and the products are taken in Montgomery form (CIOS), so a
+// 4096-bit verify costs 17 k^2-limb products instead of 17 bit-serial divisions.
+//
+// Numbers are k little-endian 32-bit limbs held in i64 words (k = ceil(nlen / 4) <= 128).
+// A 32x32 product plus two 32-bit addends is at most 2^64 - 1, so every intermediate is exact
+// as a bit pattern; carries are taken with the logical shift `>>>`, never `>>`.
+//
+// API (all return 1 if the signature is valid, else 0):
+//   rsa_verify_pkcs1v15(n, nlen, e, sig, siglen, hash, alg)
+//   rsa_verify_pss(n, nlen, e, sig, siglen, hash, alg)
+//     n: big-endian modulus, nlen bytes, no leading zero byte (256..512)
+//     sig: big-endian signature, exactly nlen bytes
+//     hash: the digest of the signed message, rsa_hash_len(alg) bytes
+//     alg: RSA_SHA256, RSA_SHA384 or RSA_SHA512
+//   rsa_hash_len(alg) -> 32 / 48 / 64, or 0 for an unknown alg
+//   rsa_hash(alg, msg, len, out)   the digest of msg[0..len) with alg, in the first
+//     rsa_hash_len(alg) bytes of the 64-byte `out`; a `hash` argument is such a buffer
+
+include "any/crypto/hash/sha256.snd"
+include "any/crypto/hash/sha512.snd"
+
+let RSA_SHA256 = 1
+let RSA_SHA384 = 2
+let RSA_SHA512 = 3
+
+let RSAG_MASK = 0xFFFFFFFF
+let RSAG_MIN_BYTES = 256
+let RSAG_MAX_BYTES = 512
+let RSAG_LIMBS = 130            // 128 limbs of a 4096-bit number + the two CIOS carry words
+
+fn rsa_hash_len(alg: i64) -> i64 {
+    if alg == RSA_SHA256 { return 32 }
+    if alg == RSA_SHA384 { return 48 }
+    if alg == RSA_SHA512 { return 64 }
+    0
+}
+
+fn rsa_hash(alg: i64, msg: u8[len], len: i64, out: u8[64]) {
+    if alg == RSA_SHA256 { sha256_hash(msg, len, out[0:32]) }
+    if alg == RSA_SHA384 { sha384_hash(msg, len, out[0:48]) }
+    if alg == RSA_SHA512 { sha512_hash(msg, len, out) }
+}
+
+// ── limbs ────────────────────────────────────────────────────────────────────
+
+// Loads nlen big-endian bytes into k = ceil(nlen/4) limbs.
+fn rsag_load(bytes: u8[nlen], nlen: i64, out: i64[130], k: i64) {
+    let mut i = 0
+    for i < k && i < 130 { out[i] = 0; i = i + 1 }
+    let mut b = 0
+    for b >= 0 && b < nlen {
+        let p = nlen - 1 - b                        // byte weight, 0 = least significant
+        let l = p >>> 2
+        if l >= 0 && l < 130 { out[l] = out[l] | (bytes[b] << (8 * (p & 3))) }
+        b = b + 1
+    }
+}
+
+// Stores k limbs as nlen big-endian bytes.
+
+// -1, 0, 1 as a <, ==, > b (k limbs each).
+fn rsag_cmp(a: i64[130], b: i64[130], k: i64) -> i64 {
+    let mut i = k - 1
+    for i >= 0 && i < 130 {
+        if a[i] < b[i] { return 0 - 1 }
+        if a[i] > b[i] { return 1 }
+        i = i - 1
+    }
+    0
+}
+
+// a -= b over k limbs (a >= b, or a carries an implicit top word the borrow cancels).
+fn rsag_sub(a: i64[130], b: i64[130], k: i64) {
+    let mut borrow = 0
+    let mut i = 0
+    for i < k && i < 130 {
+        let d = a[i] - b[i] - borrow
+        if d < 0 {
+            a[i] = d + 0x100000000
+            borrow = 1
+        } else {
+            a[i] = d
+            borrow = 0
+        }
+        i = i + 1
+    }
+}
+
+fn rsag_copy(dst: i64[130], src: i64[130], k: i64) {
+    let mut i = 0
+    for i < k && i < 130 { dst[i] = src[i]; i = i + 1 }
+}
+
+// -n^-1 mod 2^32 for odd n0, by Newton's iteration (each step doubles the correct bits;
+// n0 * n0 = 1 mod 8 gives the first three).
+
+// out = a * b * R^-1 mod n (R = 2^(32k)), a, b < n. `t` is k+2 words of scratch.
+fn rsag_mont(a: i64[130], b: i64[130], n: i64[130], n0inv: i64, k: i64, t: i64[130], out: i64[130]) {
+    if k >= 1 && k < 129 {                          // k + 1 < 130 words, as rsag_public sizes them
+        let mut i = 0
+        for i < k + 2 && i < 130 { t[i] = 0; i = i + 1 }
+        i = 0
+        for i < k && i < 130 {
+            let bi = b[i]
+            let mut c = 0
+            let mut j = 0
+            for j < k && j < 130 {
+                let s = t[j] + a[j] * bi + c
+                t[j] = s & RSAG_MASK
+                c = s >>> 32
+                j = j + 1
+            }
+            let s1 = t[k] + c
+            t[k] = s1 & RSAG_MASK
+            t[k + 1] = s1 >>> 32
+            let m = (t[0] * n0inv) & RSAG_MASK
+            let s2 = t[0] + m * n[0]
+            c = s2 >>> 32
+            j = 1
+            for j < k && j < 130 {
+                let s = t[j] + m * n[j] + c
+                t[j - 1] = s & RSAG_MASK
+                c = s >>> 32
+                j = j + 1
+            }
+            let s3 = t[k] + c
+            t[k - 1] = s3 & RSAG_MASK
+            t[k] = t[k + 1] + (s3 >>> 32)
+            i = i + 1
+        }
+        // t < 2n: one conditional subtraction (t[k] is the word above the k limbs)
+        if t[k] != 0 || rsag_cmp(t, n, k) >= 0 { rsag_sub(t, n, k) }
+        rsag_copy(out, t, k)
+    }
+}
+
+// r = R^2 mod n, by doubling 1 modulo n 2*32*k times. `r` has k+1 words.
+fn rsag_r2(n: i64[130], k: i64, r: i64[130]) {
+    let mut i = 0
+    for i <= k && i < 130 { r[i] = 0; i = i + 1 }
+    r[0] = 1
+    let mut s = 0
+    for s < 64 * k {
+        let mut carry = 0
+        i = 0
+        for i <= k && i < 130 {
+            let v = (r[i] << 1) | carry
+            carry = (r[i] >>> 31) & 1
+            r[i] = v & RSAG_MASK
+            i = i + 1
+        }
+        if k >= 0 && k < 130 {
+            if r[k] != 0 || rsag_cmp(r, n, k) >= 0 {
+                rsag_sub(r, n, k)
+                r[k] = 0
+            }
+        }
+        s = s + 1
+    }
+}
+
+// em = sig^e mod n as nlen big-endian bytes. Returns 1, or 0 when the inputs are not an RSA
+// public operation this verifier accepts (size, odd modulus without a leading zero byte,
+// signature as long as the modulus and below it, odd e >= 3).
+fn rsag_public(nb: u8[nlen], nlen: i64, e: i64, sb: u8[siglen], siglen: i64, em: u8[512]) -> i64 {
+    if nlen < RSAG_MIN_BYTES || nlen > RSAG_MAX_BYTES { return 0 }
+    if siglen != nlen { return 0 }
+    if nb[0] == 0 { return 0 }
+    if (nb[nlen - 1] & 1) == 0 { return 0 }
+    if e < 3 || (e & 1) == 0 { return 0 }
+    let k = (nlen + 3) >>> 2
+    let n: i64[130]
+    let s: i64[130]
+    let r2: i64[130]
+    let x: i64[130]
+    let acc: i64[130]
+    let tmp: i64[130]
+    let one: i64[130]
+    let t: i64[130]
+    rsag_load(nb, nlen, n, k)
+    rsag_load(sb, nlen, s, k)
+    if rsag_cmp(s, n, k) >= 0 { return 0 }
+    let rsag_n0inv = fn(n0: i64) -> i64 {
+        let mut inv = n0
+        let mut i = 0
+        for i < 5 {
+            inv = (inv * ((2 - n0 * inv) & RSAG_MASK)) & RSAG_MASK
+            i = i + 1
+        }
+        (0 - inv) & RSAG_MASK
+    }
+    let n0inv = rsag_n0inv(n[0])
+    rsag_r2(n, k, r2)
+    rsag_mont(s, r2, n, n0inv, k, t, x)              // x = s in Montgomery form
+    rsag_copy(acc, x, k)
+    let mut top = 62
+    for ((e >>> top) & 1) == 0 { top = top - 1 }
+    let mut bit = top - 1
+    for bit >= 0 {
+        rsag_mont(acc, acc, n, n0inv, k, t, tmp)
+        rsag_copy(acc, tmp, k)
+        if ((e >>> bit) & 1) == 1 {
+            rsag_mont(acc, x, n, n0inv, k, t, tmp)
+            rsag_copy(acc, tmp, k)
+        }
+        bit = bit - 1
+    }
+    let mut i = 0
+    for i < k { one[i] = 0; i = i + 1 }
+    one[0] = 1
+    rsag_mont(acc, one, n, n0inv, k, t, tmp)         // out of Montgomery form
+    let rsag_store = fn(a: i64[130], out: u8[512], nlen: i64) {
+        let mut b = 0
+        for b >= 0 && b < nlen {
+            let p = nlen - 1 - b
+            let l = p >>> 2
+            if b < 512 && l >= 0 && l < 130 { out[b] = (a[l] >>> (8 * (p & 3))) & 0xFF }
+            b = b + 1
+        }
+    }
+    rsag_store(tmp, em, nlen)
+    1
+}
+
+// ── PKCS#1 v1.5 ──────────────────────────────────────────────────────────────
+
+// The DigestInfo prefix (19 bytes) of alg into out; returns 19, or 0 for an unknown alg.
+fn rsag_digest_info(alg: i64, out: u8[19]) -> i64 {
+    let hl = rsa_hash_len(alg)
+    if hl == 0 { return 0 }
+    // 30 (len) 30 0d 06 09 60 86 48 01 65 03 04 02 (id) 05 00 04 (hl)
+    out[0] = 0x30
+    out[1] = 17 + hl
+    out[2] = 0x30
+    out[3] = 0x0d
+    out[4] = 0x06
+    out[5] = 0x09
+    out[6] = 0x60
+    out[7] = 0x86
+    out[8] = 0x48
+    out[9] = 0x01
+    out[10] = 0x65
+    out[11] = 0x03
+    out[12] = 0x04
+    out[13] = 0x02
+    out[14] = alg
+    out[15] = 0x05
+    out[16] = 0x00
+    out[17] = 0x04
+    out[18] = hl
+    19
+}
+
+fn rsa_verify_pkcs1v15(n: u8[nlen], nlen: i64, e: i64, sig: u8[siglen], siglen: i64, hash: u8[64], alg: i64) -> i64 {
+    let hl = rsa_hash_len(alg)
+    if hl == 0 { return 0 }
+    let em: u8[512]
+    if rsag_public(n, nlen, e, sig, siglen, em) != 1 { return 0 }
+    // EM = 00 01 FF..FF 00 DigestInfo Hash, compared as a whole against the one expected
+    let di: u8[19]
+    rsag_digest_info(alg, di)
+    let ps = nlen - 3 - 19 - hl
+    if em[0] != 0 || em[1] != 1 { return 0 }
+    for i in 0..ps {
+        if em[(2 + i) & 511] != 0xFF { return 0 }
+    }
+    if em[(2 + ps) & 511] != 0 { return 0 }
+    let d = 3 + ps
+    for i in 0..19 {
+        if em[(d + i) & 511] != di[i] { return 0 }
+    }
+    for i in 0..hl {
+        if em[(d + 19 + i) & 511] != hash[i & 63] { return 0 }
+    }
+    1
+}
+
+// ── PSS ──────────────────────────────────────────────────────────────────────
+
+// MGF1 with alg: XORs masklen mask bytes from seed (seedlen <= 64) into buf.
+fn rsag_mgf1_xor(alg: i64, seed: u8[64], seedlen: i64, buf: u8[512], masklen: i64) {
+    let hl = rsa_hash_len(alg)
+    let mgfin: u8[72]
+    for i in 0..seedlen { mgfin[i & 63] = seed[i & 63] }
+    let dg: u8[64]
+    let mut counter = 0
+    let mut off = 0
+    for off < masklen {
+        if seedlen >= 0 && seedlen <= 64 {
+            mgfin[seedlen] = (counter >>> 24) & 0xff
+            mgfin[seedlen + 1] = (counter >>> 16) & 0xff
+            mgfin[seedlen + 2] = (counter >>> 8) & 0xff
+            mgfin[seedlen + 3] = counter & 0xff
+        }
+        let block: u8[] = mgfin
+        rsa_hash(alg, block[0:(seedlen + 4) % 72], (seedlen + 4) % 72, dg)
+        let mut j = 0
+        for j < hl && off + j < masklen {
+            buf[(off + j) & 511] = buf[(off + j) & 511] ^ dg[j & 63]
+            j = j + 1
+        }
+        off = off + hl
+        counter = counter + 1
+    }
+}
+
+fn rsa_verify_pss(n: u8[nlen], nlen: i64, e: i64, sig: u8[siglen], siglen: i64, hash: u8[64], alg: i64) -> i64 {
+    let hl = rsa_hash_len(alg)
+    if hl == 0 { return 0 }
+    let full: u8[512]
+    if rsag_public(n, nlen, e, sig, siglen, full) != 1 { return 0 }
+    // modBits from the top byte; emBits = modBits - 1, emLen = ceil(emBits / 8)
+    if nlen < 1 { return 0 }
+    let mut topbits = 8
+    for ((n[0] >>> (topbits - 1)) & 1) == 0 { topbits = topbits - 1 }
+    let modbits = 8 * (nlen - 1) + topbits
+    let embits = modbits - 1
+    let emlen = (embits + 7) >>> 3
+    let mut base = 0                                 // where EM starts inside `full`
+    if emlen < nlen {
+        if full[0] != 0 { return 0 }
+        base = 1
+    }
+    let slen = hl
+    if emlen < hl + slen + 2 { return 0 }
+    if full[(base + emlen - 1) & 511] != 0xbc { return 0 }
+    let dblen = emlen - hl - 1
+    let zbits = 8 * emlen - embits                   // leftmost bits of maskedDB that must be 0
+    let topmask = (0xFF >>> zbits) & 0xFF
+    if (full[base & 511] & (0xFF ^ topmask)) != 0 { return 0 }
+    let db: u8[512]
+    for i in 0..dblen { db[i & 511] = full[(base + i) & 511] }
+    let h: u8[64]
+    for i in 0..hl { h[i & 63] = full[(base + dblen + i) & 511] }
+    rsag_mgf1_xor(alg, h, hl, db, dblen)
+    db[0] = db[0] & topmask
+    let pslen = emlen - hl - slen - 2
+    for i in 0..pslen {
+        if db[i & 511] != 0 { return 0 }
+    }
+    if db[pslen & 511] != 1 { return 0 }
+    // M' = 8 zero bytes || mHash || salt; H' = Hash(M') must equal H
+    let mp: u8[136]
+    for i in 0..8 { mp[i] = 0 }
+    for i in 0..hl {
+        let at = 8 + i
+        if at >= 0 && at < 136 { mp[at] = hash[i & 63] }
+    }
+    for i in 0..slen {
+        let at = 8 + hl + i
+        if at >= 0 && at < 136 { mp[at] = db[(dblen - slen + i) & 511] }
+    }
+    let hp: u8[64]
+    let whole: u8[] = mp
+    rsa_hash(alg, whole[0:(8 + hl + slen) % 137], (8 + hl + slen) % 137, hp)
+    for i in 0..hl {
+        if hp[i & 63] != h[i & 63] { return 0 }
+    }
+    1
+}

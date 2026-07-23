@@ -1,0 +1,349 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Clean-room SSH KEXINIT build/parse from RFC 4253/4251. Original work; no
+// third-party source copied.
+
+unsafe
+
+fn write_u32be(buf: i64, pos: i64, val: i64) -> i64 {
+    unsafe {
+        *((buf + pos) as *u8) = (val >> 24) & 0xFF
+        *((buf + pos + 1) as *u8) = (val >> 16) & 0xFF
+        *((buf + pos + 2) as *u8) = (val >> 8) & 0xFF
+        *((buf + pos + 3) as *u8) = val & 0xFF
+    }
+    pos + 4
+}
+
+fn read_u32be(buf: i64, pos: i64) -> i64 {
+    unsafe { (*((buf + pos) as *u8) << 24) | (*((buf + pos + 1) as *u8) << 16) | (*((buf + pos + 2) as *u8) << 8) | *((buf + pos + 3) as *u8) }
+}
+
+fn print_buf(buf: i64, offset: i64, n: i64) -> i64 {
+    let mut i = 0
+    for i < n {
+        unsafe { print_char(*((buf + offset + i) as *u8)) }
+        i = i + 1
+    }
+    0
+}
+
+fn build_kexinit(buf: i64) -> i64 {
+    let mut pos = 0
+
+    // SSH_MSG_KEXINIT = 20
+    unsafe {
+        *(buf as *u8) = 20
+        pos = 1
+
+        // 16-byte cookie (fixed demo bytes)
+        *((buf + 1) as *u8) = 0xDE
+        *((buf + 2) as *u8) = 0xAD
+        *((buf + 3) as *u8) = 0xBE
+        *((buf + 4) as *u8) = 0xEF
+        *((buf + 5) as *u8) = 0xCA
+        *((buf + 6) as *u8) = 0xFE
+        *((buf + 7) as *u8) = 0xBA
+        *((buf + 8) as *u8) = 0xBE
+        *((buf + 9) as *u8) = 0x01
+        *((buf + 10) as *u8) = 0x02
+        *((buf + 11) as *u8) = 0x03
+        *((buf + 12) as *u8) = 0x04
+        *((buf + 13) as *u8) = 0x05
+        *((buf + 14) as *u8) = 0x06
+        *((buf + 15) as *u8) = 0x07
+        *((buf + 16) as *u8) = 0x08
+    }
+    pos = 17
+
+    // kex_algorithms = "curve25519-sha256" (17 bytes)
+    pos = write_u32be(buf, pos, 17)
+    unsafe {
+        *((buf + pos) as *u8) = 99
+        *((buf + pos + 1) as *u8) = 117
+        *((buf + pos + 2) as *u8) = 114
+        *((buf + pos + 3) as *u8) = 118
+        *((buf + pos + 4) as *u8) = 101
+        *((buf + pos + 5) as *u8) = 50
+        *((buf + pos + 6) as *u8) = 53
+        *((buf + pos + 7) as *u8) = 53
+        *((buf + pos + 8) as *u8) = 49
+        *((buf + pos + 9) as *u8) = 57
+        *((buf + pos + 10) as *u8) = 45
+        *((buf + pos + 11) as *u8) = 115
+        *((buf + pos + 12) as *u8) = 104
+        *((buf + pos + 13) as *u8) = 97
+        *((buf + pos + 14) as *u8) = 50
+        *((buf + pos + 15) as *u8) = 53
+        *((buf + pos + 16) as *u8) = 54
+    }
+    pos = pos + 17
+
+    // server_host_key_algorithms = "ssh-ed25519" (11 bytes)
+    pos = write_u32be(buf, pos, 11)
+    unsafe {
+        *((buf + pos) as *u8) = 115
+        *((buf + pos + 1) as *u8) = 115
+        *((buf + pos + 2) as *u8) = 104
+        *((buf + pos + 3) as *u8) = 45
+        *((buf + pos + 4) as *u8) = 101
+        *((buf + pos + 5) as *u8) = 100
+        *((buf + pos + 6) as *u8) = 50
+        *((buf + pos + 7) as *u8) = 53
+        *((buf + pos + 8) as *u8) = 53
+        *((buf + pos + 9) as *u8) = 49
+        *((buf + pos + 10) as *u8) = 57
+        pos = pos + 11
+
+        // encryption_algorithms_c2s = "chacha20-poly1305@openssh.com" (29 bytes)
+        pos = write_u32be(buf, pos, 29)
+        *((buf + pos) as *u8) = 99
+        *((buf + pos + 1) as *u8) = 104
+        *((buf + pos + 2) as *u8) = 97
+        *((buf + pos + 3) as *u8) = 99
+        *((buf + pos + 4) as *u8) = 104
+    }
+    unsafe {
+        *((buf + pos + 5) as *u8) = 97
+        *((buf + pos + 6) as *u8) = 50
+        *((buf + pos + 7) as *u8) = 48
+        *((buf + pos + 8) as *u8) = 45
+        *((buf + pos + 9) as *u8) = 112
+        *((buf + pos + 10) as *u8) = 111
+        *((buf + pos + 11) as *u8) = 108
+        *((buf + pos + 12) as *u8) = 121
+        *((buf + pos + 13) as *u8) = 49
+        *((buf + pos + 14) as *u8) = 51
+        *((buf + pos + 15) as *u8) = 48
+        *((buf + pos + 16) as *u8) = 53
+        *((buf + pos + 17) as *u8) = 64
+        *((buf + pos + 18) as *u8) = 111
+        *((buf + pos + 19) as *u8) = 112
+        *((buf + pos + 20) as *u8) = 101
+        *((buf + pos + 21) as *u8) = 110
+        *((buf + pos + 22) as *u8) = 115
+        *((buf + pos + 23) as *u8) = 115
+        *((buf + pos + 24) as *u8) = 104
+    }
+    unsafe {
+        *((buf + pos + 25) as *u8) = 46
+        *((buf + pos + 26) as *u8) = 99
+        *((buf + pos + 27) as *u8) = 111
+        *((buf + pos + 28) as *u8) = 109
+        pos = pos + 29
+
+        // encryption_algorithms_s2c = "chacha20-poly1305@openssh.com" (29 bytes)
+        pos = write_u32be(buf, pos, 29)
+        *((buf + pos) as *u8) = 99
+        *((buf + pos + 1) as *u8) = 104
+        *((buf + pos + 2) as *u8) = 97
+        *((buf + pos + 3) as *u8) = 99
+        *((buf + pos + 4) as *u8) = 104
+        *((buf + pos + 5) as *u8) = 97
+        *((buf + pos + 6) as *u8) = 50
+        *((buf + pos + 7) as *u8) = 48
+        *((buf + pos + 8) as *u8) = 45
+        *((buf + pos + 9) as *u8) = 112
+        *((buf + pos + 10) as *u8) = 111
+        *((buf + pos + 11) as *u8) = 108
+    }
+    unsafe {
+        *((buf + pos + 12) as *u8) = 121
+        *((buf + pos + 13) as *u8) = 49
+        *((buf + pos + 14) as *u8) = 51
+        *((buf + pos + 15) as *u8) = 48
+        *((buf + pos + 16) as *u8) = 53
+        *((buf + pos + 17) as *u8) = 64
+        *((buf + pos + 18) as *u8) = 111
+        *((buf + pos + 19) as *u8) = 112
+        *((buf + pos + 20) as *u8) = 101
+        *((buf + pos + 21) as *u8) = 110
+        *((buf + pos + 22) as *u8) = 115
+        *((buf + pos + 23) as *u8) = 115
+        *((buf + pos + 24) as *u8) = 104
+        *((buf + pos + 25) as *u8) = 46
+        *((buf + pos + 26) as *u8) = 99
+        *((buf + pos + 27) as *u8) = 111
+        *((buf + pos + 28) as *u8) = 109
+    }
+    pos = pos + 29
+
+    // mac_algorithms_c2s = "hmac-sha2-256" (13 bytes)
+    pos = write_u32be(buf, pos, 13)
+    unsafe {
+        *((buf + pos) as *u8) = 104
+        *((buf + pos + 1) as *u8) = 109
+        *((buf + pos + 2) as *u8) = 97
+        *((buf + pos + 3) as *u8) = 99
+        *((buf + pos + 4) as *u8) = 45
+        *((buf + pos + 5) as *u8) = 115
+        *((buf + pos + 6) as *u8) = 104
+        *((buf + pos + 7) as *u8) = 97
+        *((buf + pos + 8) as *u8) = 50
+        *((buf + pos + 9) as *u8) = 45
+        *((buf + pos + 10) as *u8) = 50
+        *((buf + pos + 11) as *u8) = 53
+        *((buf + pos + 12) as *u8) = 54
+        pos = pos + 13
+
+        // mac_algorithms_s2c = "hmac-sha2-256" (13 bytes)
+        pos = write_u32be(buf, pos, 13)
+        *((buf + pos) as *u8) = 104
+        *((buf + pos + 1) as *u8) = 109
+        *((buf + pos + 2) as *u8) = 97
+    }
+    unsafe {
+        *((buf + pos + 3) as *u8) = 99
+        *((buf + pos + 4) as *u8) = 45
+        *((buf + pos + 5) as *u8) = 115
+        *((buf + pos + 6) as *u8) = 104
+        *((buf + pos + 7) as *u8) = 97
+        *((buf + pos + 8) as *u8) = 50
+        *((buf + pos + 9) as *u8) = 45
+        *((buf + pos + 10) as *u8) = 50
+        *((buf + pos + 11) as *u8) = 53
+        *((buf + pos + 12) as *u8) = 54
+        pos = pos + 13
+
+        // compression_algorithms_c2s = "none" (4 bytes)
+        pos = write_u32be(buf, pos, 4)
+        *((buf + pos) as *u8) = 110
+        *((buf + pos + 1) as *u8) = 111
+        *((buf + pos + 2) as *u8) = 110
+        *((buf + pos + 3) as *u8) = 101
+    }
+    pos = pos + 4
+
+    // compression_algorithms_s2c = "none" (4 bytes)
+    pos = write_u32be(buf, pos, 4)
+    unsafe {
+        *((buf + pos) as *u8) = 110
+        *((buf + pos + 1) as *u8) = 111
+        *((buf + pos + 2) as *u8) = 110
+        *((buf + pos + 3) as *u8) = 101
+        pos = pos + 4
+
+        // languages_c2s = empty
+        pos = write_u32be(buf, pos, 0)
+
+        // languages_s2c = empty
+        pos = write_u32be(buf, pos, 0)
+
+        // first_kex_packet_follows = false
+        *((buf + pos) as *u8) = 0
+    }
+    pos = pos + 1
+
+    // reserved uint32 = 0
+    pos = write_u32be(buf, pos, 0)
+
+    pos
+}
+
+fn parse_kexinit(buf: i64) -> i64 {
+    let mut pos = 0
+
+    unsafe { let msg = *(buf as *u8) }
+    pos = 17
+
+    let len1 = read_u32be(buf, pos)
+    pos = pos + 4
+    print("  kex_algorithms:")
+    print_buf(buf, pos, len1)
+    print("\n")
+    pos = pos + len1
+
+    let len2 = read_u32be(buf, pos)
+    pos = pos + 4
+    print("  server_host_key_algorithms:")
+    print_buf(buf, pos, len2)
+    print("\n")
+    pos = pos + len2
+
+    let len3 = read_u32be(buf, pos)
+    pos = pos + 4
+    print("  encryption_algorithms_c2s:")
+    print_buf(buf, pos, len3)
+    print("\n")
+    pos = pos + len3
+
+    let len4 = read_u32be(buf, pos)
+    pos = pos + 4
+    print("  encryption_algorithms_s2c:")
+    print_buf(buf, pos, len4)
+    print("\n")
+    pos = pos + len4
+
+    let len5 = read_u32be(buf, pos)
+    pos = pos + 4
+    print("  mac_algorithms_c2s:")
+    print_buf(buf, pos, len5)
+    print("\n")
+    pos = pos + len5
+
+    let len6 = read_u32be(buf, pos)
+    pos = pos + 4
+    print("  mac_algorithms_s2c:")
+    print_buf(buf, pos, len6)
+    print("\n")
+    pos = pos + len6
+
+    let len7 = read_u32be(buf, pos)
+    pos = pos + 4
+    print("  compression_c2s:")
+    print_buf(buf, pos, len7)
+    print("\n")
+    pos = pos + len7
+
+    let len8 = read_u32be(buf, pos)
+    pos = pos + 4
+    print("  compression_s2c:")
+    print_buf(buf, pos, len8)
+    print("\n")
+    pos = pos + len8
+
+    let len9 = read_u32be(buf, pos)
+    pos = pos + 4 + len9
+
+    let len10 = read_u32be(buf, pos)
+    pos = pos + 4 + len10
+
+    pos = pos + 1
+    pos = pos + 4
+
+    msg
+}
+
+fn main() -> i64 {
+    let mut buf: i64[512] = {0}
+
+    print("=== SSH Transport: KEXINIT Build & Parse (RFC 4253) ===\n")
+    print("\n")
+
+    let pkt_len = build_kexinit(buf)
+
+    print("KEXINIT msg=20\n")
+    print("\n")
+
+    let msg = parse_kexinit(buf)
+
+    print("\n")
+    print("Parsed msg number: ")
+    print_int(msg)
+    print("\n\n")
+
+    let orig_kex_len = read_u32be(buf, 17)
+    print("Round-trip kex length field: ")
+    print_int(orig_kex_len)
+    print("\n\n")
+
+    print("--- Negotiated algorithms ---\n")
+    print("kex=curve25519-sha256\n")
+    print("cipher=chacha20-poly1305@openssh.com\n")
+    print("mac=hmac-sha2-256\n")
+    print("\n")
+
+    print("=== All done ===\n")
+    0
+}

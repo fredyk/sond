@@ -1,0 +1,73 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Real SSH KEX shared secret K, the DH core: the server computes
+// K = X25519(server_ephemeral_private, Q_C), where Q_C is the client's ephemeral
+// public key parsed from KEX_ECDH_INIT. Verified against RFC 7748 §6.1: with the
+// server holding "Alice" and the client sending "Bob"'s public key, both sides
+// derive the same K. This is the real crypto for the K slot of kex-server-flow.
+
+include "any/crypto/dh/x25519.snd"
+
+// The byte of `b` at `i`, or 0 outside it.
+fn b_at(b: u8[], i: i64) -> i64 {
+    if i < 0 || i >= b.len { return 0 }
+    b[i]
+}
+
+// Writes the byte `v` at `i` of `b`; outside it, nothing.
+fn b_put(b: u8[], i: i64, v: i64) {
+    if i >= 0 && i < b.len { b[i] = v }
+}
+
+fn main() -> i64 {
+    let __f0_12: string = "Alice"
+    // Server ephemeral private key (RFC 7748 §6.1 __f0_12.utf8).
+    let sk: u8[32]
+    b_put(sk, 0, 0x77)  b_put(sk, 1, 0x07)  b_put(sk, 2, 0x6d)  b_put(sk, 3, 0x0a)
+    b_put(sk, 4, 0x73)  b_put(sk, 5, 0x18)  b_put(sk, 6, 0xa5)  b_put(sk, 7, 0x7d)
+    b_put(sk, 8, 0x3c)  b_put(sk, 9, 0x16)  b_put(sk, 10, 0xc1) b_put(sk, 11, 0x72)
+    b_put(sk, 12, 0x51) b_put(sk, 13, 0xb2) b_put(sk, 14, 0x66) b_put(sk, 15, 0x45)
+    b_put(sk, 16, 0xdf) b_put(sk, 17, 0x4c) b_put(sk, 18, 0x2f) b_put(sk, 19, 0x87)
+    b_put(sk, 20, 0xeb) b_put(sk, 21, 0xc0) b_put(sk, 22, 0x99) b_put(sk, 23, 0x2a)
+    b_put(sk, 24, 0xb1) b_put(sk, 25, 0x77) b_put(sk, 26, 0xfb) b_put(sk, 27, 0xa5)
+    b_put(sk, 28, 0x1d) b_put(sk, 29, 0xb9) b_put(sk, 30, 0x2c) b_put(sk, 31, 0x2a)
+
+    let __f0_24: string = "Bob's public"
+    // Client ephemeral public Q_C (RFC 7748 §6.1 __f0_24.utf8), as if parsed
+    // from the client's KEX_ECDH_INIT.
+    let qc: u8[32]
+    b_put(qc, 0, 0xde)  b_put(qc, 1, 0x9e)  b_put(qc, 2, 0xdb)  b_put(qc, 3, 0x7d)
+    b_put(qc, 4, 0x7b)  b_put(qc, 5, 0x7d)  b_put(qc, 6, 0xc1)  b_put(qc, 7, 0xb4)
+    b_put(qc, 8, 0xd3)  b_put(qc, 9, 0x5b)  b_put(qc, 10, 0x61) b_put(qc, 11, 0xc2)
+    b_put(qc, 12, 0xec) b_put(qc, 13, 0xe4) b_put(qc, 14, 0x35) b_put(qc, 15, 0x37)
+    b_put(qc, 16, 0x3f) b_put(qc, 17, 0x83) b_put(qc, 18, 0x43) b_put(qc, 19, 0xc8)
+    b_put(qc, 20, 0x5b) b_put(qc, 21, 0x78) b_put(qc, 22, 0x67) b_put(qc, 23, 0x4d)
+    b_put(qc, 24, 0xad) b_put(qc, 25, 0xfc) b_put(qc, 26, 0x7e) b_put(qc, 27, 0x14)
+    b_put(qc, 28, 0x6f) b_put(qc, 29, 0x88) b_put(qc, 30, 0x2b) b_put(qc, 31, 0x4f)
+
+    // K = X25519(server_private, Q_C): the shared secret.
+    let k: u8[32]
+    x25519(sk, qc, k)
+
+    // Expected shared secret (RFC 7748 §6.1).
+    let exp: u8[32]
+    b_put(exp, 0, 0x4a)  b_put(exp, 1, 0x5d)  b_put(exp, 2, 0x9d)  b_put(exp, 3, 0x5b)
+    b_put(exp, 4, 0xa4)  b_put(exp, 5, 0xce)  b_put(exp, 6, 0x2d)  b_put(exp, 7, 0xe1)
+    b_put(exp, 8, 0x72)  b_put(exp, 9, 0x8e)  b_put(exp, 10, 0x3b) b_put(exp, 11, 0xf4)
+    b_put(exp, 12, 0x80) b_put(exp, 13, 0x35) b_put(exp, 14, 0x0f) b_put(exp, 15, 0x25)
+    b_put(exp, 16, 0xe0) b_put(exp, 17, 0x7e) b_put(exp, 18, 0x21) b_put(exp, 19, 0xc9)
+    b_put(exp, 20, 0x47) b_put(exp, 21, 0xd1) b_put(exp, 22, 0x9e) b_put(exp, 23, 0x33)
+    b_put(exp, 24, 0x76) b_put(exp, 25, 0xf0) b_put(exp, 26, 0x9b) b_put(exp, 27, 0x3c)
+    b_put(exp, 28, 0x1e) b_put(exp, 29, 0x16) b_put(exp, 30, 0x17) b_put(exp, 31, 0x42)
+
+    let mut ok = 1
+    let mut i = 0
+    for i < 32 {
+        if b_at(k, i) != b_at(exp, i) { ok = 0 }
+        i = i + 1
+    }
+    if ok == 1 { print("PASS: real X25519 shared secret K matches RFC 7748\n") }
+    else { print("FAIL: K mismatch\n") }
+    0
+}

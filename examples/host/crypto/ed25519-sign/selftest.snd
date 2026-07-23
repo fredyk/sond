@@ -1,0 +1,119 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+// Self-test: Ed25519 signing matches RFC 8032 Test 1 signature.
+
+include "any/crypto/sign/ed25519-sign.snd"
+
+// RFC 8032 Test 1 secret key (32 bytes, LE layout)
+let SK: i64[4] = {
+    0x605afdef9db1619d,
+    0xc42cec92f44a84ba,
+    0x1969327b69c54944,
+    0x607fae1c03ac3b70
+}
+
+// Expected signature (64 bytes, LE layout)
+let EXP_SIG: i64[8] = {
+    0x72ac60c3004356e5,
+    0x8a826e80cce28690,
+    0x74d9e5b81e7f8784,
+    0x5501492265e073d8,
+    0xac3ba3901582b85f,
+    0x6bb4f91c70391ec6,
+    0x24be5b59f0f55bd2,
+    0x0b107a8e43415165
+}
+
+
+// A vector written as little-endian words, back to its bytes.
+fn unpack32(dst: u8[32], src: i64[4]) {
+    for i in 0..8 {
+        let sh = i * 8
+        dst[i] = (src[0] >>> sh) & 0xFF
+        dst[i + 8] = (src[1] >>> sh) & 0xFF
+        dst[i + 16] = (src[2] >>> sh) & 0xFF
+        dst[i + 24] = (src[3] >>> sh) & 0xFF
+    }
+}
+
+fn unpack64(dst: u8[64], src: i64[8]) {
+    for i in 0..8 {
+        let sh = i * 8
+        for w in 0..8 {
+            dst[i + w * 8] = (src[w] >>> sh) & 0xFF
+        }
+    }
+}
+
+fn main() -> i64 {
+    let sk: u8[32]
+    unpack32(sk, SK)
+    let exp_sig: u8[64]
+    unpack64(exp_sig, EXP_SIG)
+
+    // 1. SHA512(sk) → 64-byte hash
+    let hash: u8[64]
+    sha512_hash(sk, 32, hash)
+
+    // 2. Lower 32 bytes → clamp → secret scalar s (16 limbs)
+    let s_limbs: i64[16]
+    get_clamped_scalar(hash, s_limbs)
+
+    // 3. s as 32 bytes for scalar arithmetic
+    let s_bytes: u8[32]
+    limbs16_to_bytes32(s_bytes, s_limbs)
+
+    // 4. Base point B in extended coords: BZ = 1, BT = BX*BY mod p
+    let BZ: i64[16]; fe_one(BZ)
+    let BT: i64[16]; fe_mul(BT, BX, BY)
+
+    // 5. A = encode([s]B)
+    let ax: i64[16]; let ay: i64[16]; let az: i64[16]; let at: i64[16]
+    let A_bytes: u8[32]
+    point_scalar_mul(ax, ay, az, at, s_limbs, BX, BY, BZ, BT)
+    point_encode(A_bytes, ax, ay, az)
+
+    // 6. Upper 32 bytes of hash = prefix
+    // r = SHA512(prefix) mod L  (M is empty)
+    let r_hash: u8[64]
+    sha512_hash(hash[32:64], 32, r_hash)
+    let r_bytes: u8[32]
+    sc_reduce(r_bytes, r_hash)
+
+    // 7. Convert r to 16-limb form for point_scalar_mul
+    let r_limbs: i64[16]
+    bytes32_to_limbs16(r_limbs, r_bytes)
+
+    // 8. R = encode([r]B)
+    let rx: i64[16]; let ry: i64[16]; let rz: i64[16]; let rt: i64[16]
+    let R_bytes: u8[32]
+    point_scalar_mul(rx, ry, rz, rt, r_limbs, BX, BY, BZ, BT)
+    point_encode(R_bytes, rx, ry, rz)
+
+    // 9. k = SHA512(R || A) mod L  (M is empty)
+    let ra_buf: u8[64]
+    copy_bytes(ra_buf[0:32], R_bytes, 32)
+    copy_bytes(ra_buf[32:64], A_bytes, 32)
+    let k_hash: u8[64]
+    sha512_hash(ra_buf, 64, k_hash)
+    let k_bytes: u8[32]
+    sc_reduce(k_bytes, k_hash)
+
+    // 10. S = (r + k*s) mod L = sc_muladd(k, s, r)
+    let S_bytes: u8[32]
+    sc_muladd(S_bytes, k_bytes, s_bytes, r_bytes)
+
+    // 11. Build signature = R (32 bytes) || S (32 bytes)
+    let sig: u8[64]
+    copy_bytes(sig[0:32], R_bytes, 32)
+    copy_bytes(sig[32:64], S_bytes, 32)
+
+    // 12. Compare with expected
+    if bytes_cmp(sig, exp_sig, 64) == 1 {
+        print("PASS")
+        0
+    } else {
+        print("FAIL")
+        1
+    }
+}

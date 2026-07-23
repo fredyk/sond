@@ -1,0 +1,143 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Test of x509/accept.snd against the example.com leaf from lib/any/x509/gen-testchain.py
+// (embedded as hex): its subjectAltName list (exact + wildcard entries) and its UTCTime
+// validity window, plus direct time-normalization checks for the UTCTime (>= 50) and
+// GeneralizedTime forms.
+
+include "any/x509/accept.snd"
+include "x86_64/linux/bytes.snd"
+include "x86_64/linux/testing.snd"
+
+let LEAF_HEX: string = "308201d230820177a003020102021469f51eb064053698dda17047e6a714830f2ea569300a06082a8648ce3d0403023048310b3009060355040613025553311f301d060355040a0c164578616d706c652054727573742053657276696365733118301606035504030c0f4578616d706c652043412050323536301e170d3236303730313030303030305a170d3236303932393030303030305a30163114301206035504030c0b6578616d706c652e636f6d3059301306072a8648ce3d020106082a8648ce3d0301070342000443aec75bc64e7dd94ffb103587504b7ed5238294f9caa78cc69cd41f74d7310aecc185f32f6bd72b82833db0e9de55dfaf60d2e5d13eb0cddfc04d4b98c96ae3a371306f300e0603551d0f0101ff04040302078030130603551d25040c300a06082b06010505070301300c0603551d130101ff04023000303a0603551d1104333031820b6578616d706c652e636f6d820f7777772e6578616d706c652e636f6d82112a2e6170692e6578616d706c652e636f6d300a06082a8648ce3d0403020349003046022100e692eeade947ff2faa95fe747aeba47ab9817321c94ea34cd51ca707abf6cf0d0221009aca629013d35325790543ed94383148834957243c6c1188146af5c14b684814"
+// CA P256, the leaf's issuer, a CA certificate (basicConstraints cA TRUE).
+let CA_P256_HEX: string = "308202183082019ea00302010202147c9e837bf7c855ee5e8b4bb8df37749ace801b37300a06082a8648ce3d040303304a310b3009060355040613025553311f301d060355040a0c164578616d706c65205472757374205365727669636573311a301806035504030c114578616d706c6520526f6f742050333834301e170d3234303130313030303030305a170d3239303130313030303030305a3048310b3009060355040613025553311f301d060355040a0c164578616d706c652054727573742053657276696365733118301606035504030c0f4578616d706c6520434120503235363059301306072a8648ce3d020106082a8648ce3d03010703420004bbc3e7e14d0b19d55e892ca131bbb2acc0aab57b66d0316e9951db212bf7f4803bcf000a4c42546af6b230242e9c6e934006e1199a9b8dbba1bdb38fa22a3a83a364306230120603551d130101ff040830060101ff020100300e0603551d0f0101ff040403020186301d0603551d0e0416041462f92f092653f02959e89a8af1a75ad353c7d924301d0603551d250416301406082b0601050507030106082b06010505070302300a06082a8648ce3d04030303680030650231008aafd4ccac816c9f78cc7c24e51760afd0496a6352d9726a03340aace0457a657a97d3619683ce207e3a4eaed88fba3e023026ada876bb49c842c6787313d12da150f5266bd505ea055d2c8c469b4d9da525b2259bf9203dbc691cd3ccb554912ae8"
+// A self-signed cert whose extendedKeyUsage is clientAuth ONLY (no serverAuth), for
+// clientonly.test: it must not be accepted for TLS server authentication.
+let CLIENTONLY_HEX: string = "308201bb30820162a00302010202145431bde47993cfcf26d33adf3669ab52321ad189300a06082a8648ce3d040302301a3118301606035504030c0f636c69656e746f6e6c792e74657374301e170d3236303732343031303933335a170d3336303732313031303933335a301a3118301606035504030c0f636c69656e746f6e6c792e746573743059301306072a8648ce3d020106082a8648ce3d03010703420004f28d9baf0e326e056e3baf59a8e2f9e9d3342cc4ce8f4ef7505613eb6ff28f0f024045df0f0e991ffb376a78e848e1cce58b44c9ed8dbbebb65c03e2aaefb149a38185308182301d0603551d0e041604146f050fa1e0dfacd17989e987a11fd28293418979301f0603551d230418301680146f050fa1e0dfacd17989e987a11fd28293418979301a0603551d1104133011820f636c69656e746f6e6c792e74657374300f0603551d130101ff040530030101ff30130603551d25040c300a06082b06010505070302300a06082a8648ce3d0403020347003044022077efa1f8f9e45cdd1682912e0cd1c6a167a95fad7be72e020274db4aa0d29f30022023c12b7ca70108fbe7b9acabca9301e3e730efdf49e88a7a8e84ff1b76aa0cb0"
+let mut cert: u8[8800]
+let mut ca256: u8[8800]
+let mut conly: u8[8800]
+let mut host: u8[512]
+let mut nowbuf: u8[128]
+let mut tbuf: u8[256]
+let mut t14: u8[14]
+
+fn ahx(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    c - 55
+}
+fn aload() {
+    aload_into(LEAF_HEX, cert, 8800)
+}
+fn aload_into(hex: string, dst: u8[cap], cap: i64) {
+    let h = bytes_from_str(hex)
+    for i in 0..bytes_len(h) / 2 {
+        if i < cap {
+            dst[i] = ahx(bytes_get(h, i * 2)) * 16 + ahx(bytes_get(h, i * 2 + 1))
+        }
+    }
+}
+fn seth(s: string) -> i64 {
+    let b = bytes_from_str(s)
+    for i in 0..bytes_len(b) {
+        if i < 512 { host[(i) & 511] = bytes_get(b, i) }
+    }
+    bytes_len(b)
+}
+fn setn(s: string) {
+    let b = bytes_from_str(s)
+    for i in 0..14 { nowbuf[(i) & 127] = bytes_get(b, i) }
+}
+
+test "x509 accept: hostname matching against the leaf's SAN list (exact and wildcard)" {
+    aload()
+    let __s0_55: string = "example.com"
+    assert_eq(x509_hostname_matches(cert, 0, host, seth(__s0_55)), 1)
+    let __s1_57: string = "www.example.com"
+    assert_eq(x509_hostname_matches(cert, 0, host, seth(__s1_57)), 1)
+    let __s2_59: string = "foo.api.example.com"
+    assert_eq(x509_hostname_matches(cert, 0, host, seth(__s2_59)), 1)
+    let __s3_61: string = "a.b.api.example.com"
+    assert_eq(x509_hostname_matches(cert, 0, host, seth(__s3_61)), 0)
+    let __s4_63: string = "www.evil.example"
+    assert_eq(x509_hostname_matches(cert, 0, host, seth(__s4_63)), 0)
+    let __s5_65: string = "example.org"
+    assert_eq(x509_hostname_matches(cert, 0, host, seth(__s5_65)), 0)
+    let __s6_67: string = "localhost"
+    assert_eq(x509_hostname_matches(cert, 0, host, seth(__s6_67)), 0)   // no dot vs a wildcard
+}
+
+test "x509 accept: the validity window (notBefore 2026-07-01, notAfter 2026-09-29)" {
+    aload()
+    let __lit0: string = "20260723000000"
+    setn(__lit0)
+    assert_eq(x509_valid_at(cert, 0, nowbuf), 1)
+    let __lit1: string = "20260101000000"
+    setn(__lit1)
+    assert_eq(x509_valid_at(cert, 0, nowbuf), 0)
+    let __lit2: string = "20270101000000"
+    setn(__lit2)
+    assert_eq(x509_valid_at(cert, 0, nowbuf), 0)
+}
+
+test "x509 accept: time normalization for UTCTime (>=50 is 19xx) and GeneralizedTime" {
+    // UTCTime "950101000000Z" -> 19950101000000
+    tbuf[0] = 23
+    tbuf[1] = 13
+    let u_text: string = "950101000000Z"
+    let u = bytes_data(bytes_from_str(u_text))
+    let mut i = 0
+    for i < 13 { tbuf[(2 + i) & 255] = der_byte(u, i); i = i + 1 }
+    x509_time14(tbuf, 0, t14)
+    let __f0_89: string = "19"
+    assert_eq(t14[0], 49)
+    assert_eq(t14[1], 57)   // __f0_89.utf8
+    let __f0_91: string = "95"
+    assert_eq(t14[2], 57)
+    assert_eq(t14[3], 53)   // __f0_91.utf8
+    // GeneralizedTime "20500101000000Z" -> 20500101000000
+    tbuf[0] = 24
+    tbuf[1] = 15
+    let g_text: string = "20500101000000Z"
+    let g = bytes_data(bytes_from_str(g_text))
+    i = 0
+    for i < 15 { tbuf[(2 + i) & 255] = der_byte(g, i); i = i + 1 }
+    x509_time14(tbuf, 0, t14)
+    let __f0_100: string = "20"
+    let __f1_100: string = "0"
+    assert_eq(t14[0], 50)
+    assert_eq(t14[3], 48)   // __f0_100.utf8 .. __f1_100.utf8
+    assert_eq(t14[2], 53)                                   // '5' of 2050
+}
+
+test "x509 accept: basicConstraints tells a CA from an end-entity" {
+    aload_into(LEAF_HEX, cert, 8800)
+    aload_into(CA_P256_HEX, ca256, 8800)
+    // the leaf is an end-entity (CA:FALSE); CA P256 is a CA (CA:TRUE)
+    assert_eq(x509_is_ca(cert, 0), 0)
+    assert_eq(x509_is_ca(ca256, 0), 1)
+}
+
+test "x509 accept: extendedKeyUsage requires serverAuth when present" {
+    aload_into(LEAF_HEX, cert, 8800)
+    aload_into(CLIENTONLY_HEX, conly, 8800)
+    // the leaf lists serverAuth in its EKU; the clientAuth-only cert does not
+    assert_eq(x509_eku_serverauth_ok(cert, 0), 1)
+    assert_eq(x509_eku_serverauth_ok(conly, 0), 0)
+}
+
+test "x509 accept: keyUsage bits (digitalSignature on leaf, keyCertSign on CA, absent is open)" {
+    aload_into(LEAF_HEX, cert, 8800)
+    aload_into(CA_P256_HEX, ca256, 8800)
+    aload_into(CLIENTONLY_HEX, conly, 8800)
+    // the leaf allows digitalSignature (0x80) but not keyCertSign (0x04)
+    assert_eq(x509_keyusage_allows(cert, 0, 0x80), 1)
+    assert_eq(x509_keyusage_allows(cert, 0, 0x04), 0)
+    // CA P256 (a CA) allows keyCertSign
+    assert_eq(x509_keyusage_allows(ca256, 0, 0x04), 1)
+    // a certificate with no keyUsage extension is unrestricted
+    assert_eq(x509_keyusage_allows(conly, 0, 0x04), 1)
+}

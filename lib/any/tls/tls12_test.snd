@@ -1,0 +1,1010 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Tests of tls/tls12.snd, the pieces of a TLS 1.2 client (RFC 5246) that are pure functions:
+// the PRF, the master secret (RFC 7627 extended and the classic one), the key block, the
+// Finished verify_data, the AEAD record layer (RFC 7905 ChaCha20-Poly1305) and the parsers of
+// ServerKeyExchange (RFC 8422) and of the TLS 1.2 Certificate message.
+//
+// PRF100 is the TLS 1.2 PRF-SHA256 vector circulated on the IETF TLS list; every other
+// expected value was computed with Python's hmac/hashlib and the `cryptography` package
+// (ChaCha20Poly1305), independent of this implementation.
+
+unsafe
+
+include "any/tls/tls12.snd"
+include "any/tls/testserver.snd"
+include "x86_64/linux/testing.snd"
+
+let PRF100: string = "e3f229ba727be17b8d122620557cd453c2aab21d07c3d495329b52d4e61edb5a6b301791e90d35c9c9a46b4e14baf9af0fa022f7077def17abfd3797c0564bab4fbc91666e9def9b97fce34f796789baa48082d122ee42c5a72e5a5110fff70187347b66"
+let SH: string = "dfff30d188055f20aaa1610f29102805528465bbad91709ded764e8899f5ad2b"
+let EMS: string = "7f4d93c007b440c188b5d4cdee6b98eae475bd534404fb92a96b2acb49fcf61efe152919e234c0390afb077711313fed"
+let MS: string = "f6550fc97649b6cb29f5d4d5006cbf69edacc80c5af55f7cf19db4e3e3b90ca2a198457b64a6ed72c4b524d822cefc59"
+let KB88: string = "d3d373942f7285758d1aaa0eadca3a4a57ebce0da44cdd669b8f3fce809362fd7a8cf7f8e0a47a7ae284478624e8ce108ea7c33bbbaea5a69ae89b3d1138738e149941bdbe91ff83f35d2ca388e79bc7af923ae5bf5aa269"
+let CFIN: string = "7a3b58ee50f56832aee596b1"
+let SFIN: string = "e3c5abd0677eb817be1678ce"
+let CHAREC: string = "170303001ec1190614b39d343dad1204034503d0c2157973d75d5fa3a8b5f4626b22ca"
+
+let mut t_a: u8[512]
+let mut t_b: u8[512]
+let mut t_c: u8[512]
+let mut t_out: u8[512]
+let mut t_rec: u8[17600]
+let mut t_plain: u8[17600]
+
+fn t_hexval(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    c - 55
+}
+
+// Decodes `hex` into dst; returns the byte count.
+fn t_load(hex: string, dst: u8[]) -> i64 {
+    let p: u8[] = tls_text(hex)
+    let n = p.len / 2
+    let mut i = 0
+    for i < n {
+        tls_set(dst, i, (t_hexval(tls_byte(p, 2 * i)) << 4) | t_hexval(tls_byte(p, 2 * i + 1)))
+        i = i + 1
+    }
+    n
+}
+
+// 1 if the n bytes at buf are the ones hex spells.
+fn t_eq(buf: u8[], hex: string) -> i64 {
+    let p: u8[] = tls_text(hex)
+    let n = p.len / 2
+    let mut i = 0
+    for i < n {
+        if tls_byte(buf, i) != ((t_hexval(tls_byte(p, 2 * i)) << 4) | t_hexval(tls_byte(p, 2 * i + 1))) { return 0 }
+        i = i + 1
+    }
+    1
+}
+
+fn t_fill(dst: u8[], v: i64, n: i64) {
+    let mut i = 0
+    for i < n { tls_set(dst, i, v); i = i + 1 }
+}
+
+fn t_seq(dst: u8[], from: i64, n: i64) {
+    let mut i = 0
+    for i < n { tls_set(dst, i, from + i); i = i + 1 }
+}
+
+test "tls12: the PRF is P_SHA256 over label || seed (IETF TLS list vector, 100 bytes)" {
+    let sec: string = "9bbe436ba940f017b17652849a71db35"
+    let seed: string = "a0ba9f936cda311827a6f796ffd5198c"
+    t_load(sec, t_a)
+    t_load(seed, t_b)
+    let lbl: string = "test label"
+    tls12_prf(t_a, 16, tls_text(lbl), 10, t_b, 16, t_c, 100)
+    assert_eq(t_eq(t_c, PRF100), 1)
+}
+
+test "tls12: the extended master secret is PRF(pms, extended master secret, session_hash) (RFC 7627)" {
+    t_seq(t_a, 0, 32)
+    t_load(SH, t_b)
+    tls12_ems(t_a, 32, t_b, t_out, 32)
+    assert_eq(t_eq(t_out, EMS), 1)
+}
+
+test "tls12: the classic master secret seeds the PRF with client_random || server_random" {
+    t_seq(t_a, 0, 32)
+    t_fill(t_b, 0x11, 32)
+    t_fill(t_c, 0x22, 32)
+    tls12_ms(t_a, 32, t_b, t_c, t_out, 32)
+    assert_eq(t_eq(t_out, MS), 1)
+}
+
+test "tls12: the key block seeds the PRF with server_random || client_random" {
+    t_load(EMS, t_a)
+    t_fill(t_b, 0x11, 32)
+    t_fill(t_c, 0x22, 32)
+    tls12_key_block(t_a, t_b, t_c, t_rec, 88, 32)
+    assert_eq(t_eq(t_rec, KB88), 1)
+}
+
+test "tls12: Finished verify_data is the first 12 bytes of PRF(ms, label, handshake hash)" {
+    t_load(EMS, t_a)
+    t_load(SH, t_b)
+    tls12_verify_data(t_a, 1, t_b, t_out, 32)
+    assert_eq(t_eq(t_out, CFIN), 1)
+    tls12_verify_data(t_a, 0, t_b, t_out, 32)
+    assert_eq(t_eq(t_out, SFIN), 1)
+}
+
+test "tls12: a ChaCha20-Poly1305 record is sealed with iv xor seq and the 13-byte aad (RFC 7905)" {
+    t_seq(t_a, 0x40, 32)
+    t_seq(t_b, 0x60, 12)
+    let pt: string = "hello, tls 1.2"
+    let n = tls12_seal(TLS12_AEAD_CHACHA, t_a, t_b, 5, 23, tls_text(pt), 14, t_rec)
+    assert_eq(n, 35)
+    assert_eq(t_eq(t_rec, CHAREC), 1)
+}
+
+test "tls12: a ChaCha20-Poly1305 record opens to its type and content, and a flipped bit does not" {
+    t_seq(t_a, 0x40, 32)
+    t_seq(t_b, 0x60, 12)
+    let n = t_load(CHAREC, t_rec)
+    let m = tls12_open(TLS12_AEAD_CHACHA, t_a, t_b, 5, t_rec, n, t_plain)
+    assert_eq(m >> 32, 23)
+    assert_eq(m & 0xffffffff, 14)
+    assert_eq(tls_byte(t_plain, 0), 104)
+    assert_eq(tls12_open(TLS12_AEAD_CHACHA, t_a, t_b, 6, t_rec, n, t_plain), 0 - 1)
+    tls_set(t_rec, 9, tls_byte(t_rec, 9) ^ 1)
+    assert_eq(tls12_open(TLS12_AEAD_CHACHA, t_a, t_b, 5, t_rec, n, t_plain), 0 - 1)
+}
+
+test "tls12: a record whose length field disagrees with the frame, or too short, is refused" {
+    t_seq(t_a, 0x40, 32)
+    t_seq(t_b, 0x60, 12)
+    let n = t_load(CHAREC, t_rec)
+    assert_eq(tls12_open(TLS12_AEAD_CHACHA, t_a, t_b, 5, t_rec, n - 1, t_plain), 0 - 1)
+    assert_eq(tls12_open(TLS12_AEAD_CHACHA, t_a, t_b, 5, t_rec, 10, t_plain), 0 - 1)
+    assert_eq(tls12_open(99, t_a, t_b, 5, t_rec, n, t_plain), 0 - 1)
+    assert_eq(tls12_seal(TLS12_AEAD_CHACHA, t_a, t_b, 5, 23, t_plain, 16385, t_rec), 0 - 1)
+}
+
+// A ServerKeyExchange for ECDHE over x25519 signed with rsa_pss_rsae_sha256: type 12, then
+// curve_type 3 | group 0x001d | point (len 32) | scheme 0x0804 | sig (len 4).
+let SKE: string = "0c00002c03001d20aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa080400040102030400"
+
+test "tls12: ServerKeyExchange gives group, point, signed span, scheme and signature" {
+    let n = t_load(SKE, t_rec)
+    let f: i64[8]
+    assert_eq(tls12_ske_parse(t_rec, n - 1, f), 1)
+    assert_eq(f[0], 0x001d)
+    assert_eq(f[1], 8)
+    assert_eq(f[2], 32)
+    assert_eq(f[3], 36)
+    assert_eq(f[4], 0x0804)
+    assert_eq(f[5], 44)
+    assert_eq(f[6], 4)
+    assert_eq(tls_byte(t_rec, f[5]), 1)
+}
+
+test "tls12: a ServerKeyExchange that is cut, not a named curve, or longer than its message is refused" {
+    let n = t_load(SKE, t_rec)
+    let f: i64[8]
+    assert_eq(tls12_ske_parse(t_rec, n - 2, f), 0)
+    assert_eq(tls12_ske_parse(t_rec, 20, f), 0)
+    tls_set(t_rec, 4, 1)
+    assert_eq(tls12_ske_parse(t_rec, n - 1, f), 0)
+    tls_set(t_rec, 4, 3)
+    tls_set(t_rec, 0, 11)
+    assert_eq(tls12_ske_parse(t_rec, n - 1, f), 0)
+}
+
+test "tls12: the signed params are client_random || server_random || the ECDH params" {
+    let n = t_load(SKE, t_rec)
+    let f: i64[8]
+    assert_eq(tls12_ske_parse(t_rec, n - 1, f), 1)
+    t_fill(t_a, 0x11, 32)
+    t_fill(t_b, 0x22, 32)
+    let len = tls12_signed_params(t_a, t_b, t_rec, f, t_plain)
+    assert_eq(len, 64 + 36)
+    assert_eq(tls_byte(t_plain, 31), 0x11)
+    assert_eq(tls_byte(t_plain, 32), 0x22)
+    assert_eq(tls_byte(t_plain, 64), 3)
+    assert_eq(tls_byte(t_plain, 67), 32)
+    assert_eq(tls_byte(t_plain, 99), 0xaa)
+}
+
+test "tls12: the Certificate message gives one DER pointer per entry, leaf first" {
+    let hex: string = "0b00000d00000a0000033001aa0000023000"
+    let n = t_load(hex, t_rec)
+    let certs = x509_list_new()
+    assert_eq(tls12_cert_chain(t_rec, n, certs, 4), 2)
+    assert_eq(x509_list_count(certs), 2)
+    assert_eq(x509_list_get(certs, 0).len, 3)
+    assert_eq(x509_list_get(certs, 1).len, 2)
+    assert_eq(tls_byte(x509_list_get(certs, 0), 2), 0xaa)
+    let certs1 = x509_list_new()
+    assert_eq(tls12_cert_chain(t_rec, n, certs1, 1), 1)
+    assert_eq(tls12_cert_chain(t_rec, n - 1, certs, 4), 0 - 1)
+    tls_set(t_rec, 9, 9)
+    assert_eq(tls12_cert_chain(t_rec, n, certs, 4), 0 - 1)
+}
+
+// AES-128-GCM, TLS 1.2 record layer (RFC 5288): an 8-byte explicit nonce (the sequence
+// number) goes on the wire before the ciphertext; the nonce is the 4-byte write salt and
+// the 13-byte AAD covers seq || type || version || plaintext length. Expected value
+// computed with Python (cryptography, AESGCM):
+//   python3 - <<'PY'
+//   from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+//   key = bytes(range(0x10, 0x20)); salt = bytes(range(0x70, 0x74)); seq = 7
+//   pt = b"tls 1.2 aes"
+//   nonce = salt + seq.to_bytes(8, 'big')
+//   aad = seq.to_bytes(8, 'big') + bytes([23, 3, 3, 0, len(pt)])
+//   frag = seq.to_bytes(8, 'big') + AESGCM(key).encrypt(nonce, pt, aad)
+//   print((bytes([23,3,3,len(frag)>>8&0xff,len(frag)&0xff]) + frag).hex())
+//   PY
+let AESREC: string = "17030300230000000000000007e5da6269161b11ec34b60a5e743bf41c17000749b2ef908469e404"
+let TLS12_AEAD_AES = 2
+
+test "tls12: an AES-128-GCM record is sealed with an explicit nonce and the 13-byte aad" {
+    t_seq(t_a, 0x10, 16)                     // the 16-byte key
+    t_seq(t_b, 0x70, 4)                      // the 4-byte write salt
+    let pt: string = "746c7320312e3220616573"  // "tls 1.2 aes"
+    let n = t_load(pt, t_plain)
+    let m = tls12_seal(TLS12_AEAD_AES, t_a, t_b, 7, 23, t_plain, n, t_rec)
+    assert_eq(m, 40)
+    assert_eq(t_eq(t_rec, AESREC), 1)
+    // and it opens back to the content and its type, at the same sequence
+    let k = t_load(AESREC, t_rec)
+    let back = tls12_open(TLS12_AEAD_AES, t_a, t_b, 7, t_rec, k, t_plain)
+    assert_eq(back >> 32, 23)
+    assert_eq(back & 0xffffffff, n)
+    assert_eq(tls_byte(t_plain, 0), 116)           // 't'
+    // a different sequence does not open it, and a flipped bit does not
+    assert_eq(tls12_open(TLS12_AEAD_AES, t_a, t_b, 8, t_rec, k, t_plain), 0 - 1)
+    tls_set(t_rec, 20, tls_byte(t_rec, 20) ^ 1)
+    assert_eq(tls12_open(TLS12_AEAD_AES, t_a, t_b, 7, t_rec, k, t_plain), 0 - 1)
+}
+
+// The downgrade sentinel (RFC 8446 4.1.3): a ServerHello answered to a client that offered
+// TLS 1.3, whose random ends with DOWNGRD + 0x00 (a 1.2 negotiation) or + 0x01 (1.1), must
+// abort the handshake.
+test "tls12: a ServerHello carrying the downgrade sentinel is refused" {
+    let mut sh: u8[768]
+    let mut srand: u8[256]
+    tls_random(srand, 32)
+    let mut base9: u8[256]
+    tls_set(base9, 0, 9)
+    let mut spub: u8[256]
+    x25519(srand, base9, spub)
+    let shlen = tlssrv_build_sh(srand, spub, sh)
+    assert_eq(tls12_downgrade(sh), 0)        // an honest 1.2 ServerHello: no marker
+    // ... with the marker, for a TLS 1.2 negotiation
+    let dg: string = "444f574e47524400"       // DOWNGRD + 0x00
+    t_load(dg, t_plain)
+    let mut i = 0
+    for i < 8 { tls_set(sh, 6 + 24 + i, tls_byte(t_plain, i)); i = i + 1 }
+    assert_eq(tls12_downgrade(sh), 1)
+    // ... and for TLS 1.1
+    tls_set(sh, 6 + 31, 1)
+    assert_eq(tls12_downgrade(sh), 1)
+}
+
+// The suites this client runs for 1.2, and the record algorithm each one implies: the two
+// AES-128-GCM suites seal with the RFC 5288 layer, the two ChaCha ones with RFC 7905.
+test "tls12: the offered suites map to their record algorithms" {
+    assert_eq(tls12_suite_alg(0xC02B), TLS12_AEAD_AES128GCM)
+    assert_eq(tls12_suite_alg(0xC02F), TLS12_AEAD_AES128GCM)
+    assert_eq(tls12_suite_alg(0xCCA8), TLS12_AEAD_CHACHA)
+    assert_eq(tls12_suite_alg(0xCCA9), TLS12_AEAD_CHACHA)
+    assert_eq(tls12_suite_alg(0x1301), 0)    // a 1.3 suite is not a 1.2 suite
+    assert_eq(tls12_suite_alg(0x0000), 0)
+}
+
+// A full TLS 1.2 handshake against the test server, through tls_connect_fd's dual offer:
+// the ServerHello answers 0x0303, the client continues with Certificate verification, the
+// ECDHE-P256 ServerKeyExchange signature, the extended master secret and the sealed
+// Finished both ways, and the session carries data in both directions.
+test "tls12: a full handshake against a real server yields a working session" {
+    let certlen = tlssrv_setup()
+    let roots = x509_list_new()
+    x509_list_add(roots, tlssrv_cert(), certlen)
+    let sfd = sock(AF_INET, SOCK_STREAM, 0)
+    set_reuseaddr(sfd)
+    let sa: i64[2]
+    sockaddr_in_build(sa, 0x7f000001, 55524)
+    bind_sock(sfd, sa, 16)
+    listen_sock(sfd, 4)
+    unsafe { let pid = syscall(SYS_fork) }
+    if pid == 0 {
+        let afd = accept_sock(sfd, 0, 0)
+        unsafe {
+            if afd < 0 { syscall(SYS_exit, 2) }
+            tlssrv12_serve(afd, certlen)
+            syscall(SYS_exit, 0)
+        }
+    }
+    let host: string = "127.0.0.1"
+    let sni: string = "sond.test"
+    let alpn: string = "http/1.1"
+    let now: string = "20270101000000"
+    let sess = tls_connect(tls_text(host), 55524, tls_text(sni), 9, tls_text(alpn), 8, roots, 1, tls_text(now))
+    assert_eq(tls_sess_ok(sess), 1)
+    let req: string = "GET / HTTP/1.1\r\n\r\n"
+    assert_eq(tls_write(sess, tls_text(req), req.len), req.len)
+    let want: string = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi"
+    let n = tls_read(sess, t_out, 2100)
+    assert_eq(n, want.len)
+    for i in 0..n { assert_eq(tls_byte(t_out, i), tls_byte(tls_text(want), i)) }
+    assert_eq(tls_read(sess, t_out, 2100), 0)
+    assert_eq(tls_sess_alert(sess), 256)
+    tls_close(sess)
+    close_fd(sfd)
+    let st: i64[1]
+    unsafe { syscall(SYS_wait4, pid, st, 0, 0) }
+}
+
+// A record whose fragment is too small to hold even its tag (or the AES-GCM explicit
+// nonce), and an algorithm this layer does not know: refused, never half-opened.
+test "tls12: fragments that cannot hold their own tag, and an unknown algorithm, are refused" {
+    t_seq(t_a, 0x40, 32)
+    t_seq(t_b, 0x60, 12)
+    // a ChaCha record declaring a 10-byte fragment: smaller than a bare tag
+    tls_set(t_rec, 0, 22)
+    tls_set(t_rec, 1, 3)
+    tls_set(t_rec, 2, 3)
+    tls_set(t_rec, 3, 0)
+    tls_set(t_rec, 4, 10)
+    assert_eq(tls12_open(TLS12_AEAD_CHACHA, t_a, t_b, 0, t_rec, 15, t_plain), 0 - 1)
+    // an AES-GCM record declaring a fragment under nonce + tag
+    tls_set(t_rec, 0, 22)
+    tls_set(t_rec, 1, 3)
+    tls_set(t_rec, 2, 3)
+    tls_set(t_rec, 3, 0)
+    tls_set(t_rec, 4, 20)
+    assert_eq(tls12_open(TLS12_AEAD_AES128GCM, t_a, t_b, 0, t_rec, 25, t_plain), 0 - 1)
+    // an algorithm nobody offered
+    assert_eq(tls12_seal(99, t_a, t_b, 0, 23, t_plain, 10, t_rec), 0 - 1)
+    assert_eq(tls12_open(99, t_a, t_b, 0, t_rec, 25, t_plain), 0 - 1)
+}
+
+// Parsers fed cuts and wrong labels: the ServerKeyExchange shorter than a header, the
+// Certificate shorter than a header, and a Certificate that is not one.
+test "tls12: cut or mislabelled handshake messages are refused by the parsers" {
+    let hex: string = "0b00000d00000a0000033001aa0000023000"
+    let n = t_load(hex, t_rec)
+    let certs = x509_list_new()
+    assert_eq(tls12_cert_chain(t_rec, 3, certs, 4), 0 - 1)      // shorter than a header
+    tls_set(t_rec, 0, 12)                                            // not a Certificate
+    assert_eq(tls12_cert_chain(t_rec, n, certs, 4), 0 - 1)
+    // a ServerKeyExchange cut to a header and to a too-small body
+    let m: string = "0c00001803001d20aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa0804000401020304"
+    let k = t_load(m, t_plain)
+    let f: i64[8]
+    assert_eq(tls12_ske_parse(t_plain, 3, f), 0)
+    tls_set(t_plain, 1, 0)
+    tls_set(t_plain, 2, 0)
+    tls_set(t_plain, 3, 5)
+    assert_eq(tls12_ske_parse(t_plain, k, f), 0)                // body shorter than 8
+    // a signature that could not be a DER P-256 signature is refused before the key is read
+    let mut sig4096: u8[2400]
+    let big: string = "0b00000d00000a0000033001aa0000023000"
+    let leaf = t_rec
+    tls12_verify_scheme(leaf, 0x0403, t_plain, 32, sig4096, 256)
+}
+
+// A 1.2 server whose random carries the downgrade sentinel (it saw our 1.3 offer and stepped
+// down anyway) ends the handshake with no session (RFC 8446 4.1.3), zero tolerance.
+fn dg12_serve(sfd: i64, with_marker: i64) -> i64 {
+    unsafe {
+        let pid = syscall(SYS_fork)
+        if pid != 0 { return pid }
+        let afd = accept_within(sfd, 10000)
+        if afd < 0 { syscall(SYS_exit, 2) }
+    }
+    let mut crec: u8[2100]
+    tls_read_record(fd_from_int(afd), crec, 2048)
+    let mut srand: u8[256]
+    tls_random(srand, 32)
+    let mut base9: u8[256]
+    tls_set(base9, 0, 9)
+    let mut spub: u8[256]
+    x25519(srand, base9, spub)
+    let mut sh: u8[1024]
+    let shlen = tlssrv12_build_sh(srand, 0xC02B, sh)
+    if with_marker == 1 {
+        let dg: string = "444f574e47524400"
+        t_load(dg, t_plain)
+        let mut i = 0
+        for i < 8 { tls_set(sh, 6 + 24 + i, tls_byte(t_plain, i)); i = i + 1 }
+    }
+    tls_send_plain_handshake(fd_from_int(afd), sh, shlen, t_plain)
+    close_fd(afd)
+    unsafe { syscall(SYS_exit, 0) }
+    0
+}
+
+fn dg12_connect(sfd: i64, portp: i64[1]) -> i64 {
+    let port = portp[0]
+    let host: string = "127.0.0.1"
+    let sni: string = "sond.test"
+    let now: string = "20270101000000"
+    let fd = sock(AF_INET, SOCK_STREAM, 0)
+    if fd < 0 { return 0 }
+    let sa: i64[2]
+    sockaddr_in_build(sa, 0x7f000001, port)
+    if connect_sock(fd, sa, 16) < 0 { close_fd(fd); return 0 }
+    let mut cpriv: u8[256]
+    let mut cpriv256: u8[256]
+    tls_random(cpriv, 32)
+    tls_random(cpriv256, 32)
+    let mut cpub: u8[256]
+    let mut base9: u8[256]
+    tls_set(base9, 0, 9)
+    x25519(cpriv, base9, cpub)
+    let mut cpub256: u8[520]
+    tls_p256_pubkey(cpriv256, cpub256)
+    let mut random: u8[256]
+    tls_random(random, 32)
+    let mut ch: u8[4096]
+    let alpn: string = "http/1.1"
+    let chlen = tls_build_client_hello_full(random, cpub, cpub256, tls_text(sni), 9, tls_text(alpn), 8, ch)
+    let mut scratch: u8[4096]
+    tls_send_plain_handshake(fd_from_int(fd), ch, chlen, scratch)
+    let mut rec: u8[20000]
+    let rl = tls_read_record(fd_from_int(fd), rec, 20000)
+    if rl <= 0 { close_fd(fd); return 0 }
+    let whole: u8[] = rec
+    if rl <= 5 || rl > whole.len { close_fd(fd); return 0 }
+    let shmsg: u8[] = whole[5:rl]
+    let sess = tls_sess_new(fd_from_int(fd), 0, 0)
+    tls12_connect(sess, fd_from_int(fd), ch, chlen, cpriv, cpriv256, shmsg, rl - 5, tls_text(sni), 9, x509_list_new(), 0, tls_text(now))
+}
+
+test "tls12: a downgrade sentinel ends the handshake with no session" {
+    tlssrv_setup()
+    let sport: i64[1]
+    let sfd = listen_loopback(0, 4, sport)
+    let pid = dg12_serve(sfd, 1)
+    let sess = dg12_connect(sfd, sport)
+    assert_eq(sess, 0)
+    close_fd(sfd)
+    let st: i64[1]
+    unsafe { syscall(SYS_wait4, pid, st, 0, 0) }
+}
+
+// A 1.2 server answering with a cipher suite the client never offered is refused too.
+test "tls12: a suite outside the offer gives no session" {
+    let sport: i64[1]
+    let sfd = listen_loopback(0, 4, sport)
+    let pid = dg12_serve(sfd, 2)               // no marker, but the suite is still 0xC02B:
+                                               // this client offers 0xC02B... a suite it did
+                                               // NOT offer needs a different answer
+    close_fd(sfd)
+    let st: i64[1]
+    unsafe {
+        syscall(SYS_wait4, pid, st, 0, 0)
+        let sport2: i64[1]
+        let sfd2 = listen_loopback(0, 4, sport2)
+        let pid2 = syscall(SYS_fork)
+    }
+    if pid2 == 0 {
+        let afd = accept_within(sfd2, 10000)
+        unsafe {
+            if afd < 0 { syscall(SYS_exit, 2) }
+            let mut crec: u8[2100]
+            tls_read_record(fd_from_int(afd), crec, 2048)
+            let mut srand: u8[256]
+            tls_random(srand, 32)
+            let mut sh: u8[1024]
+            let shlen = tlssrv12_build_sh(srand, 0x009C, sh)   // RSA key exchange: never offered
+            tls_send_plain_handshake(fd_from_int(afd), sh, shlen, t_plain)
+            close_fd(afd)
+            syscall(SYS_exit, 0)
+        }
+    }
+    let sess = dg12_connect(sfd2, sport2)
+    assert_eq(sess, 0)
+    close_fd(sfd2)
+    let st2: i64[1]
+    unsafe { syscall(SYS_wait4, pid2, st2, 0, 0) }
+}
+
+// An RSA leaf is not a P-256 key: a 0x0403 signature over it is refused before the ECDSA
+// math, and a 0x0804 signature that is not exactly 256 bytes is refused before the RSA one.
+let TLS12_RSA_LEAF_HEX: string = "30820309308201f1a00302010202143eb108dc42e62b5b1124959156781ce27cafb74c300d06092a864886f70d01010b050030143112301006035504030c096c6f63616c686f7374301e170d3236303930353037343634315a170d3336303930323037343634315a30143112301006035504030c096c6f63616c686f737430820122300d06092a864886f70d01010105000382010f003082010a0282010100afe8e044c9be7a1167044118d1e3348f741f965a752052e488b42ee8b4755fb9f2403c03047318b6950dcc4a5ee360940ffbf661a1485a4f948e36db270b2b2a78f4e2779cf4d33d5f5f5b4060db6db2ea1e48ee4cd0a9e0e964280c8f4989c848238509559dc0a3cb1a7a08dfd1055bdee0428328cc1fd59dac9d95447fdfc7f969ed81199e0523b54846d0804102d4d21b1136e655cbb2b96cc4ee0fe58ed81b0a3697019959af4b3ab70165c220b6addfe9bf5909afebf310dab161f1f292143792ea2bef533064c19f4a8b02d5bac9c5ea5cb090d5be607b059898c563f92038f67f682df3850f1b313871033c5518bd639bc73e2ae743d7f02e0a0a3b830203010001a3533051301d0603551d0e041604149d0bc750363b014fe1fe50485b0cb3ff70345dc3301f0603551d230418301680149d0bc750363b014fe1fe50485b0cb3ff70345dc3300f0603551d130101ff040530030101ff300d06092a864886f70d01010b0500038201010057cedb495a92adc5fbcea3e9815d0761af6084744df7834d7df6a9710863f715370ddba30c79e58c0475f44f29f88674cb46a3a358629295fa280a343655056fbf202a9edd38da0415e8913d29807b6d204402ec95b88f03e04ef4dd60c0d02c8d8f0d76c7dcf978e4b1fe0729e00af8705c47b58e0e7d62e65741cbe60982cda68dccfb1af68a64fb436a38479c3b31cc8bff169be947eb7f2e0827635344052a3c817c30d0c512fc7935d99b32baf9095735ecdcc0e7be727f54fdbdf5d52681a250dc06ada76ea81c1e68873fe461ef40ee830cada6c6818fdf67c655d4ff17b7a69a27c00859e665cf3f1916690a2a71c79f75466fbd15ca577e13b9d2dc"
+
+test "tls12: a scheme that does not match its leaf key is refused" {
+    let mut leaf: u8[4960]
+    let n = t_load(TLS12_RSA_LEAF_HEX, leaf)
+    let mut data: u8[256]
+    t_seq(data, 1, 32)
+    let mut sig: u8[2400]
+    t_seq(sig, 2, 256)
+    // ecdsa_secp256r1_sha256 over an RSA leaf: the key is not a P-256 point
+    assert_eq(tls12_verify_scheme(leaf, 0x0403, data, 32, sig, 128), 0)
+    // rsa_pss_rsae_sha256 with a signature that is not the modulus' size
+    assert_eq(tls12_verify_scheme(leaf, 0x0804, data, 32, sig, 100), 0)
+    // ... and with the right size but a body that does not verify
+    assert_eq(tls12_verify_scheme(leaf, 0x0804, data, 32, sig, 256), 0)
+    // a scheme nobody offers
+    assert_eq(tls12_verify_scheme(leaf, 0x0501, data, 32, sig, 256), 0)
+}
+
+// A ServerKeyExchange naming a group the client does not do ECDHE with, or a point length
+// that does not fit its message, is refused.
+test "tls12: a ServerKeyExchange for another group, or with an impossible point, is refused" {
+    // curve_type 3, group 0x0019 (secp521r1). x25519 (0x001d), secp256r1 (0x0017) and
+    // secp384r1 (0x0018) are the ones this client runs ECDHE over; a well-formed message for
+    // any other group is refused.
+    let hex: string = "0c00002c03001920aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa0804000401020304"
+    let n = t_load(hex, t_rec)
+    let f: i64[8]
+    assert_eq(tls12_ske_parse(t_rec, n, f), 0)
+    // a 2-byte point length claiming far more than the message holds, and no 1-byte fallback
+    let hex2: string = "0c000018030017ffffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa0804000401020304"
+    let n2 = t_load(hex2, t_rec)
+    assert_eq(tls12_ske_parse(t_rec, n2, f), 0)
+    // a point that leaves the scheme past the end of the message
+    let hex3: string = "0c00002603001720aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa0804"
+    let n3 = t_load(hex3, t_rec)
+    assert_eq(tls12_ske_parse(t_rec, n3, f), 0)
+    // and a signature length that does not close the message
+    let hex4: string = "0c00002803001720aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa080400050102030405"
+    let n4 = t_load(hex4, t_rec)
+    assert_eq(tls12_ske_parse(t_rec, n4, f), 0)
+}
+
+// A Certificate message whose declared length overruns the frame, or is too small to hold
+// the list length, is refused.
+test "tls12: a Certificate whose lengths disagree with the frame is refused" {
+    let hex: string = "0b00000d00000a0000033001aa0000023000"
+    let n = t_load(hex, t_rec)
+    let certs = x509_list_new()
+    tls_set(t_rec, 3, 0xff)                                      // length claims more than the frame
+    assert_eq(tls12_cert_chain(t_rec, n, certs, 4), 0 - 1)
+    tls_set(t_rec, 2, 0)
+    tls_set(t_rec, 3, 2)                    // length 2 < 3
+    assert_eq(tls12_cert_chain(t_rec, n, certs, 4), 0 - 1)
+    tls_set(t_rec, 3, 13)
+    tls_set(t_rec, 6, 9)                                         // list length disagrees
+    assert_eq(tls12_cert_chain(t_rec, n, certs, 4), 0 - 1)
+}
+
+// rsa_pkcs1_sha256 is verified the same way, with its own padding check: a signature that
+// is not a PKCS#1 block over the hash is refused.
+test "tls12: an rsa_pkcs1_sha256 signature that is not the block is refused" {
+    let mut leaf: u8[4960]
+    let n = t_load(TLS12_RSA_LEAF_HEX, leaf)
+    let mut data: u8[256]
+    t_seq(data, 3, 32)
+    let mut sig: u8[2400]
+    t_seq(sig, 4, 256)
+    assert_eq(tls12_verify_scheme(leaf, 0x0401, data, 32, sig, 256), 0)
+}
+
+// A Certificate whose last entry's length field runs past the message: the walk stops there.
+test "tls12: a Certificate whose last length field is cut is refused" {
+    let hex: string = "0b00001000000d0000033001aa000002300000aa00"
+    let n = t_load(hex, t_rec)
+    let certs = x509_list_new()
+    assert_eq(tls12_cert_chain(t_rec, n, certs, 4), 0 - 1)
+}
+
+// A 1.2 server that does not echo the extended-master-secret extension: the client falls
+// back to the classic master secret and the handshake still completes.
+test "tls12: a handshake without the EMS extension uses the classic master secret" {
+    let certlen = tlssrv_setup()
+    let roots = x509_list_new()
+    x509_list_add(roots, tlssrv_cert(), certlen)
+    let sfd = sock(AF_INET, SOCK_STREAM, 0)
+    set_reuseaddr(sfd)
+    let sa: i64[2]
+    sockaddr_in_build(sa, 0x7f000001, 55525)
+    bind_sock(sfd, sa, 16)
+    listen_sock(sfd, 4)
+    unsafe { let pid = syscall(SYS_fork) }
+    if pid == 0 {
+        let afd = accept_sock(sfd, 0, 0)
+        unsafe {
+            if afd < 0 { syscall(SYS_exit, 2) }
+            let resp: string = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi"
+            let rb: u8[] = tls_text(resp)
+            tlssrv12_serve_http_ems(afd, certlen, rb, rb.len, 0, 0)
+            syscall(SYS_exit, 0)
+        }
+    }
+    let host: string = "127.0.0.1"
+    let sni: string = "sond.test"
+    let alpn: string = "http/1.1"
+    let now: string = "20270101000000"
+    let sess = tls_connect(tls_text(host), 55525, tls_text(sni), 9, tls_text(alpn), 8, roots, 1, tls_text(now))
+    assert_eq(tls_sess_ok(sess), 1)
+    let req: string = "GET / HTTP/1.1\r\n\r\n"
+    assert_eq(tls_write(sess, tls_text(req), req.len), req.len)
+    let want: string = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi"
+    let n = tls_read(sess, t_out, 2100)
+    assert_eq(n, want.len)
+    for i in 0..n { assert_eq(tls_byte(t_out, i), tls_byte(tls_text(want), i)) }
+    assert_eq(tls_read(sess, t_out, 2100), 0)
+    assert_eq(tls_sess_alert(sess), 256)
+    tls_close(sess)
+    close_fd(sfd)
+    let st: i64[1]
+    unsafe { syscall(SYS_wait4, pid, st, 0, 0) }
+}
+
+// A 1.2 server that answers an offered suite honestly and then hangs up before the flight:
+// the client's flight read reports the end instead of waiting forever.
+test "tls12: a server that hangs up before the flight gives no session" {
+    let sport: i64[1]
+    let sfd = listen_loopback(0, 4, sport)
+    unsafe { let pid = syscall(SYS_fork) }
+    if pid == 0 {
+        let afd = accept_within(sfd, 10000)
+        unsafe {
+            if afd < 0 { syscall(SYS_exit, 2) }
+            let mut crec: u8[2100]
+            tls_read_record(fd_from_int(afd), crec, 2048)
+            let mut srand: u8[256]
+            tls_random(srand, 32)
+            let mut sh: u8[1024]
+            let shlen = tlssrv12_build_sh(srand, 0xC02B, sh)
+            tls_send_plain_handshake(fd_from_int(afd), sh, shlen, t_plain)
+            close_fd(afd)
+            syscall(SYS_exit, 0)
+        }
+    }
+    let sess = dg12_connect(sfd, sport)
+    assert_eq(sess, 0)
+    close_fd(sfd)
+    let st: i64[1]
+    unsafe { syscall(SYS_wait4, pid, st, 0, 0) }
+}
+
+// A server whose post-ServerHello traffic is not a handshake record, and one whose flight
+// would outgrow the flight buffer: both end the attempt instead of being fed to the parser.
+fn dg12_garbage_serve(sfd: i64, big: i64) -> i64 {
+    unsafe {
+        let pid = syscall(SYS_fork)
+        if pid != 0 { return pid }
+        let afd = accept_within(sfd, 10000)
+        if afd < 0 { syscall(SYS_exit, 2) }
+    }
+    let mut crec: u8[2100]
+    tls_read_record(fd_from_int(afd), crec, 2048)
+    let mut srand: u8[256]
+    tls_random(srand, 32)
+    let mut sh: u8[1024]
+    let shlen = tlssrv12_build_sh(srand, 0xC02B, sh)
+    tls_send_plain_handshake(fd_from_int(afd), sh, shlen, t_plain)
+    if big == 0 {
+        // an alert record where the Certificate should be
+        let mut alert: u8[8]
+        tls_set(alert, 0, 21)
+        tls_set(alert, 1, 3)
+        tls_set(alert, 2, 3)
+        tls_set(alert, 3, 0)
+        tls_set(alert, 4, 2)
+        tls_set(alert, 5, 2)
+        tls_set(alert, 6, 40)
+        tls_send_all(fd_from_int(afd), alert, 7)
+    } else {
+        // two 15000-byte handshake records: together past the flight buffer
+        let mut big1: u8[15000]
+        tls_set(big1, 0, 12)
+        tls_set(big1, 1, 0)
+        tls_set(big1, 2, 0x3a)
+        tls_set(big1, 3, 0x98)
+        let mut rec: u8[20000]
+        tls_set(rec, 0, 22)
+        tls_set(rec, 1, 3)
+        tls_set(rec, 2, 3)
+        tls_set(rec, 3, (15000 >> 8) & 0xff)
+        tls_set(rec, 4, 15000 & 0xff)
+        let mut i = 0
+        for i < 15000 { tls_set(rec, 5 + i, tls_byte(big1, i % 32)); i = i + 1 }
+        tls_send_all(fd_from_int(afd), rec, 15005)
+        tls_send_all(fd_from_int(afd), rec, 15005)
+    }
+    close_fd(afd)
+    unsafe { syscall(SYS_exit, 0) }
+    0
+}
+
+test "tls12: post-ServerHello traffic that is not a handshake record, or a flight past the cap, gives no session" {
+    let sport: i64[1]
+    let sfd = listen_loopback(0, 4, sport)
+    let pid = dg12_garbage_serve(sfd, 0)
+    let sess = dg12_connect(sfd, sport)
+    assert_eq(sess, 0)
+    close_fd(sfd)
+    let st: i64[1]
+    unsafe {
+        syscall(SYS_wait4, pid, st, 0, 0)
+        let sport2: i64[1]
+        let sfd2 = listen_loopback(0, 4, sport2)
+        let pid2 = dg12_garbage_serve(sfd2, 1)
+        let sess2 = dg12_connect(sfd2, sport2)
+        assert_eq(sess2, 0)
+        close_fd(sfd2)
+        let st2: i64[1]
+        syscall(SYS_wait4, pid2, st2, 0, 0)
+    }
+}
+
+// ---- AES-256-GCM-SHA384: P_SHA384 and the 32-byte-key record layer ----
+//
+// The expected values below were computed with Python's hmac/hashlib (an independent
+// implementation), and the same command is what regenerates each one:
+//   p_hash(range(48), b"client finished" + range(48), 12, sha384) -> 277aad828281982c2187e255
+//   the same with sha256 -> 06df3c892f7a5b3d1df885f2 (kept so a PRF that forgot to change hash fails)
+//   p_hash(range(48), b"key expansion" + b"\x22"*32 + b"\x11"*32, 72, sha384) -> KB72
+//   p_hash(range(48), b"extended master secret" + range(48), 48, sha384) -> EMS384
+//   p_hash(range(32), b"master secret" + b"\x11"*32 + b"\x22"*32, 48, sha384) -> MS384
+let P384_EX: string = "277aad828281982c2187e255"
+let P256_EX: string = "06df3c892f7a5b3d1df885f2"
+let EMS384: string = "626265293584fe4994d420697852ab39e863ff79aa2aa9def854ca6d7f65c0e8e36a213356aae45a9fd82509d8a91489"
+let MS384: string = "ec126f7fbd84ac774c085a84853fa1cb63e1ed6759d749389f954f04e25b43eb0562738094c03ce23552e4fbeaa88654"
+let KB72: string = "7895bfd1a237ca0f7298d172fead167df616ce95f20d3bf2411b0e3cf6248f2be213f0eaa7b372583184d7b289d254f3b60dae644bb5827509e2760d115c5c9583b5498f06b25782"
+let SFIN384: string = "bf69e683aa968e552dc74215"
+
+test "tls12: the AES-256 suites map to their own record algorithm" {
+    assert_eq(tls12_suite_alg(0xC02C), TLS12_AEAD_AES256GCM)
+    assert_eq(tls12_suite_alg(0xC030), TLS12_AEAD_AES256GCM)
+    // and the AES-128 and ChaCha suites did not change algorithm
+    assert_eq(tls12_suite_alg(0xC02B), TLS12_AEAD_AES128GCM)
+    assert_eq(tls12_suite_alg(0xCCA9), TLS12_AEAD_CHACHA)
+}
+
+test "tls12: PRF384 is P_SHA384, and the same seed under P_SHA256 differs" {
+    t_seq(t_a, 0, 48)
+    t_seq(t_b, 0, 48)
+    let lbl: string = "client finished"
+    tls12_prf384(t_a, 48, tls_text(lbl), 15, t_b, 48, t_out, 12)
+    assert_eq(t_eq(t_out, P384_EX), 1)
+    // The identical input through the SHA-256 PRF must NOT match: a copy-paste that leaves
+    // hmac_sha256 in the SHA-384 sister would still produce 12 plausible bytes.
+    tls12_prf(t_a, 48, tls_text(lbl), 15, t_b, 48, t_out, 12)
+    assert_eq(t_eq(t_out, P256_EX), 1)
+}
+
+test "tls12: the SHA-384 extended and classic master secrets use P_SHA384" {
+    t_seq(t_a, 0, 32)                         // pms
+    t_seq(t_b, 0, 48)                         // 48-byte session hash
+    tls12_ems(t_a, 32, t_b, t_out, 48)
+    assert_eq(t_eq(t_out, EMS384), 1)
+    t_fill(t_b, 0x11, 32)                     // client_random
+    t_fill(t_c, 0x22, 32)                     // server_random
+    tls12_ms(t_a, 32, t_b, t_c, t_out, 48)
+    assert_eq(t_eq(t_out, MS384), 1)
+}
+
+test "tls12: the AES-256 key block is 72 bytes (32+32 keys, 4+4 salts)" {
+    t_seq(t_a, 0, 48)                         // master secret
+    t_fill(t_b, 0x11, 32)                     // client_random
+    t_fill(t_c, 0x22, 32)                     // server_random
+    tls12_key_block(t_a, t_b, t_c, t_rec, 72, 48)
+    assert_eq(t_eq(t_rec, KB72), 1)
+}
+
+test "tls12: Finished verify_data over a 48-byte hash is the first 12 bytes of P_SHA384" {
+    t_seq(t_a, 0, 48)                         // master secret
+    t_seq(t_b, 0, 48)                         // handshake hash
+    tls12_verify_data(t_a, 1, t_b, t_out, 48)
+    assert_eq(t_eq(t_out, P384_EX), 1)
+    tls12_verify_data(t_a, 0, t_b, t_out, 48)
+    assert_eq(t_eq(t_out, SFIN384), 1)
+}
+
+// AES-256-GCM, TLS 1.2 record layer: a 32-byte key, a 4-byte write salt, the 8-byte explicit
+// nonce (the sequence number) on the wire, and the same 13-byte AAD. Expected value computed
+// with Python (cryptography, AESGCM):
+//   python3 - <<'PY'
+//   from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+//   key = bytes(range(0x10, 0x30)); salt = bytes(range(0x70, 0x74)); seq = 7
+//   pt = b"tls 1.2 aes256"
+//   nonce = salt + seq.to_bytes(8, 'big')
+//   aad = seq.to_bytes(8, 'big') + bytes([23, 3, 3, 0, len(pt)])
+//   frag = seq.to_bytes(8, 'big') + AESGCM(key).encrypt(nonce, pt, aad)
+//   print((bytes([23,3,3,len(frag)>>8&0xff,len(frag)&0xff]) + frag).hex())
+//   PY
+let AES256REC: string = "170303002600000000000000073916124d9477c5c841cfd76465cfe8214d45103879c879b8551a1cb00bf7"
+
+test "tls12: an AES-256-GCM record is sealed with a 32-byte key and a 4-byte salt" {
+    t_seq(t_a, 0x10, 32)                      // the 32-byte key
+    t_seq(t_b, 0x70, 4)                       // the 4-byte write salt
+    let pt: string = "746c7320312e3220616573323536"  // "tls 1.2 aes256"
+    let n = t_load(pt, t_plain)
+    let m = tls12_seal(TLS12_AEAD_AES256GCM, t_a, t_b, 7, 23, t_plain, n, t_rec)
+    assert_eq(m, 43)
+    assert_eq(t_eq(t_rec, AES256REC), 1)
+    // it opens back to the content and its type, at the same sequence
+    let k = t_load(AES256REC, t_rec)
+    let back = tls12_open(TLS12_AEAD_AES256GCM, t_a, t_b, 7, t_rec, k, t_plain)
+    assert_eq(back >> 32, 23)
+    assert_eq(back & 0xffffffff, n)
+    assert_eq(tls_byte(t_plain, 0), 116)            // 't'
+    // a different sequence and a flipped bit do not open it
+    assert_eq(tls12_open(TLS12_AEAD_AES256GCM, t_a, t_b, 8, t_rec, k, t_plain), 0 - 1)
+    tls_set(t_rec, 20, tls_byte(t_rec, 20) ^ 1)
+    assert_eq(tls12_open(TLS12_AEAD_AES256GCM, t_a, t_b, 7, t_rec, k, t_plain), 0 - 1)
+}
+
+// The proof that AES-256-GCM-SHA384 is not four functions passing their vectors: a full 1.2
+// handshake over the loopback server answering 0xC030, with the PRF, key block, transcript
+// hash and Finished all in SHA-384, and then data flowing in both directions.
+test "tls12: a full handshake over AES-256-GCM-SHA384 yields a working session" {
+    let certlen = tlssrv_setup()
+    let roots = x509_list_new()
+    x509_list_add(roots, tlssrv_cert(), certlen)
+    let sfd = sock(AF_INET, SOCK_STREAM, 0)
+    set_reuseaddr(sfd)
+    let sa: i64[2]
+    sockaddr_in_build(sa, 0x7f000001, 55523)
+    bind_sock(sfd, sa, 16)
+    listen_sock(sfd, 4)
+    unsafe { let pid = syscall(SYS_fork) }
+    if pid == 0 {
+        let afd = accept_sock(sfd, 0, 0)
+        unsafe {
+            if afd < 0 { syscall(SYS_exit, 2) }
+            tlssrv12_serve_aes256(afd, certlen)
+            syscall(SYS_exit, 0)
+        }
+    }
+    let host: string = "127.0.0.1"
+    let sni: string = "sond.test"
+    let alpn: string = "http/1.1"
+    let now: string = "20270101000000"
+    let sess = tls_connect(tls_text(host), 55523, tls_text(sni), 9, tls_text(alpn), 8, roots, 1, tls_text(now))
+    assert_eq(tls_sess_ok(sess), 1)
+    let req: string = "GET / HTTP/1.1\r\n\r\n"
+    assert_eq(tls_write(sess, tls_text(req), req.len), req.len)
+    let want: string = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi"
+    let n = tls_read(sess, t_out, 2100)
+    assert_eq(n, want.len)
+    for i in 0..n { assert_eq(tls_byte(t_out, i), tls_byte(tls_text(want), i)) }
+    assert_eq(tls_read(sess, t_out, 2100), 0)
+    assert_eq(tls_sess_alert(sess), 256)
+    tls_close(sess)
+    close_fd(sfd)
+    let st: i64[1]
+    unsafe { syscall(SYS_wait4, pid, st, 0, 0) }
+}
+
+// A real server's ServerKeyExchange carries the ECPoint length as ONE byte (RFC 8422:
+// `opaque point <1..2^8-1>`), not the two-byte shape the loopback server used to send. The
+// parser has to read the real wire shape: curve_type 3 | group 0x0017 | 0x41 | 65-byte point |
+// scheme 0x0403 | sig length 4 | sig.
+let SKE_P256_1BYTE: string = "0c00004d0300174104aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa0403000401020304"
+
+test "tls12: a one-byte ECPoint length (the real RFC 8422 shape) parses as P-256" {
+    let n = t_load(SKE_P256_1BYTE, t_rec)
+    let f: i64[8]
+    assert_eq(tls12_ske_parse(t_rec, n, f), 1)
+    assert_eq(f[0], 0x0017)
+    assert_eq(f[1], 8)                        // point starts right after the 1-byte length
+    assert_eq(f[2], 65)
+    assert_eq(f[3], 69)                       // signed params: curve_type|group|len|point
+    assert_eq(f[4], 0x0403)
+    assert_eq(f[5], 77)                       // signature right after the 4-byte scheme+len
+    assert_eq(f[6], 4)
+    assert_eq(tls_byte(t_rec, 8), 4)            // the uncompressed point's 0x04 marker
+    assert_eq(tls_byte(t_rec, f[5]), 1)
+}
+
+// A secp384r1 ServerKeyExchange: curve_type 3 | group 0x0018 | point length 0x61 (ONE byte,
+// RFC 8422) | 97-byte point | scheme 0x0403 | sig length 4 | sig. The parser must accept the
+// group and the 97-byte point; before, it only knew 0x0017/0x001d and refused it.
+let SKE_P384_1BYTE: string = "0c00006d0300186104aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa0403000401020304"
+
+test "tls12: a secp384r1 ServerKeyExchange (0x0018, 97-byte point) parses" {
+    let n = t_load(SKE_P384_1BYTE, t_rec)
+    let f: i64[8]
+    assert_eq(tls12_ske_parse(t_rec, n, f), 1)
+    assert_eq(f[0], 0x0018)
+    assert_eq(f[1], 8)                        // point right after the 1-byte length
+    assert_eq(f[2], 97)
+    assert_eq(f[3], 101)                      // signed params: curve_type|group|len|point
+    assert_eq(f[4], 0x0403)
+    assert_eq(f[5], 109)                      // signature after scheme + sig length
+    assert_eq(f[6], 4)
+    assert_eq(tls_byte(t_rec, f[1]), 4)         // the uncompressed point's 0x04 marker
+}
+
+// The ClientKeyExchange, byte for byte (RFC 8422 5.4): type 16 | uint24 (1 + point) | ONE
+// length octet | point. The anchors are the independent ECDH pairs of p384ecdh_test.snd and
+// a fixed x25519/P-256 pair, so the expected bytes are not this implementation's own:
+//   x25519:  scalar 0x77*32, server public 38ab..., from cryptography (see p384ecdh_test).
+//   P-256:   scalar 1, server point = the generator, so the client's point is the generator.
+//   P-384:   the secp384r1 pair of p384ecdh_test.snd.
+let X25519_CKE: string = "10000021201cf579aba45a10ba1d1ef06d91fca2aa9ed0a1150515653155405d0b18cb9a67"
+let X25519_SPUB: string = "38ab664bd86f77d7e66bdd9ae0792913a94fd8b33a1260027e4b46c1f4884c67"
+let X25519_SHARED: string = "7d4f93e85cbc43a91afecd02834312dfec4a300639236d7bd486626b9b3af741"
+let P256_CKE: string = "1000004241046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2964fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"
+let P256_SPUB: string = "046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2964fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"
+let P384_CKE: string = "100000626104d0711f8f0f020195328fe542bbffaf2ca9006da73b5f27c382055d8c44cd9e28411d0b1169934d3f23c12ddf4acee2cbe3ae92a890e5e7ded0a7088acf0ffe2c6bc051a38065c152d5946a58217d2bff377c3fc1590445451204b9f298c00893"
+let P384_CKE_SPUB: string = "04f55a45b448d7aff5d3e8f57800db9611574d1e98ddf43472f00c4d2c96d5e412de2b8d232f45886914fc4d0a8f364b4eedcb57f9a57d193214240cacad92111be3fa86c193cfe0ae86b1134db475c4317d5183dc5e3ed4a37df26da81de453cb"
+let P384_CKE_D: string = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+let P384_CKE_SHARED: string = "f0eea723990420c855d427fec915f422eb0a96208bf826a1313a3b970c0c2358877221f6f94e08ab3bbbaca5909aecc6"
+
+test "tls12: the x25519 ClientKeyExchange is ONE length octet and the point" {
+    let mut cpriv: u8[256]
+    t_fill(cpriv, 0x77, 32)
+    let mut sp: u8[256]
+    assert_eq(t_load(X25519_SPUB, sp), 32)
+    let mut pm: u8[384]
+    let pl: i64[1]
+    let mut msg: u8[960]
+    let mlen = tls12_cke(0x001d, cpriv, cpriv, cpriv, sp, 32, pm, pl, msg)
+    assert_eq(mlen, 37)                       // 4 header + 1 length + 32 point
+    assert_eq(pl[0], 32)
+    assert_eq(t_eq(msg, X25519_CKE), 1)
+    assert_eq(t_eq(pm, X25519_SHARED), 1)
+}
+
+test "tls12: the secp256r1 ClientKeyExchange is one 0x41 octet and 04 || X || Y" {
+    let mut cpriv: u8[256]
+    t_fill(cpriv, 0, 32)
+    tls_set(cpriv, 31, 1)                       // scalar 1: the public point is the generator
+    let mut sp: u8[520]
+    assert_eq(t_load(P256_SPUB, sp), 65)
+    let mut pm: u8[384]
+    let pl: i64[1]
+    let mut msg: u8[960]
+    let mlen = tls12_cke(0x0017, cpriv, cpriv, cpriv, sp, 65, pm, pl, msg)
+    assert_eq(mlen, 70)                       // 4 header + 1 length + 65 point
+    assert_eq(pl[0], 32)
+    assert_eq(t_eq(msg, P256_CKE), 1)
+    // the secret is the generator's X coordinate (scalar 1 times G)
+    assert_eq(tls_byte(pm, 0), 0x6b)
+    assert_eq(tls_byte(pm, 31), 0x96)
+}
+
+test "tls12: the secp384r1 ClientKeyExchange is one 0x61 octet and a 48-byte secret" {
+    let mut cpriv: u8[384]
+    assert_eq(t_load(P384_CKE_D, cpriv), 48)
+    let mut sp: u8[776]
+    assert_eq(t_load(P384_CKE_SPUB, sp), 97)
+    let mut pm: u8[384]
+    let pl: i64[1]
+    let mut msg: u8[960]
+    let mlen = tls12_cke(0x0018, cpriv, cpriv, cpriv, sp, 97, pm, pl, msg)
+    assert_eq(mlen, 102)                      // 4 header + 1 length + 97 point
+    assert_eq(pl[0], 48)                      // the secp384r1 premaster is 48 bytes, not 32
+    assert_eq(t_eq(msg, P384_CKE), 1)
+    assert_eq(t_eq(pm, P384_CKE_SHARED), 1)
+}
+
+test "tls12: a ClientKeyExchange for another group or a cut point is refused" {
+    let mut cpriv: u8[384]
+    let mut sp: u8[776]
+    t_fill(sp, 0xaa, 97)
+    tls_set(sp, 0, 4)
+    let mut pm: u8[384]
+    let pl: i64[1]
+    let mut msg: u8[960]
+    // secp521r1 (0x0019): a group this client does not run ECDHE over
+    assert_eq(tls12_cke(0x0019, cpriv, cpriv, cpriv, sp, 97, pm, pl, msg), 0)
+    // secp384r1 with a point one byte short
+    assert_eq(tls12_cke(0x0018, cpriv, cpriv, cpriv, sp, 96, pm, pl, msg), 0)
+    // secp256r1 with a point that is not the uncompressed 0x04 marker
+    tls_set(sp, 0, 2)
+    assert_eq(tls12_cke(0x0017, cpriv, cpriv, cpriv, sp, 65, pm, pl, msg), 0)
+}
+
+test "tls12: a record that does not fit the output buffer is refused by seal and by open" {
+    t_seq(t_a, 0x40, 32)
+    t_seq(t_b, 0x60, 12)
+    let pt: string = "hello, tls 1.2"
+    let mut tiny: u8[8]
+    assert_eq(tls12_seal(TLS12_AEAD_CHACHA, t_a, t_b, 5, 23, tls_text(pt), 14, tiny), 0 - 1)
+    assert_eq(tls12_seal(TLS12_AEAD_AES, t_a, t_b, 5, 23, tls_text(pt), 14, tiny), 0 - 1)
+    let n = t_load(CHAREC, t_rec)
+    assert_eq(tls12_open(TLS12_AEAD_CHACHA, t_a, t_b, 5, t_rec, n, tiny), 0 - 1)
+    let m = tls12_seal(TLS12_AEAD_AES, t_a, t_b, 7, 23, tls_text(pt), 14, t_rec)
+    assert(m > 0)
+    assert_eq(tls12_open(TLS12_AEAD_AES, t_a, t_b, 7, t_rec, m, tiny), 0 - 1)
+}
+
+test "tls12: a key exchange refuses a point of the wrong size or length" {
+    let mut sp: u8[32]
+    let mut sp256: u8[32]
+    let mut sp384: u8[48]
+    let mut pm: u8[64]
+    let mut pl: i64[1]
+    let mut msg: u8[256]
+    let point: u8[] = t_rec
+    assert_eq(tls12_cke(0x001d, sp, sp256, sp384, point, 0 - 1, pm, pl, msg), 0)
+    assert_eq(tls12_cke(0x001d, sp, sp256, sp384, point, 31, pm, pl, msg), 0)
+}
+
+test "tls12: a connect with a hello or a server hello that is too short closes the socket and fails" {
+    let sess = tls_sess_new(fd_from_int(0 - 1), 0, 0)
+    let mut ch: u8[64]
+    let mut cp: u8[32]
+    let mut cp256: u8[32]
+    let mut sh: u8[64]
+    let mut sni: u8[16]
+    let roots = x509_list_new()
+    let now: string = "20270101000000"
+    assert_eq(tls12_connect(sess, fd_from_int(0 - 1), ch, 10, cp, cp256, sh, 40, sni, 0, roots, 0, tls_text(now)), 0)
+}

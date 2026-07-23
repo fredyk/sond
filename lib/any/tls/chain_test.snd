@@ -1,0 +1,127 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Test of tls/chain.snd: extract the server's certificate chain from a TLS 1.3 Certificate
+// message and validate it to a trust anchor. The message is assembled from an example.com
+// leaf and its intermediate CA P256, then verified up to Root P384; the three certificates come
+// from lib/any/x509/gen-testchain.py. No network.
+
+include "any/tls/chain.snd"
+include "x86_64/linux/bytes.snd"
+include "x86_64/linux/testing.snd"
+
+let LEAF_HEX: string = "308201d230820177a003020102021469f51eb064053698dda17047e6a714830f2ea569300a06082a8648ce3d0403023048310b3009060355040613025553311f301d060355040a0c164578616d706c652054727573742053657276696365733118301606035504030c0f4578616d706c652043412050323536301e170d3236303730313030303030305a170d3236303932393030303030305a30163114301206035504030c0b6578616d706c652e636f6d3059301306072a8648ce3d020106082a8648ce3d0301070342000443aec75bc64e7dd94ffb103587504b7ed5238294f9caa78cc69cd41f74d7310aecc185f32f6bd72b82833db0e9de55dfaf60d2e5d13eb0cddfc04d4b98c96ae3a371306f300e0603551d0f0101ff04040302078030130603551d25040c300a06082b06010505070301300c0603551d130101ff04023000303a0603551d1104333031820b6578616d706c652e636f6d820f7777772e6578616d706c652e636f6d82112a2e6170692e6578616d706c652e636f6d300a06082a8648ce3d0403020349003046022100e692eeade947ff2faa95fe747aeba47ab9817321c94ea34cd51ca707abf6cf0d0221009aca629013d35325790543ed94383148834957243c6c1188146af5c14b684814"
+let CA_P256_HEX: string = "308202183082019ea00302010202147c9e837bf7c855ee5e8b4bb8df37749ace801b37300a06082a8648ce3d040303304a310b3009060355040613025553311f301d060355040a0c164578616d706c65205472757374205365727669636573311a301806035504030c114578616d706c6520526f6f742050333834301e170d3234303130313030303030305a170d3239303130313030303030305a3048310b3009060355040613025553311f301d060355040a0c164578616d706c652054727573742053657276696365733118301606035504030c0f4578616d706c6520434120503235363059301306072a8648ce3d020106082a8648ce3d03010703420004bbc3e7e14d0b19d55e892ca131bbb2acc0aab57b66d0316e9951db212bf7f4803bcf000a4c42546af6b230242e9c6e934006e1199a9b8dbba1bdb38fa22a3a83a364306230120603551d130101ff040830060101ff020100300e0603551d0f0101ff040403020186301d0603551d0e0416041462f92f092653f02959e89a8af1a75ad353c7d924301d0603551d250416301406082b0601050507030106082b06010505070302300a06082a8648ce3d04030303680030650231008aafd4ccac816c9f78cc7c24e51760afd0496a6352d9726a03340aace0457a657a97d3619683ce207e3a4eaed88fba3e023026ada876bb49c842c6787313d12da150f5266bd505ea055d2c8c469b4d9da525b2259bf9203dbc691cd3ccb554912ae8"
+let ROOT_P384_HEX: string = "308202143082019ba0030201020214555d6bce91e838b04aa964ee2414329c491f7ae3300a06082a8648ce3d040303304a310b3009060355040613025553311f301d060355040a0c164578616d706c65205472757374205365727669636573311a301806035504030c114578616d706c6520526f6f742050333834301e170d3136303130313030303030305a170d3336303130313030303030305a304a310b3009060355040613025553311f301d060355040a0c164578616d706c65205472757374205365727669636573311a301806035504030c114578616d706c6520526f6f7420503338343076301006072a8648ce3d020106052b810400220362000476bac277ca4f88dfd0df74171e75655b3f758156419f14b56987e48ad93fbf6436c7557692994f82c8f9e792d0893d514bc3d5d8945a076a3111099d5743db043c53eb6c0400ca99a157413f002535097df7f8c638ec36b280f941a1292402fea3423040300f0603551d130101ff040530030101ff300e0603551d0f0101ff040403020106301d0603551d0e04160414fae351e9df1df580e1577648950a362845635c1a300a06082a8648ce3d0403030367003064023022aae5976c13d74d42e61b065dd6389003583040e1a196d3fee6b95595caff658b82f46e4d7214d0d900292272841a1a0230541d362e1b005f46f52acd802ba21f19c11bdeee10c4cd43676af3623397ce6ebe18450feaa73dc9d99bbc2b5e802457"
+
+let mut t_leaf: u8[8800]
+let mut t_ca256: u8[8800]
+let mut t_root384: u8[8800]
+let mut t_msg: u8[32000]
+let mut t_host: u8[512]
+
+fn thx(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    c - 55
+}
+// Loads a hex string into `dst`, returning the number of bytes written.
+fn tload(hex: string, dst: u8[]) -> i64 {
+    let h = bytes_from_str(hex)
+    let n = bytes_len(h) / 2
+    for i in 0..n {
+        if i < dst.len { tls_set(dst, i, (thx(bytes_get(h, 2 * i)) << 4) | thx(bytes_get(h, 2 * i + 1))) }
+    }
+    n
+}
+fn tseth(text: string) -> i64 {
+    let t = bytes_from_str(text)
+    for i in 0..bytes_len(t) {
+        if i < 512 { t_host[i] = bytes_get(t, i) }
+    }
+    bytes_len(t)
+}
+fn tnow(text: string) -> u8[] {
+    let t: *Bytes = bytes_from_str(text)
+    let v: u8[] = bytes_data(t)
+    v
+}
+fn tput_u24(buf: u8[], pos: i64, v: i64) {
+    tls_set(buf, pos, (v >> 16) & 0xff)
+    tls_set(buf, pos + 1, (v >> 8) & 0xff)
+    tls_set(buf, pos + 2, v & 0xff)
+}
+
+// Assembles a TLS 1.3 Certificate message (type 11) into t_msg with two entries, leaf then
+// intermediate, each with an empty extensions field. Returns the total message length.
+fn build_certmsg(leaf: u8[], leaflen: i64, inter: u8[], interlen: i64) -> i64 {
+    t_msg[0] = 11                         // HandshakeType certificate
+    t_msg[4] = 0                          // certificate_request_context length = 0
+    let mut p = 8                                // first CertificateEntry (past type, len, ctx, list len)
+    tput_u24(t_msg, p, leaflen)
+    p = p + 3
+    let mut i = 0
+    for i < leaflen { tls_set(t_msg, p + i, tls_byte(leaf, i)); i = i + 1 }
+    p = p + leaflen
+    tls_set(t_msg, p, 0)
+    tls_set(t_msg, p + 1, 0)
+    p = p + 2      // extensions length = 0
+    tput_u24(t_msg, p, interlen)
+    p = p + 3
+    i = 0
+    for i < interlen { tls_set(t_msg, p + i, tls_byte(inter, i)); i = i + 1 }
+    p = p + interlen
+    tls_set(t_msg, p, 0)
+    tls_set(t_msg, p + 1, 0)
+    p = p + 2
+    tput_u24(t_msg, 5, p - 8)                     // certificate_list length
+    tput_u24(t_msg, 1, p - 4)                     // handshake body length
+    p
+}
+
+test "tls chain: validate the server's chain up to its root" {
+    let ll = tload(LEAF_HEX, t_leaf)
+    let wl = tload(CA_P256_HEX, t_ca256)
+    let gl = tload(ROOT_P384_HEX, t_root384)
+    let n = build_certmsg(t_leaf, ll, t_ca256, wl)
+    let roots = x509_list_new()
+    x509_list_add(roots, t_root384, gl)
+    // the flight is just this Certificate message; the verifier finds it and validates the chain
+    let __s0_72: string = "example.com"
+    let __s1_72: string = "20260901000000"
+    assert_eq(tls_verify_server_chain(t_msg, n, roots, 1, t_host, tseth(__s0_72), tnow(__s1_72)), 1)
+    // a host the leaf does not name is rejected
+    let __s2_76: string = "evil.example"
+    let __s3_76: string = "20260901000000"
+    assert_eq(tls_verify_server_chain(t_msg, n, roots, 1, t_host, tseth(__s2_76), tnow(__s3_76)), 0)
+    // an empty trust store anchors to nothing trusted
+    let __s4_80: string = "example.com"
+    let __s5_80: string = "20260901000000"
+    assert_eq(tls_verify_server_chain(t_msg, n, roots, 0, t_host, tseth(__s4_80), tnow(__s5_80)), 0)
+    // a flight without a Certificate message (a lone Finished, type 20) yields 0
+    let mut fin: u8[32]
+    fin[0] = 20
+    fin[1] = 0
+    fin[2] = 0
+    fin[3] = 4
+    fin[4] = 0
+    fin[5] = 0
+    fin[6] = 0
+    fin[7] = 0
+    let __s6_87: string = "example.com"
+    let __s7_87: string = "20260901000000"
+    assert_eq(tls_verify_server_chain(fin, 8, roots, 1, t_host, tseth(__s6_87), tnow(__s7_87)), 0)
+}
+
+test "tls chain: a lying or oversized certificate list is cut, never read past" {
+    let ll = tload(LEAF_HEX, t_leaf)
+    let wl = tload(CA_P256_HEX, t_ca256)
+    let n = build_certmsg(t_leaf, ll, t_ca256, wl)
+    let certs = x509_list_new()
+    // at most `max` certificates are taken
+    assert_eq(tls_flight_chain(t_msg[0:32000], 0, certs, 1), 1)
+    // a start outside the buffer holds no message
+    assert_eq(tls_flight_chain(t_msg[0:32000], 32001, certs, 16), 0)
+    // an entry that runs past the buffer ends the list there
+    if n > 8 && n < 32000 { assert_eq(tls_flight_chain(t_msg[0:n - 8], 0, certs, 16), 1) }
+}

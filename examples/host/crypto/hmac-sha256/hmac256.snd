@@ -1,0 +1,47 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// HMAC-SHA-256 (RFC 2104) through the library, against the RFC 4231 test cases 1 and 2.
+
+include "any/crypto/mac/hmac-sha256.snd"
+include "x86_64/linux/bytes.snd"
+
+fn hex_digit(v: i64) -> i64 {
+    if v < 10 { 48 + v } else { 87 + v }
+}
+
+// The MAC as 64 lowercase hex characters.
+fn hex_of(mac: u8[32]) -> *Bytes {
+    let out = bytes_new()
+    for i in 0..32 {
+        bytes_push(out, hex_digit((mac[i] >> 4) & 0xF))
+        bytes_push(out, hex_digit(mac[i] & 0xF))
+    }
+    out
+}
+
+// 1 when HMAC(key, msg) is the expected hex, else 0.
+fn check(key: Bytes, msg: Bytes, want: string) -> i64 {
+    let mac: u8[32]
+    hmac_sha256(bytes_data(key), bytes_len(key), bytes_data(msg), bytes_len(msg), mac)
+    bytes_eq(hex_of(mac), bytes_from_str(want))
+}
+
+fn main() -> i64 {
+    // RFC 4231 test case 1: a 20-byte key of 0x0b, the data "Hi There".
+    let key1 = bytes_new()
+    for i in 0..20 { bytes_push(key1, 0x0b) }
+    if check(key1, bytes_from_str("Hi There"), "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7") == 0 {
+        print("FAIL: RFC 4231 case 1")
+        return 1
+    }
+    print("PASS: RFC 4231 case 1")
+
+    // Test case 2: the key "Jefe".
+    if check(bytes_from_str("Jefe"), bytes_from_str("what do ya want for nothing?"), "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843") == 0 {
+        print("FAIL: RFC 4231 case 2")
+        return 1
+    }
+    print("PASS: RFC 4231 case 2")
+    0
+}

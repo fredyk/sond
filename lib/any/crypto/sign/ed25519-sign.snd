@@ -1,0 +1,79 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+// Ed25519 signing (RFC 8032 §5.1.6): sign a 32-byte message with a 32-byte secret key.
+
+include "any/crypto/group/ed25519-group.snd"
+include "any/crypto/scalar/ed25519-scalar.snd"
+
+fn bytes32_to_limbs16(dst: i64[16], src: u8[32]) {
+    let mut j = 0
+    for j < 16 {
+        let lo: i64 = src[j * 2]
+        let hi: i64 = src[j * 2 + 1]
+        dst[j] = lo | (hi << 8)
+        j = j + 1
+    }
+}
+
+fn limbs16_to_bytes32(dst: u8[32], src: i64[16]) {
+    let mut j = 0
+    for j < 16 {
+        dst[j * 2] = src[j] & 0xFF
+        dst[j * 2 + 1] = (src[j] >> 8) & 0xFF
+        j = j + 1
+    }
+}
+
+// The first `n` bytes of `src` into `dst`.
+fn copy_bytes(dst: u8[n], src: u8[n], n: i64) {
+    let mut i = 0
+    for i < n {
+        dst[i] = src[i]
+        i = i + 1
+    }
+}
+
+
+// Sign a 32-byte message h (e.g. the SSH exchange hash H) with the 32-byte secret
+// key sk, writing the 64-byte signature to sig_out. RFC 8032 Ed25519.
+fn ed25519_sign_h(sk: u8[32], h: u8[32], sig_out: u8[64]) {
+    let hash: u8[64]
+    sha512_hash(sk, 32, hash)
+    let s_limbs: i64[16]
+    get_clamped_scalar(hash, s_limbs)
+    let s_bytes: u8[32]
+    limbs16_to_bytes32(s_bytes, s_limbs)
+    let BZ: i64[16]; fe_one(BZ)
+    let BT: i64[16]; fe_mul(BT, BX, BY)
+    let ax: i64[16]; let ay: i64[16]; let az: i64[16]; let at: i64[16]
+    let A_bytes: u8[32]
+    point_scalar_mul(ax, ay, az, at, s_limbs, BX, BY, BZ, BT)
+    point_encode(A_bytes, ax, ay, az)
+    // r = SHA512(prefix || h) mod L
+    let pm: u8[64]
+    copy_bytes(pm[0:32], hash[32:64], 32)
+    copy_bytes(pm[32:64], h, 32)
+    let r_hash: u8[64]
+    sha512_hash(pm, 64, r_hash)
+    let r_bytes: u8[32]
+    sc_reduce(r_bytes, r_hash)
+    let r_limbs: i64[16]
+    bytes32_to_limbs16(r_limbs, r_bytes)
+    let rx: i64[16]; let ry: i64[16]; let rz: i64[16]; let rt: i64[16]
+    let R_bytes: u8[32]
+    point_scalar_mul(rx, ry, rz, rt, r_limbs, BX, BY, BZ, BT)
+    point_encode(R_bytes, rx, ry, rz)
+    // k = SHA512(R || A || h) mod L
+    let ram: u8[96]
+    copy_bytes(ram[0:32], R_bytes, 32)
+    copy_bytes(ram[32:64], A_bytes, 32)
+    copy_bytes(ram[64:96], h, 32)
+    let k_hash: u8[64]
+    sha512_hash(ram, 96, k_hash)
+    let k_bytes: u8[32]
+    sc_reduce(k_bytes, k_hash)
+    let S_bytes: u8[32]
+    sc_muladd(S_bytes, k_bytes, s_bytes, r_bytes)
+    copy_bytes(sig_out[0:32], R_bytes, 32)
+    copy_bytes(sig_out[32:64], S_bytes, 32)
+}

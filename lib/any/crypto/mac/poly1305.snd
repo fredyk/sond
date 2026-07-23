@@ -1,0 +1,243 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Poly1305 one-time authenticator (RFC 8439 §2.5), reusable library.
+// Exposes poly1305_mac(msg_ptr, len, key_ptr, tag_ptr) writing a 16-byte tag.
+
+// ---------------------------------------------------------------------------
+// Internal: load 16 bytes from `src` into 5×i64 limbs at `limbs` (little-endian)
+// ---------------------------------------------------------------------------
+
+fn load_key_limbs(limbs: i64[5], src: u8[16]) {
+    let b0 = src[0]
+    let b1 = src[1]
+    let b2 = src[2]
+    let b3 = src[3]
+    let b4 = src[4]
+    let b5 = src[5]
+    let b6 = src[6]
+    let b7 = src[7]
+    let b8 = src[8]
+    let b9 = src[9]
+    let b10 = src[10]
+    let b11 = src[11]
+    let b12 = src[12]
+    let b13 = src[13]
+    let b14 = src[14]
+    let b15 = src[15]
+    limbs[0] = b0 | (b1 << 8) | (b2 << 16) | ((b3 & 3) << 24)
+    limbs[1] = (b3 >> 2) | (b4 << 6) | (b5 << 14) | ((b6 & 15) << 22)
+    limbs[2] = (b6 >> 4) | (b7 << 4) | (b8 << 12) | ((b9 & 63) << 20)
+    limbs[3] = (b9 >> 6) | (b10 << 2) | (b11 << 10) | (b12 << 18)
+    limbs[4] = b13 | (b14 << 8) | (b15 << 16)
+}
+
+// ---------------------------------------------------------------------------
+// Internal: load a block (padded to 17 bytes with 0x01 then zeros) into limbs
+// ---------------------------------------------------------------------------
+
+fn load_block_limbs(limbs: i64[5], src: u8[], at: i64, n: i64) {
+    let b: u8[17]
+    for i in 0..17 {
+        let from = at + i
+        if i < n && from >= 0 && from < src.len {
+            b[i] = src[from]
+        } else if i == n {
+            b[i] = 0x01
+        } else {
+            b[i] = 0
+        }
+    }
+    let b0 = b[0]
+    let b1 = b[1]
+    let b2 = b[2]
+    let b3 = b[3]
+    let b4 = b[4]
+    let b5 = b[5]
+    let b6 = b[6]
+    let b7 = b[7]
+    let b8 = b[8]
+    let b9 = b[9]
+    let b10 = b[10]
+    let b11 = b[11]
+    let b12 = b[12]
+    let b13 = b[13]
+    let b14 = b[14]
+    let b15 = b[15]
+    let b16v = b[16]
+    limbs[0] = b0 | (b1 << 8) | (b2 << 16) | ((b3 & 3) << 24)
+    limbs[1] = (b3 >> 2) | (b4 << 6) | (b5 << 14) | ((b6 & 15) << 22)
+    limbs[2] = (b6 >> 4) | (b7 << 4) | (b8 << 12) | ((b9 & 63) << 20)
+    limbs[3] = (b9 >> 6) | (b10 << 2) | (b11 << 10) | (b12 << 18)
+    limbs[4] = b13 | (b14 << 8) | (b15 << 16) | ((b16v & 3) << 24)
+}
+
+// ---------------------------------------------------------------------------
+// Internal: add two 5-limb values (mod 2^130-5) into a (caller-allocated)
+// ---------------------------------------------------------------------------
+
+fn add_limbs(a: i64[5], b: i64[5]) {
+    let mut sum = a[0] + b[0]
+    let mut w0 = sum & 0x3FFFFFF; let mut carry = sum >> 26
+    sum = a[1] + b[1] + carry
+    let mut w1 = sum & 0x3FFFFFF; carry = sum >> 26
+    sum = a[2] + b[2] + carry
+    let mut w2 = sum & 0x3FFFFFF; carry = sum >> 26
+    sum = a[3] + b[3] + carry
+    let mut w3 = sum & 0x3FFFFFF; carry = sum >> 26
+    sum = a[4] + b[4] + carry
+    let mut w4 = sum & 0x3FFFFFF; carry = sum >> 26
+    w0 = w0 + carry * 5
+    carry = w0 >> 26; w0 = w0 & 0x3FFFFFF
+    w1 = w1 + carry; carry = w1 >> 26; w1 = w1 & 0x3FFFFFF
+    w2 = w2 + carry; carry = w2 >> 26; w2 = w2 & 0x3FFFFFF
+    w3 = w3 + carry; carry = w3 >> 26; w3 = w3 & 0x3FFFFFF
+    w4 = w4 + carry; w4 = w4 & 0x3FFFFFF
+    a[0] = w0; a[1] = w1; a[2] = w2
+    a[3] = w3; a[4] = w4
+}
+
+// ---------------------------------------------------------------------------
+// Internal: mul_mod_p multiplies two 5-limb numbers mod 2^130-5, result in a
+//           tmp must be at least 9 words (72 bytes)
+// ---------------------------------------------------------------------------
+
+fn mul_mod_p(a: i64[5], b: i64[5], tmp: i64[9]) {
+    let a0 = a[0]; let a1 = a[1]; let a2 = a[2]
+    let a3 = a[3]; let a4 = a[4]
+    let b0 = b[0]; let b1 = b[1]; let b2 = b[2]
+    let b3 = b[3]; let b4 = b[4]
+
+    tmp[0] = a0 * b0
+    tmp[1] = a0 * b1 + a1 * b0
+    tmp[2] = a0 * b2 + a1 * b1 + a2 * b0
+    tmp[3] = a0 * b3 + a1 * b2 + a2 * b1 + a3 * b0
+    tmp[4] = a0 * b4 + a1 * b3 + a2 * b2 + a3 * b1 + a4 * b0
+    tmp[5] = a1 * b4 + a2 * b3 + a3 * b2 + a4 * b1
+    tmp[6] = a2 * b4 + a3 * b3 + a4 * b2
+    tmp[7] = a3 * b4 + a4 * b3
+    tmp[8] = a4 * b4
+
+    let t0 = tmp[0]; let t1 = tmp[1]; let t2 = tmp[2]
+    let t3 = tmp[3]; let t4 = tmp[4]
+    let t5 = tmp[5]; let t6 = tmp[6]
+    let t7 = tmp[7]; let t8 = tmp[8]
+
+    let mut r0 = t0 + 5 * t5; let mut r1 = t1 + 5 * t6
+    let mut r2 = t2 + 5 * t7; let mut r3 = t3 + 5 * t8; let mut r4 = t4
+
+    let mut cc = r0 >> 26; r0 = r0 & 0x3FFFFFF
+    r1 = r1 + cc; cc = r1 >> 26; r1 = r1 & 0x3FFFFFF
+    r2 = r2 + cc; cc = r2 >> 26; r2 = r2 & 0x3FFFFFF
+    r3 = r3 + cc; cc = r3 >> 26; r3 = r3 & 0x3FFFFFF
+    r4 = r4 + cc; cc = r4 >> 26; r4 = r4 & 0x3FFFFFF
+    if cc != 0 {
+        r0 = r0 + 5 * cc
+        cc = r0 >> 26; r0 = r0 & 0x3FFFFFF
+        r1 = r1 + cc; cc = r1 >> 26; r1 = r1 & 0x3FFFFFF
+        r2 = r2 + cc; cc = r2 >> 26; r2 = r2 & 0x3FFFFFF
+        r3 = r3 + cc; cc = r3 >> 26; r3 = r3 & 0x3FFFFFF
+        r4 = r4 + cc; r4 = r4 & 0x3FFFFFF
+    }
+    a[0] = r0; a[1] = r1; a[2] = r2
+    a[3] = r3; a[4] = r4
+}
+
+// ---------------------------------------------------------------------------
+// CLIBRARY INTERFACE: poly1305_mac
+//   msg_ptr:  pointer to message bytes
+//   len:      message length in bytes
+//   key_ptr:  pointer to 32-byte key (r || s)
+//   tag_ptr:  pointer to 16-byte output buffer for the tag
+// ---------------------------------------------------------------------------
+
+fn poly1305_mac(msg: u8[], len: i64, key: u8[32], tag: u8[16]) {
+    // Clamp r (first 16 bytes of key) and load r, s as 5-limb values
+    let mut r_bytes: u8[16]
+    for i in 0..16 { r_bytes[i] = key[i] }
+    // Clamp: clear bits that would keep r below the prime-order
+    r_bytes[3] = r_bytes[3] & 15
+    r_bytes[7] = r_bytes[7] & 15
+    r_bytes[11] = r_bytes[11] & 15
+    r_bytes[15] = r_bytes[15] & 15
+    r_bytes[4] = r_bytes[4] & 252
+    r_bytes[8] = r_bytes[8] & 252
+    r_bytes[12] = r_bytes[12] & 252
+
+    let r_limbs: i64[5]
+    load_key_limbs(r_limbs, r_bytes)
+
+    // Accumulator = 0
+    let acc: i64[5]
+    acc[0] = 0
+    acc[1] = 0
+    acc[2] = 0
+    acc[3] = 0
+    acc[4] = 0
+    let block: i64[5]
+    let tmp: i64[9]
+    let mut offset = 0
+    for offset < len {
+        let mut n = len - offset
+        if n > 16 { n = 16 }
+        load_block_limbs(block, msg, offset, n)
+        add_limbs(acc, block)
+        mul_mod_p(acc, r_limbs, tmp)
+        offset = offset + n
+    }
+
+    // Final reduction (freeze) mod 2^130-5. The block loop leaves acc only partially reduced,
+    // in [0, 2^130): add_limbs/mul_mod_p fold the carry once but do not guarantee acc < p. Bring
+    // it fully into [0, p) with one conditional subtraction of p, or the tag is wrong (exactly +5
+    // in the low byte) whenever acc landed in [p, 2^130). Constant-time: select via a mask, not a
+    // branch on the secret accumulator.
+    let h0 = acc[0]; let h1 = acc[1]; let h2 = acc[2]
+    let h3 = acc[3]; let h4 = acc[4]
+    let mut g0 = h0 + 5; let mut cc = g0 >> 26; g0 = g0 & 0x3FFFFFF
+    let mut g1 = h1 + cc; cc = g1 >> 26; g1 = g1 & 0x3FFFFFF
+    let mut g2 = h2 + cc; cc = g2 >> 26; g2 = g2 & 0x3FFFFFF
+    let mut g3 = h3 + cc; cc = g3 >> 26; g3 = g3 & 0x3FFFFFF
+    let g4 = h4 + cc - 0x4000000                 // + 5 then - 2^130 == acc - p, spread over limbs
+    // g4 is negative (arithmetic shift -> all ones) exactly when acc < p: keep h; else use g.
+    let keeph = g4 >> 63
+    let useg = keeph ^ (0 - 1)
+    let a0 = (h0 & keeph) | (g0 & useg)
+    let a1 = (h1 & keeph) | (g1 & useg)
+    let a2 = (h2 & keeph) | (g2 & useg)
+    let a3 = (h3 & keeph) | (g3 & useg)
+    let a4 = (h4 & keeph) | ((g4 & 0x3FFFFFF) & useg)
+
+    // Serialize the low 128 bits of (acc mod p) little-endian into tag.
+    tag[0] = a0 & 0xFF
+    tag[1] = (a0 >> 8) & 0xFF
+    tag[2] = (a0 >> 16) & 0xFF
+    tag[3] = ((a0 >> 24) & 3) | ((a1 << 2) & 0xFF)
+    tag[4] = (a1 >> 6) & 0xFF
+    tag[5] = (a1 >> 14) & 0xFF
+    tag[6] = ((a1 >> 22) & 0x0F) | ((a2 << 4) & 0xF0)
+    tag[7] = (a2 >> 4) & 0xFF
+    tag[8] = (a2 >> 12) & 0xFF
+    tag[9] = ((a2 >> 20) & 0x3F) | ((a3 << 6) & 0xC0)
+    tag[10] = (a3 >> 2) & 0xFF
+    tag[11] = (a3 >> 10) & 0xFF
+    tag[12] = (a3 >> 18) & 0xFF
+    tag[13] = a4 & 0xFF
+    tag[14] = (a4 >> 8) & 0xFF
+    tag[15] = (a4 >> 16) & 0xFF
+
+    // tag = (that value + s) mod 2^128, where s is the second half of the key (bytes 16..32).
+    // A plain 128-bit add: the RFC adds s AFTER the mod-p reduction, so this must not fold mod p.
+    let mut carry = 0
+    for k in 0..16 {
+        let t: i64 = tag[k]              // u8 arithmetic wraps: add as words
+        let s: i64 = key[16 + k]
+        let v = t + s + carry
+        tag[k] = v & 0xFF
+        carry = v >> 8
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Self-test (RFC 8439 §2.5.2)
+// ---------------------------------------------------------------------------
+

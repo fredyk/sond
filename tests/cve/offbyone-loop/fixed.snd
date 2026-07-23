@@ -1,0 +1,83 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Fixed port of CVE-2021-3156 "Baron Samedit" (see vuln.snd / NOTES.md).
+//
+// Real upstream fix (sudo, plugins/sudoers/sudoers.c, set_cmnd()):
+//
+//   -   if (from[0] == '\\' && !isspace((unsigned char) from[1]))
+//   +   if (from[0] == '\\' && from[1] != '\0' && !isspace((unsigned char) from[1]))
+//
+// The only change is the added `from[1] != '\0'` guard: a backslash is
+// only ever an escape character if there IS a next character to escape.
+// A trailing lone backslash is now copied through literally instead of
+// being treated as "escape whatever comes after the terminator".
+
+let BACKSLASH = 92   // '\'
+let SPACE = 32       // ' '
+let TAB = 9
+let NEWLINE = 10
+let VTAB = 11
+let FORMFEED = 12
+let CARRIAGE_RETURN = 13
+let NUL = 0
+
+fn is_space_byte(c: i64) -> bool {
+    c == SPACE || c == TAB || c == NEWLINE || c == VTAB || c == FORMFEED || c == CARRIAGE_RETURN
+}
+
+// Same loop as vuln.snd's unescape_arg, with the upstream fix applied:
+// the escape branch now additionally requires c1 != NUL.
+//
+// The buffers are byte arrays (RFC-0025: raw peek8/poke8 is refused outside an `unsafe` file),
+// so every read and write below is bounds-checked: `at` gives NUL past the end of `from_buf`,
+// and a write past the end of `to_buf` is dropped. The fix itself is still the one-line logic
+// correction; the views only make an overrun impossible even if that logic were wrong again.
+fn at(b: u8[], i: i64) -> i64 {
+    if i < 0 || i >= b.len { return NUL }
+    b[i]
+}
+
+fn unescape_arg_fixed(from_buf: u8[], to_buf: u8[]) -> i64 {
+    let mut from_i = 0
+    let mut to_i = 0
+    for at(from_buf, from_i) != NUL {
+        let c = at(from_buf, from_i)
+        let c1 = at(from_buf, from_i + 1)
+        if c == BACKSLASH && c1 != NUL && !is_space_byte(c1) {
+            from_i = from_i + 1
+        }
+        if to_i >= 0 && to_i < to_buf.len { to_buf[to_i] = at(from_buf, from_i) }
+        to_i = to_i + 1
+        from_i = from_i + 1
+    }
+    to_i
+}
+
+fn main() -> i64 {
+    // Same bytes as vuln.snd: argument "ABCDEFG\" (8 real chars, trailing
+    // backslash), correct unescaped output is exactly 8 bytes.
+    let mut from_buf: u8[16]
+    from_buf[0] = 65               // 'A'
+    from_buf[1] = 66               // 'B'
+    from_buf[2] = 67               // 'C'
+    from_buf[3] = 68               // 'D'
+    from_buf[4] = 69               // 'E'
+    from_buf[5] = 70               // 'F'
+    from_buf[6] = 71               // 'G'
+    from_buf[7] = BACKSLASH        // '\'
+    from_buf[8] = NUL              // true end of the argument (size 9)
+    from_buf[9] = 88               // 'X': adjacent-memory stand-in, must
+    from_buf[10] = 89              // 'Y'    never be read by the fixed loop
+    from_buf[11] = NUL
+
+    // to_buf sized 1:1 with the correct output length (8 bytes).
+    // With the fix, exactly 8 bytes get written: no overflow.
+    let mut to_buf: u8[8]
+
+    let written = unescape_arg_fixed(from_buf, to_buf)
+    // written should be 8 (fills to_buf exactly, reads none of the
+    // adjacent-memory stand-in bytes). Returned as the exit code so a
+    // caller (or a future automated check) can assert it directly.
+    written
+}

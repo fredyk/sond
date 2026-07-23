@@ -1,0 +1,64 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+// Self-test for the Ed25519 group ops: [s]B == RFC 8032 Test 1 public key.
+
+include "any/crypto/group/ed25519-group.snd"
+
+// Expected public key for RFC 8032 Test 1 as 32 bytes (LE memory layout). The vector belongs to
+// whoever checks against it, not to the library being checked.
+let EXPECTED: i64[4] = {0xb70ab18201985ad7, 0x3a0764c9d3fe4bd5, 0x2523a6daf372e10e, 0x1a5107f7681a02af}
+
+
+// A vector written as little-endian words, back to its bytes.
+fn unpack32(dst: u8[32], src: i64[4]) {
+    for i in 0..8 {
+        let sh = i * 8
+        dst[i] = (src[0] >>> sh) & 0xFF
+        dst[i + 8] = (src[1] >>> sh) & 0xFF
+        dst[i + 16] = (src[2] >>> sh) & 0xFF
+        dst[i + 24] = (src[3] >>> sh) & 0xFF
+    }
+}
+
+
+fn main() -> i64 {
+    let expected: u8[32]
+    unpack32(expected, EXPECTED)
+
+    let bz: i64[16]
+    fe_one(bz)
+
+    let bt: i64[16]
+    fe_mul(bt, BX, BY)
+
+    // RFC 8032 Test 1 secret key (32 bytes)
+    let sk: u8[32]
+    sk[0] = 0x9d; sk[1] = 0x61; sk[2] = 0xb1; sk[3] = 0x9d
+    sk[4] = 0xef; sk[5] = 0xfd; sk[6] = 0x5a; sk[7] = 0x60
+    sk[8] = 0xba; sk[9] = 0x84; sk[10] = 0x4a; sk[11] = 0xf4
+    sk[12] = 0x92; sk[13] = 0xec; sk[14] = 0x2c; sk[15] = 0xc4
+    sk[16] = 0x44; sk[17] = 0x49; sk[18] = 0xc5; sk[19] = 0x69
+    sk[20] = 0x7b; sk[21] = 0x32; sk[22] = 0x69; sk[23] = 0x19
+    sk[24] = 0x70; sk[25] = 0x3b; sk[26] = 0xac; sk[27] = 0x03
+    sk[28] = 0x1c; sk[29] = 0xae; sk[30] = 0x7f; sk[31] = 0x60
+
+    let hash: u8[64]
+    sha512_hash(sk, 32, hash)
+
+    let sc: i64[16]
+    get_clamped_scalar(hash, sc)
+
+    let PX: i64[16]; let PY: i64[16]; let PZ: i64[16]; let PT: i64[16]
+    point_scalar_mul(PX, PY, PZ, PT, sc, BX, BY, bz, bt)
+
+    let out: u8[32]
+    point_encode(out, PX, PY, PZ)
+
+    let ok = bytes_cmp(out, expected, 32)
+    if ok == 1 {
+        print("PASS")
+    } else {
+        print("FAIL")
+    }
+    0
+}
