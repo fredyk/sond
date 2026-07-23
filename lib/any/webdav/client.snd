@@ -1,0 +1,316 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// lib/any/webdav/client.snd: WebDAV client primitives over TCP/HTTP (RFC 4918).
+//
+// Uses lib/x86_64/linux/net.snd for sockets and lib/x86_64/linux/http.snd for HTTP.
+// Hosts, paths and methods are text; headers and bodies are `*Bytes`.
+
+include "x86_64/linux/bytes.snd"
+include "x86_64/linux/net.snd"
+include "any/text.snd"
+include "any/ip4.snd"
+include "x86_64/linux/sys.snd"
+
+include "x86_64/linux/io.snd"
+include "x86_64/linux/http.snd"
+
+include "any/webdav/xml.snd"
+
+// ── Connection helpers ──────────────────────────────────────────────────
+
+// Connect to <host>:<port>, return fd or -1.  `host` is an IPv4 dot-string.
+pub fn dav_connect(host: string, port: i64) -> i64 {
+    let fd = sock(AF_INET, SOCK_STREAM, 0)  // a failed socket makes connect fail too (EBADF)
+    let ip = ip4_parse(host)
+    let sa: i64[2]
+    sockaddr_in_build(sa, ip, port)
+    if connect_sock(fd, sa, 16) < 0 {
+        if fd >= 0 { close_fd(fd) }
+        return -1
+    }
+    fd
+}
+
+// ── Low-level HTTP request builder + sender ─────────────────────────────
+
+// Build a complete HTTP request buffer as bytes.
+// `method` is text (e.g. "PROPFIND"), `path` the resource path.
+// `extra_headers` holds CRLF-terminated lines, `body` the body: both empty when absent.
+fn dav_build_request(method: string, path: string, host: string, port: i64, extra_headers: Bytes, body: Bytes) -> *Bytes {
+    let req = bytes_new()
+    bytes_append_cstr(req, method)
+    bytes_push(req, 32)
+    bytes_append_cstr(req, path)
+    bytes_push(req, 32)
+    let __lit0: string = "HTTP/1.1\r\n"
+    bytes_append_cstr(req, __lit0)
+    let __lit1: string = "Host: "
+    bytes_append_cstr(req, __lit1)
+    bytes_append_cstr(req, host)
+    let __lit2: string = ":"
+    bytes_append_cstr(req, __lit2)
+    bytes_append_int(req, port)
+    let __lit3: string = "\r\n"
+    bytes_append_cstr(req, __lit3)
+    let __lit4: string = "Content-Type: text/xml; charset=utf-8\r\n"
+    bytes_append_cstr(req, __lit4)
+    let __lit5: string = "Connection: close\r\n"
+    bytes_append_cstr(req, __lit5)
+
+    if bytes_len(body) > 0 {
+        let __lit6: string = "Content-Length: "
+        bytes_append_cstr(req, __lit6)
+        bytes_append_int(req, bytes_len(body))
+        let __lit7: string = "\r\n"
+        bytes_append_cstr(req, __lit7)
+    }
+
+    if bytes_len(extra_headers) > 0 {
+        bytes_append(req, extra_headers)
+    }
+
+    let __lit8: string = "\r\n"
+    bytes_append_cstr(req, __lit8)
+
+    if bytes_len(body) > 0 {
+        bytes_append(req, body)
+    }
+    req
+}
+
+// Drain response from socket fd into a new bytes buffer.
+fn dav_drain_response(fd: i64) -> *Bytes {
+    let resp = bytes_new()
+    let buf: u8[2048]
+    for {
+        let n = read_buf(fd, buf, 2048)
+        if n <= 0 { break }
+        bytes_append(resp, bytes_from_prefix(buf, n))
+    }
+    resp
+}
+
+// ── Status-line parsing ─────────────────────────────────────────────────
+
+pub fn dav_response_status(resp: Bytes) -> i64 {
+    let n = bytes_len(resp)
+    if n < 12 { return -1 }
+    let magic: u8[] = text_view("HTTP")
+    let mut m = 0
+    for m >= 0 && m < magic.len {
+        if bytes_get(resp, m) != magic[m] { return -1 }
+        m = m + 1
+    }
+    let d1 = bytes_get(resp, 9) - 48
+    let d2 = bytes_get(resp, 10) - 48
+    let d3 = bytes_get(resp, 11) - 48
+    if d1 >= 0 && d1 <= 9 && d2 >= 0 && d2 <= 9 && d3 >= 0 && d3 <= 9 {
+        d1 * 100 + d2 * 10 + d3
+    } else {
+        -1
+    }
+}
+
+pub fn dav_is_success(status: i64) -> i64 {
+    if status >= 200 && status < 300 { 1 } else { 0 }
+}
+
+// ── Content-Length from response headers ────────────────────────────────
+
+pub fn dav_get_content_length(resp: Bytes) -> i64 {
+    let mut i = 0
+    let n = bytes_len(resp)
+    for i < n invariant { i <= n } {
+        let v = dav_check_header_at(resp, i)
+        if v != 0 { return v }
+        i = i + 1
+    }
+    0
+}
+
+fn dav_check_header_at(resp: Bytes, pos: i64) -> i64 {
+    let n = bytes_len(resp)
+    let name: u8[] = text_view("Content-Length: ")
+    if pos + 17 > n { return 0 }
+    let mut j = 0
+    for j >= 0 && j < name.len {
+        if bytes_get(resp, pos + j) != name[j] { return 0 }
+        j = j + 1
+    }
+    let mut v = 0
+    let mut k = pos + 16
+    for k < n {
+        let d = bytes_get(resp, k) - 48
+        if d < 0 || d > 9 { break }
+        v = v * 10 + d
+        k = k + 1
+    }
+    v
+}
+
+// ── Read all response body into out buffer, return content-length ──────
+
+// Read the body of a response (everything after \r\n\r\n) from raw HTTP response
+// into out buffer. Returns the HTTP status code.
+pub fn dav_response_body(resp: Bytes, out: *Bytes) -> i64 {
+    let status = dav_response_status(resp)
+    let n = bytes_len(resp)
+    // Need at least 4 bytes for \r\n\r\n
+    if n < 4 { return status }
+    let mut i = 0
+    for i < n - 3 invariant { i <= n } {
+        if bytes_get(resp, i) == 13 && bytes_get(resp, i + 1) == 10 &&
+           bytes_get(resp, i + 2) == 13 && bytes_get(resp, i + 3) == 10 {
+            let body_start = i + 4
+            let body_len = n - body_start
+            let mut b = 0
+            for b < body_len invariant { b <= body_len } {
+                bytes_push(out, bytes_get(resp, body_start + b))
+                b = b + 1
+            }
+            return status
+        }
+        i = i + 1
+    }
+    status
+}
+
+// ── WebDAV public API ───────────────────────────────────────────────────
+
+// PROPFIND: return the raw response buffer.
+// `path` is the resource path. `depth` is "0", "1", "infinity" or empty.
+pub fn dav_propfind(host: string, port: i64, path: string, depth: string) -> *Bytes {
+    let fd = dav_connect(host, port)
+    if fd < 0 { return bytes_new() }
+    // The error is behind us: the connection is owned from here, one close_fd on every path.
+    let s: Sock = fd
+    let body = xml_build_propfind_body(path)
+    let hdr = bytes_new()
+    let __lit9: string = "Depth: "
+    bytes_append_cstr(hdr, __lit9)
+    // Depth defaults to "0" (RFC 4918) when unset.
+    if text_len(depth) > 0 {
+        bytes_append_cstr(hdr, depth)
+    } else {
+        bytes_push(hdr, 48)
+    }
+    let __lit10: string = "\r\n"
+    bytes_append_cstr(hdr, __lit10)
+    let __s0_266: string = "PROPFIND"
+    let req = dav_build_request(__s0_266, path, host, port, hdr, body)
+    write_buf(s, bytes_data(req), bytes_len(req))
+    let resp = dav_drain_response(s)
+    close_fd(s)
+    resp
+}
+
+// GET resource. Returns HTTP status code.
+pub fn dav_get(host: string, port: i64, path: string) -> i64 {
+    let fd = dav_connect(host, port)
+    if fd < 0 { return -1 }
+    // The error is behind us: the connection is owned from here, one close_fd on every path.
+    let s: Sock = fd
+    let __s1_278: string = "GET"
+    let req = dav_build_request(__s1_278, path, host, port, bytes_new(), bytes_new())
+    write_buf(s, bytes_data(req), bytes_len(req))
+    let resp = dav_drain_response(s)
+    let status = dav_response_status(resp)
+    close_fd(s)
+    status
+}
+
+// PUT resource with binary `body`. Returns HTTP status code.
+pub fn dav_put(host: string, port: i64, path: string, body: Bytes) -> i64 {
+    let fd = dav_connect(host, port)
+    if fd < 0 { return -1 }
+    // The error is behind us: the connection is owned from here, one close_fd on every path.
+    let s: Sock = fd
+    let __s2_291: string = "PUT"
+    let req = dav_build_request(__s2_291, path, host, port, bytes_new(), body)
+    write_buf(s, bytes_data(req), bytes_len(req))
+    let resp = dav_drain_response(s)
+    let status = dav_response_status(resp)
+    close_fd(s)
+    status
+}
+
+// MKCOL: create a collection at `path`. Returns HTTP status code.
+pub fn dav_mkcol(host: string, port: i64, path: string) -> i64 {
+    let fd = dav_connect(host, port)
+    if fd < 0 { return -1 }
+    // The error is behind us: the connection is owned from here, one close_fd on every path.
+    let s: Sock = fd
+    let __s3_304: string = "MKCOL"
+    let req = dav_build_request(__s3_304, path, host, port, bytes_new(), bytes_new())
+    write_buf(s, bytes_data(req), bytes_len(req))
+    let resp = dav_drain_response(s)
+    let status = dav_response_status(resp)
+    close_fd(s)
+    status
+}
+
+// DELETE resource at `path`. Returns HTTP status code.
+pub fn dav_delete(host: string, port: i64, path: string) -> i64 {
+    let fd = dav_connect(host, port)
+    if fd < 0 { return -1 }
+    // The error is behind us: the connection is owned from here, one close_fd on every path.
+    let s: Sock = fd
+    let __s4_317: string = "DELETE"
+    let req = dav_build_request(__s4_317, path, host, port, bytes_new(), bytes_new())
+    write_buf(s, bytes_data(req), bytes_len(req))
+    let resp = dav_drain_response(s)
+    let status = dav_response_status(resp)
+    close_fd(s)
+    status
+}
+
+// MOVE resource from `src` to `dst_path` on the same host. Returns HTTP status code.
+pub fn dav_move(host: string, port: i64, src: string, dst_path: string) -> i64 {
+    let fd = dav_connect(host, port)
+    if fd < 0 { return -1 }
+    // The error is behind us: the connection is owned from here, one close_fd on every path.
+    let s: Sock = fd
+    let hdr = bytes_new()
+    let __lit11: string = "Destination: "
+    bytes_append_cstr(hdr, __lit11)
+    bytes_append_cstr(hdr, host)
+    let __lit12: string = ":"
+    bytes_append_cstr(hdr, __lit12)
+    bytes_append_int(hdr, port)
+    bytes_append_cstr(hdr, dst_path)
+    let __lit13: string = "\r\n"
+    bytes_append_cstr(hdr, __lit13)
+    let __s5_341: string = "MOVE"
+    let req = dav_build_request(__s5_341, src, host, port, hdr, bytes_new())
+    write_buf(s, bytes_data(req), bytes_len(req))
+    let resp = dav_drain_response(s)
+    let status = dav_response_status(resp)
+    close_fd(s)
+    status
+}
+
+// COPY resource from `src` to `dst_path` on the same host. Returns HTTP status code.
+pub fn dav_copy(host: string, port: i64, src: string, dst_path: string) -> i64 {
+    let fd = dav_connect(host, port)
+    if fd < 0 { return -1 }
+    // The error is behind us: the connection is owned from here, one close_fd on every path.
+    let s: Sock = fd
+    let hdr = bytes_new()
+    let __lit14: string = "Destination: "
+    bytes_append_cstr(hdr, __lit14)
+    bytes_append_cstr(hdr, host)
+    let __lit15: string = ":"
+    bytes_append_cstr(hdr, __lit15)
+    bytes_append_int(hdr, port)
+    bytes_append_cstr(hdr, dst_path)
+    let __lit16: string = "\r\n"
+    bytes_append_cstr(hdr, __lit16)
+    let __s6_365: string = "COPY"
+    let req = dav_build_request(__s6_365, src, host, port, hdr, bytes_new())
+    write_buf(s, bytes_data(req), bytes_len(req))
+    let resp = dav_drain_response(s)
+    let status = dav_response_status(resp)
+    close_fd(s)
+    status
+}

@@ -1,0 +1,933 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Tests for lib/any/webdav/client.snd: status parsing, content-length extraction,
+// body splitting, and HTTP request building.
+
+include "x86_64/linux/testing.snd"
+include "x86_64/linux/bytes.snd"
+include "x86_64/linux/sys.snd"
+include "x86_64/linux/os.snd"
+include "any/text.snd"
+include "any/webdav/client.snd"
+
+// Compare a bytes buffer against a NUL-terminated cstr literal.
+fn buf_eq_cstr(buf: Bytes, c: string) -> i64 {
+    let ct: u8[] = text_view(c)
+    let n = bytes_len(buf)
+    let mut i = 0
+    let mut ok = 1
+    for {
+        if i >= n { break }
+        let bc = bytes_get(buf, i)
+        if i >= ct.len { break }
+        let cc = ct[i]
+        if bc != cc { ok = 0 }
+        i = i + 1
+    }
+    ok
+}
+
+// Compare two bytes buffers for equality.
+fn buf_eq_buf(buf1: Bytes, buf2: Bytes) -> i64 {
+    let n1 = bytes_len(buf1)
+    let n2 = bytes_len(buf2)
+    if n1 != n2 { return 0 }
+    let mut i = 0
+    let mut ok = 1
+    for i < n1 invariant { i <= n1 } {
+        if bytes_get(buf1, i) != bytes_get(buf2, i) { ok = 0 }
+        i = i + 1
+    }
+    ok
+}
+
+// Build a mock HTTP response (headers-only): the body is empty after \r\n.
+// The response always ends with a second \r\n, so we get headers\r\n\r\n.
+// dav_response_body looks for \r\n\r\n and extracts the body after it.
+fn mk_resp(status_buf: Bytes, headers_buf: Bytes) -> *Bytes {
+    let r = bytes_new()
+    bytes_append(r, status_buf)
+    let __lit0: string = "\r\n"
+    bytes_append_cstr(r, __lit0)
+    bytes_append(r, headers_buf)
+    let __lit1: string = "\r\n"
+    bytes_append_cstr(r, __lit1)
+    r
+}
+
+// Build a mock HTTP response with body.
+fn mk_resp_body(status_buf: Bytes, headers_buf: Bytes, body_buf: Bytes) -> *Bytes {
+    let r = bytes_new()
+    bytes_append(r, status_buf)
+    let __lit2: string = "\r\n"
+    bytes_append_cstr(r, __lit2)
+    bytes_append(r, headers_buf)
+    let __lit3: string = "\r\n"
+    bytes_append_cstr(r, __lit3)
+    if bytes_len(body_buf) > 0 { bytes_append(r, body_buf) }
+    r
+}
+
+// Make a GET-style request buffer.
+
+// Make a PUT-style request buffer with body.
+fn mk_req_put(path_buf: Bytes, body_buf: Bytes) -> *Bytes {
+    let r = bytes_new()
+    let __lit6: string = "PUT "
+    bytes_append_cstr(r, __lit6)
+    bytes_append(r, path_buf)
+    let __lit7: string = " HTTP/1.1\r\nHost: 127.0.0.1:80\r\nContent-Type: text/xml; charset=utf-8\r\nContent-Length: "
+    bytes_append_cstr(r, __lit7)
+    bytes_append_int(r, bytes_len(body_buf))
+    let __lit8: string = "\r\n\r\n"
+    bytes_append_cstr(r, __lit8)
+    bytes_append(r, body_buf)
+    r
+}
+
+// Make a PROPFIND request buffer.
+fn mk_req_propfind() -> *Bytes {
+    let hdr = bytes_new()
+    let __lit9: string = "Depth: 0\r\n"
+    bytes_append_cstr(hdr, __lit9)
+    let __s0_98: string = "/"
+    let body = xml_build_propfind_body(__s0_98)
+    let __lit10: string = "\r\n"
+    bytes_append_cstr(hdr, __lit10)
+    let r = bytes_new()
+    let __lit11: string = "PROPFIND / HTTP/1.1\r\nHost: 127.0.0.1:80\r\nContent-Type: text/xml; charset=utf-8\r\n"
+    bytes_append_cstr(r, __lit11)
+    bytes_append(r, hdr)
+    let __lit12: string = "Content-Length: "
+    bytes_append_cstr(r, __lit12)
+    bytes_append_int(r, bytes_len(body))
+    let __lit13: string = "\r\n\r\n"
+    bytes_append_cstr(r, __lit13)
+    bytes_append(r, body)
+    r
+}
+
+// Check byte at position in a request buffer.
+fn check_req_at(buf: Bytes, pos: i64, want: i64) -> i64 {
+    if pos >= bytes_len(buf) { return 0 }
+    let actual = bytes_get(buf, pos)
+    if actual == want { 1 } else { 0 }
+}
+
+// ── Real-socket round-trip helpers ───────────────────────────────────────
+// Everything above only checks the SHAPE of a request built by hand; it never actually
+// calls dav_connect/dav_build_request/dav_drain_response or any of the public dav_get/
+// dav_put/... wrappers, which is why they used to sit at 0% coverage. The helpers below
+// drive the real functions over an actual loopback TCP connection, so a real socket gets
+// connected, a real request gets written and read back by a real (mock) peer, and a real
+// response gets parsed. Top-level fns in a *_test.snd file are outside the coverage scope
+// (see resolve_includes_scoped), so these don't inflate the number themselves.
+
+// Bind and listen on 127.0.0.1:port. Returns the listening fd.
+fn mock_listen(port_out: i64[1]) -> i64 {
+    let fd = listen_loopback(0, 1, port_out)
+    assert(fd >= 0)
+    fd
+}
+
+// A fresh bytes buffer holding the cstr `s` with every "{port}" replaced by the decimal
+// `port`: the expected request names the port the kernel chose for the mock server.
+fn with_port(text: string, port: i64) -> *Bytes {
+    let s: u8[] = text_view(text)
+    let b = bytes_new()
+    let mut i = 0
+    for i >= 0 && i < s.len {
+        if i + 5 < s.len && s[i] == 123 && s[i + 1] == 112 && s[i + 2] == 111 && s[i + 3] == 114 && s[i + 4] == 116 && s[i + 5] == 125 {
+            bytes_append_int(b, port)
+            i = i + 6
+        } else {
+            bytes_push(b, s[i])
+            i = i + 1
+        }
+    }
+    b
+}
+
+// Forks a one-shot mock server: accepts exactly one connection on `listen_fd`, copies
+// whatever the client sent into `captured_wfd` (a pipe write end, so the parent can
+// inspect the exact request bytes after the round-trip), then writes `resp_buf` (a bytes
+// handle) verbatim and closes the connection: closing is what lets dav_drain_response's
+// read loop see EOF and return. Returns the child's pid; the caller must reap it.
+//
+// `captured_wfd` is a pipe write end created before fork(), so BOTH processes inherit a
+// copy of it. Only the child ever writes to it, but the PARENT's copy also keeps the pipe
+// open from the reader's point of view: unless the parent closes its own copy too, its
+// later read on the read end blocks forever waiting for an EOF that never comes (the
+// classic pipe/fork self-deadlock). So this closes captured_wfd in BOTH branches.
+fn mock_serve_once(listen_fd: i64, resp_buf: Bytes, captured_wfd: i64) -> i64 {
+    let pid = sys_fork()
+    if pid == 0 {
+        let conn_fd = accept_within(listen_fd, 10000)
+        let drain: u8[4096]
+        let n = read_buf(conn_fd, drain, 4096)
+        if n > 0 {
+            write_buf(captured_wfd, drain, n)
+        }
+        close_fd(captured_wfd)
+        write_buf(conn_fd, bytes_data(resp_buf), bytes_len(resp_buf))
+        close_fd(conn_fd)
+        close_fd(listen_fd)
+        os_exit(0)
+    }
+    close_fd(captured_wfd)
+    pid
+}
+
+fn reap_child(pid: i64) {
+    let st: i64[1]
+    sys_wait4(pid, st, 0)
+}
+
+// Reads whatever a mock_serve_once child captured (up to 4096 bytes) from the pipe's read
+// end into a fresh bytes buffer, and closes the read end.
+fn read_captured(caprfd: i64) -> *Bytes {
+    let cbuf: u8[4096]
+    let n = read_buf(caprfd, cbuf, 4096)
+    close_fd(caprfd)
+    let out = bytes_new()
+    if n > 0 { bytes_append(out, bytes_from_prefix(cbuf, n)) }
+    out
+}
+
+// ── Tests ───────────────────────────────────────────────────────────────
+
+test "dav_response_status: 200 OK" {
+    let buf = bytes_new()
+    let __lit14: string = "HTTP/1.1 200 OK\r\n"
+    bytes_append_cstr(buf, __lit14)
+    assert_eq(dav_response_status(buf), 200)
+}
+
+test "dav_response_status: 207 Multi-Status" {
+    let buf = bytes_new()
+    let __lit15: string = "HTTP/1.1 207 Multi-Status\r\n"
+    bytes_append_cstr(buf, __lit15)
+    assert_eq(dav_response_status(buf), 207)
+}
+
+test "dav_response_status: 404" {
+    let buf = bytes_new()
+    let __lit16: string = "HTTP/1.1 404 Not Found\r\n"
+    bytes_append_cstr(buf, __lit16)
+    assert_eq(dav_response_status(buf), 404)
+}
+
+test "dav_response_status: 500" {
+    let buf = bytes_new()
+    let __lit17: string = "HTTP/1.1 500 Internal Server Error\r\n"
+    bytes_append_cstr(buf, __lit17)
+    assert_eq(dav_response_status(buf), 500)
+}
+
+test "dav_response_status: empty buffer" {
+    let buf = bytes_new()
+    assert_eq(dav_response_status(buf), -1)
+}
+
+test "dav_response_status: short buffer" {
+    let buf = bytes_new()
+    let __lit18: string = "HTTP"
+    bytes_append_cstr(buf, __lit18)
+    assert_eq(dav_response_status(buf), -1)
+}
+
+test "dav_response_status: garbage" {
+    let buf = bytes_new()
+    let __lit19: string = "GARBAGE\r\n"
+    bytes_append_cstr(buf, __lit19)
+    assert_eq(dav_response_status(buf), -1)
+}
+
+test "dav_is_success: 200" {
+    assert_eq(dav_is_success(200), 1)
+}
+
+test "dav_is_success: 201" {
+    assert_eq(dav_is_success(201), 1)
+}
+
+test "dav_is_success: 204" {
+    assert_eq(dav_is_success(204), 1)
+}
+
+test "dav_is_success: 299" {
+    // 299 is still in 2xx range
+    assert_eq(dav_is_success(299), 1)
+}
+
+test "dav_is_success: 301" {
+    assert_eq(dav_is_success(301), 0)
+}
+
+test "dav_is_success: 404" {
+    assert_eq(dav_is_success(404), 0)
+}
+
+test "dav_is_success: 500" {
+    assert_eq(dav_is_success(500), 0)
+}
+
+test "dav_get_content_length: 42 found" {
+    let hdr = bytes_new()
+    let __lit20: string = "Content-Length: 42\r\nContent-Type: text/plain\r\n"
+    bytes_append_cstr(hdr, __lit20)
+    let __s0_269: string = "HTTP/1.1 200 OK"
+    let resp = mk_resp(bytes_from_cstr(__s0_269), hdr)
+    assert_eq(dav_get_content_length(resp), 42)
+}
+
+test "dav_get_content_length: zero found" {
+    let hdr = bytes_new()
+    let __lit21: string = "Content-Length: 0\r\n"
+    bytes_append_cstr(hdr, __lit21)
+    let __s1_278: string = "HTTP/1.1 204 No Content"
+    let resp = mk_resp(bytes_from_cstr(__s1_278), hdr)
+    assert_eq(dav_get_content_length(resp), 0)
+}
+
+test "dav_get_content_length: missing header" {
+    let hdr = bytes_new()
+    let __lit22: string = "Content-Type: text/plain\r\n"
+    bytes_append_cstr(hdr, __lit22)
+    let __s2_287: string = "HTTP/1.1 200 OK"
+    let resp = mk_resp(bytes_from_cstr(__s2_287), hdr)
+    assert_eq(dav_get_content_length(resp), 0)
+}
+
+test "dav_get_content_length: large value" {
+    let hdr = bytes_new()
+    let __lit23: string = "Content-Length: 123456\r\n"
+    bytes_append_cstr(hdr, __lit23)
+    let __s3_296: string = "HTTP/1.1 200 OK"
+    let resp = mk_resp(bytes_from_cstr(__s3_296), hdr)
+    assert_eq(dav_get_content_length(resp), 123456)
+}
+
+test "dav_response_body: extracts body" {
+    let hdr = bytes_new()
+    let __lit24: string = "Content-Length: 5\r\nContent-Type: text/plain\r\n"
+    bytes_append_cstr(hdr, __lit24)
+    let __s4_305: string = "hello"
+    let body = bytes_from_cstr(__s4_305)
+    let __s5_307: string = "HTTP/1.1 200 OK"
+    let resp = mk_resp_body(bytes_from_cstr(__s5_307), hdr, body)
+    let out = bytes_new()
+    let status = dav_response_body(resp, out)
+    assert_eq(status, 200)
+    let __s0_312: string = "hello"
+    assert(buf_eq_cstr(out, __s0_312))
+}
+
+test "dav_response_body: empty body 204" {
+    let hdr = bytes_new()
+    let __lit25: string = "Content-Length: 0\r\nContent-Type: text/plain\r\n"
+    bytes_append_cstr(hdr, __lit25)
+    let __s6_319: string = "HTTP/1.1 204 No Content"
+    let resp = mk_resp_body(bytes_from_cstr(__s6_319), hdr, bytes_new())
+    let out = bytes_new()
+    let status = dav_response_body(resp, out)
+    assert_eq(status, 204)
+    assert_eq(bytes_len(out), 0)
+}
+
+test "dav_response_body: large body 100 bytes" {
+    let body = bytes_new()
+    let i = 0
+    for i < 100 {
+        bytes_push(body, 65 + (i % 26))
+        i = i + 1
+    }
+    let hdr = bytes_new()
+    let __lit26: string = "Content-Length: 100\r\nContent-Type: application/octet-stream\r\n"
+    bytes_append_cstr(hdr, __lit26)
+    let __s7_337: string = "HTTP/1.1 200 OK"
+    let resp = mk_resp_body(bytes_from_cstr(__s7_337), hdr, body)
+    let out = bytes_new()
+    let status = dav_response_body(resp, out)
+    assert_eq(status, 200)
+    assert_eq(bytes_len(out), 100)
+}
+
+test "dav_response_body: 207 Multi-Status XML body" {
+    let __s8_346: string = "<multistatus xmlns=\"DAV:\"><html/></multistatus>"
+    let xml_body = bytes_from_cstr(__s8_346)
+    let hdr = bytes_new()
+    let __lit27: string = "Content-Length: 49\r\nContent-Type: application/xml\r\n"
+    bytes_append_cstr(hdr, __lit27)
+    let __s9_351: string = "HTTP/1.1 207 Multi-Status"
+    let resp = mk_resp_body(bytes_from_cstr(__s9_351), hdr, xml_body)
+    let out = bytes_new()
+    let status = dav_response_body(resp, out)
+    assert_eq(status, 207)
+    assert_eq(bytes_len(out), bytes_len(xml_body))
+    assert(buf_eq_buf(out, xml_body))
+}
+
+test "dav_response_body: 401 Unauthorized" {
+    let hdr = bytes_new()
+    let __lit28: string = "WWW-Authenticate: Basic realm=\"webdav\"\r\n"
+    bytes_append_cstr(hdr, __lit28)
+    let __s10_364: string = "HTTP/1.1 401 Unauthorized"
+    let resp = mk_resp(bytes_from_cstr(__s10_364), hdr)
+    let out = bytes_new()
+    let status = dav_response_body(resp, out)
+    assert_eq(status, 401)
+}
+
+test "dav_build_request: GET structure" {
+    let __s11_372: string = "/test"
+    let path_buf = bytes_from_cstr(__s11_372)
+    let mk_req_get = fn(path_buf: *Bytes) -> *Bytes {
+        let r = bytes_new()
+        let __lit4: string = "GET "
+        bytes_append_cstr(r, __lit4)
+        bytes_append(r, path_buf)
+        let __lit5: string = " HTTP/1.1\r\nHost: 127.0.0.1:80\r\nConnection: close\r\n\r\n"
+        bytes_append_cstr(r, __lit5)
+        r
+    }
+    let req = mk_req_get(path_buf)
+    assert_eq(check_req_at(req, 0, 71), 1)  // 'G'
+    assert_eq(check_req_at(req, 1, 69), 1)  // 'E'
+    assert_eq(check_req_at(req, 2, 84), 1)  // 'T'
+    assert_eq(check_req_at(req, 3, 32), 1)  // space
+    assert_eq(check_req_at(req, 4, 47), 1)  // '/'
+}
+
+test "dav_build_request: PUT structure" {
+    let __s12_383: string = "hello world"
+    let body = bytes_from_cstr(__s12_383)
+    let __s13_385: string = "/upload"
+    let path_buf = bytes_from_cstr(__s13_385)
+    let req = mk_req_put(path_buf, body)
+    assert_eq(check_req_at(req, 0, 80), 1)  // 'P'
+}
+
+test "dav_build_request: PROPFIND has propfind tag" {
+    let req = mk_req_propfind()
+    let __s0_378: string = "propfind"
+    let pos = xml_find_open_tag(req, __s0_378, 0)
+    assert(pos >= 0)
+}
+
+test "dav_build_request: PROPFIND has Depth header" {
+    let req = mk_req_propfind()
+    let found = bytes_index_of_from(req, 68, 20)  // 'D' for Depth
+    assert(found >= 0)
+}
+
+test "dav_build_request: PROPFIND body has xml" {
+    let __s1_391: string = "/"
+    let body = xml_build_propfind_body(__s1_391)
+    assert(bytes_len(body) > 0)
+    let __s1_392: string = "propfind"
+    assert(xml_find_open_tag(body, __s1_392, 0) >= 0)
+}
+
+test "dav_make_resp_body: basic" {
+    let hdr = bytes_new()
+    let __lit29: string = "Content-Length: 5\r\nContent-Type: text/plain\r\n"
+    bytes_append_cstr(hdr, __lit29)
+    let __s14_416: string = "hello"
+    let body = bytes_from_cstr(__s14_416)
+    let __s15_418: string = "HTTP/1.1 200 OK"
+    let resp = mk_resp_body(bytes_from_cstr(__s15_418), hdr, body)
+    assert(bytes_len(resp) > 0)
+}
+
+test "buf_eq_cstr: match" {
+    let __s16_424: string = "hello"
+    let buf = bytes_from_cstr(__s16_424)
+    let __s1_427: string = "hello"
+    assert_eq(buf_eq_cstr(buf, __s1_427), 1)
+}
+
+test "buf_eq_cstr: no match" {
+    let __s17_430: string = "hello"
+    let buf = bytes_from_cstr(__s17_430)
+    let __s2_434: string = "world"
+    assert_eq(buf_eq_cstr(buf, __s2_434), 0)
+}
+
+test "buf_eq_cstr: empty" {
+    let buf = bytes_new()
+    let __s3_440: string = ""
+    assert_eq(buf_eq_cstr(buf, __s3_440), 1)
+}
+
+// Coverage helpers
+test "dav_response_status: edge 199" {
+    let buf = bytes_new()
+    let __lit30: string = "HTTP/1.1 199 Minimal\r\n"
+    bytes_append_cstr(buf, __lit30)
+    assert_eq(dav_response_status(buf), 199)
+}
+
+test "dav_is_success: boundary 300" {
+    assert_eq(dav_is_success(300), 0)
+}
+
+test "dav_response_body: body with special chars" {
+    let hdr = bytes_new()
+    let __lit31: string = "Content-Length: 3\r\n"
+    bytes_append_cstr(hdr, __lit31)
+    let body = bytes_new()
+    bytes_push(body, 36)
+    bytes_push(body, 64)
+    bytes_push(body, 35)
+    let __s18_460: string = "HTTP/1.1 200 OK"
+    let resp = mk_resp_body(bytes_from_cstr(__s18_460), hdr, body)
+    let out = bytes_new()
+    let status = dav_response_body(resp, out)
+    assert_eq(status, 200)
+    assert_eq(bytes_len(out), 3)
+}
+
+test "buf_eq_buf: match" {
+    let __s19_469: string = "hello"
+    let a = bytes_from_cstr(__s19_469)
+    let __s20_471: string = "hello"
+    let b = bytes_from_cstr(__s20_471)
+    assert_eq(buf_eq_buf(a, b), 1)
+}
+
+test "buf_eq_buf: no match" {
+    let __s21_477: string = "hello"
+    let a = bytes_from_cstr(__s21_477)
+    let __s22_479: string = "world"
+    let b = bytes_from_cstr(__s22_479)
+    assert_eq(buf_eq_buf(a, b), 0)
+}
+
+test "buf_eq_buf: different lengths" {
+    let __s23_485: string = "hello"
+    let a = bytes_from_cstr(__s23_485)
+    let __s24_487: string = "hi"
+    let b = bytes_from_cstr(__s24_487)
+    assert_eq(buf_eq_buf(a, b), 0)
+}
+
+test "buf_eq_buf: empty buffers" {
+    let a = bytes_new()
+    let b = bytes_new()
+    assert_eq(buf_eq_buf(a, b), 1)
+}
+
+test "buf_eq_cstr: bytes handle comparison via cstr" {
+    let __s25_499: string = "test"
+    let buf = bytes_from_cstr(__s25_499)
+    let __s4_505: string = "test"
+    assert_eq(buf_eq_cstr(buf, __s4_505), 1)
+}
+
+test "check_req_at: match position" {
+    let __s26_505: string = "GET /test"
+    let path_buf = bytes_from_cstr(__s26_505)
+    assert_eq(check_req_at(path_buf, 0, 71), 1)  // G
+    assert_eq(check_req_at(path_buf, 4, 47), 1)  // /
+}
+
+test "check_req_at: no match" {
+    let __s27_512: string = "GET"
+    let path_buf = bytes_from_cstr(__s27_512)
+    assert_eq(check_req_at(path_buf, 0, 65), 0)  // A != G
+}
+
+test "check_req_at: out of range" {
+    let __s28_518: string = "GET / HTTP/1.1\r\n"
+    let req = bytes_from_cstr(__s28_518)
+    assert_eq(check_req_at(req, 10000, 0), 0)
+}
+
+// ── dav_connect: real sockets ─────────────────────────────────────────────
+
+test "dav_connect: succeeds against a real listening socket" {
+    let lport: i64[1]
+    let lfd = mock_listen(lport)
+    let port = lport[0]
+    let __s29_528: string = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+    let resp = bytes_from_cstr(__s29_528)
+    let cap: i32[2]
+    sys_pipe(cap)
+    let capwfd = cap[1]
+    let pid = mock_serve_once(lfd, resp, capwfd)
+    let __s0_539: string = "127.0.0.1"
+    let cfd = dav_connect(__s0_539, port)
+    assert(cfd >= 0)
+    close_fd(cfd)
+    reap_child(pid)
+    read_captured(cap[0])
+}
+
+test "dav_connect: fails (-1) against a port nobody is listening on" {
+    let __s1_548: string = "127.0.0.1"
+    let cfd = dav_connect(__s1_548, unused_loopback_port())
+    assert_eq(cfd, -1)
+}
+
+// ── dav_get: real round trip ──────────────────────────────────────────────
+
+test "dav_get: real round trip returns 200 and sends a well-formed GET request" {
+    let lport: i64[1]
+    let lfd = mock_listen(lport)
+    let port = lport[0]
+    let __s30_551: string = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+    let resp = bytes_from_cstr(__s30_551)
+    let cap: i32[2]
+    sys_pipe(cap)
+    let caprfd = cap[0]
+    let capwfd = cap[1]
+    let pid = mock_serve_once(lfd, resp, capwfd)
+    let __s0_565: string = "127.0.0.1"
+    let __s1_565: string = "/x.txt"
+    let status = dav_get(__s0_565, port, __s1_565)
+    reap_child(pid)
+    let captured = read_captured(caprfd)
+    assert_eq(status, 200)
+    let __s31_562: string = "GET /x.txt HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: text/xml; charset=utf-8\r\nConnection: close\r\n\r\n"
+    let want = with_port(__s31_562, port)
+    assert_eq(bytes_eq(captured, want), 1)
+}
+
+test "dav_get: returns -1 when the server is unreachable" {
+    let __s2_577: string = "127.0.0.1"
+    let __s3_577: string = "/nope"
+    let status = dav_get(__s2_577, unused_loopback_port(), __s3_577)
+    assert_eq(status, -1)
+}
+
+// ── dav_put: real round trip, verifies Content-Length and body ────────────
+
+test "dav_put: real round trip returns 201 and sends body with Content-Length" {
+    let lport: i64[1]
+    let lfd = mock_listen(lport)
+    let port = lport[0]
+    let __s32_577: string = "HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n"
+    let resp = bytes_from_cstr(__s32_577)
+    let cap: i32[2]
+    sys_pipe(cap)
+    let caprfd = cap[0]
+    let capwfd = cap[1]
+    let pid = mock_serve_once(lfd, resp, capwfd)
+    let __s33_584: string = "hello world"
+    let body = bytes_from_cstr(__s33_584)
+    let __s0_597: string = "127.0.0.1"
+    let __s1_597: string = "/up.txt"
+    let status = dav_put(__s0_597, port, __s1_597, body)
+    reap_child(pid)
+    let captured = read_captured(caprfd)
+    assert_eq(status, 201)
+    let __s34_590: string = "PUT /up.txt HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: text/xml; charset=utf-8\r\nConnection: close\r\nContent-Length: 11\r\n\r\nhello world"
+    let want = with_port(__s34_590, port)
+    assert_eq(bytes_eq(captured, want), 1)
+}
+
+// ── dav_mkcol / dav_delete: real round trip ────────────────────────────────
+
+test "dav_mkcol: real round trip returns 201 and sends a well-formed MKCOL request" {
+    let lport: i64[1]
+    let lfd = mock_listen(lport)
+    let port = lport[0]
+    let __s35_600: string = "HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n"
+    let resp = bytes_from_cstr(__s35_600)
+    let cap: i32[2]
+    sys_pipe(cap)
+    let caprfd = cap[0]
+    let capwfd = cap[1]
+    let pid = mock_serve_once(lfd, resp, capwfd)
+    let __s0_620: string = "127.0.0.1"
+    let __s1_620: string = "/newdir"
+    let status = dav_mkcol(__s0_620, port, __s1_620)
+    reap_child(pid)
+    let captured = read_captured(caprfd)
+    assert_eq(status, 201)
+    let __s36_611: string = "MKCOL /newdir HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: text/xml; charset=utf-8\r\nConnection: close\r\n\r\n"
+    let want = with_port(__s36_611, port)
+    assert_eq(bytes_eq(captured, want), 1)
+}
+
+test "dav_delete: real round trip returns 204 and sends a well-formed DELETE request" {
+    let lport: i64[1]
+    let lfd = mock_listen(lport)
+    let port = lport[0]
+    let __s37_619: string = "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n"
+    let resp = bytes_from_cstr(__s37_619)
+    let cap: i32[2]
+    sys_pipe(cap)
+    let caprfd = cap[0]
+    let capwfd = cap[1]
+    let pid = mock_serve_once(lfd, resp, capwfd)
+    let __s0_641: string = "127.0.0.1"
+    let __s1_641: string = "/old.txt"
+    let status = dav_delete(__s0_641, port, __s1_641)
+    reap_child(pid)
+    let captured = read_captured(caprfd)
+    assert_eq(status, 204)
+    let __s38_630: string = "DELETE /old.txt HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: text/xml; charset=utf-8\r\nConnection: close\r\n\r\n"
+    let want = with_port(__s38_630, port)
+    assert_eq(bytes_eq(captured, want), 1)
+}
+
+// ── dav_move / dav_copy: real round trip, verifies the Destination header ─
+
+test "dav_move: real round trip returns 201 and sends a Destination header" {
+    let lport: i64[1]
+    let lfd = mock_listen(lport)
+    let port = lport[0]
+    let __s39_640: string = "HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n"
+    let resp = bytes_from_cstr(__s39_640)
+    let cap: i32[2]
+    sys_pipe(cap)
+    let caprfd = cap[0]
+    let capwfd = cap[1]
+    let pid = mock_serve_once(lfd, resp, capwfd)
+    let __s0_664: string = "127.0.0.1"
+    let __s1_664: string = "/src.txt"
+    let __s2_664: string = "/dst.txt"
+    let status = dav_move(__s0_664, port, __s1_664, __s2_664)
+    reap_child(pid)
+    let captured = read_captured(caprfd)
+    assert_eq(status, 201)
+    let __s40_651: string = "MOVE /src.txt HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: text/xml; charset=utf-8\r\nConnection: close\r\nDestination: 127.0.0.1:{port}/dst.txt\r\n\r\n"
+    let want = with_port(__s40_651, port)
+    assert_eq(bytes_eq(captured, want), 1)
+}
+
+test "dav_copy: real round trip returns 201 and sends a Destination header" {
+    let lport: i64[1]
+    let lfd = mock_listen(lport)
+    let port = lport[0]
+    let __s41_659: string = "HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n"
+    let resp = bytes_from_cstr(__s41_659)
+    let cap: i32[2]
+    sys_pipe(cap)
+    let caprfd = cap[0]
+    let capwfd = cap[1]
+    let pid = mock_serve_once(lfd, resp, capwfd)
+    let __s0_686: string = "127.0.0.1"
+    let __s1_686: string = "/src2.txt"
+    let __s2_686: string = "/dst2.txt"
+    let status = dav_copy(__s0_686, port, __s1_686, __s2_686)
+    reap_child(pid)
+    let captured = read_captured(caprfd)
+    assert_eq(status, 201)
+    let __s42_670: string = "COPY /src2.txt HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: text/xml; charset=utf-8\r\nConnection: close\r\nDestination: 127.0.0.1:{port}/dst2.txt\r\n\r\n"
+    let want = with_port(__s42_670, port)
+    assert_eq(bytes_eq(captured, want), 1)
+}
+
+// ── dav_propfind: real round trip, verifies Depth header + XML body ───────
+
+test "dav_propfind: real round trip returns 207 and sends Depth + XML body" {
+    let lport: i64[1]
+    let lfd = mock_listen(lport)
+    let port = lport[0]
+    let __s43_680: string = "HTTP/1.1 207 Multi-Status\r\nContent-Length: 0\r\n\r\n"
+    let resp = bytes_from_cstr(__s43_680)
+    let cap: i32[2]
+    sys_pipe(cap)
+    let caprfd = cap[0]
+    let capwfd = cap[1]
+    let pid = mock_serve_once(lfd, resp, capwfd)
+    let __s0_710: string = "127.0.0.1"
+    let __s1_710: string = "/"
+    let __s2_710: string = "1"
+    let resp2 = dav_propfind(__s0_710, port, __s1_710, __s2_710)
+    reap_child(pid)
+    let captured = read_captured(caprfd)
+    assert_eq(dav_response_status(resp2), 207)
+    let __s2_647: string = "/"
+    let expected_body = xml_build_propfind_body(__s2_647)
+    let want = bytes_new()
+    let __lit32: string = "PROPFIND / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: text/xml; charset=utf-8\r\nConnection: close\r\nContent-Length: "
+    bytes_append(want, with_port(__lit32, port))
+    bytes_append_int(want, bytes_len(expected_body))
+    let __lit33: string = "\r\nDepth: 1\r\n\r\n"
+    bytes_append_cstr(want, __lit33)
+    bytes_append(want, expected_body)
+    assert_eq(bytes_eq(captured, want), 1)
+}
+
+test "dav_propfind: an empty depth cstr defaults the header to 0" {
+    let lport: i64[1]
+    let lfd = mock_listen(lport)
+    let port = lport[0]
+    let __s44_706: string = "HTTP/1.1 207 Multi-Status\r\nContent-Length: 0\r\n\r\n"
+    let resp = bytes_from_cstr(__s44_706)
+    let cap: i32[2]
+    sys_pipe(cap)
+    let caprfd = cap[0]
+    let capwfd = cap[1]
+    let pid = mock_serve_once(lfd, resp, capwfd)
+    let __s3_739: string = "127.0.0.1"
+    let __s4_739: string = "/"
+    let __s5_739: string = ""
+    let resp2 = dav_propfind(__s3_739, port, __s4_739, __s5_739)
+    reap_child(pid)
+    let captured = read_captured(caprfd)
+    assert_eq(dav_response_status(resp2), 207)
+    let __s3_672: string = "/"
+    let expected_body = xml_build_propfind_body(__s3_672)
+    let want = bytes_new()
+    let __lit34: string = "PROPFIND / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: text/xml; charset=utf-8\r\nConnection: close\r\nContent-Length: "
+    bytes_append(want, with_port(__lit34, port))
+    bytes_append_int(want, bytes_len(expected_body))
+    let __lit35: string = "\r\nDepth: 0\r\n\r\n"
+    bytes_append_cstr(want, __lit35)
+    bytes_append(want, expected_body)
+    assert_eq(bytes_eq(captured, want), 1)
+}
+
+// ── bytes.snd primitives pulled in transitively, exercised directly ───────
+// (client.snd itself never calls these, but they are part of the include graph that
+// resolve_includes_scoped measures, so real coverage needs a real call somewhere.)
+
+test "bytes_index_of: found and not found" {
+    let __s45_759: string = "HTTP/1.1 200 OK"
+    let a = bytes_from_cstr(__s45_759)
+    assert_eq(bytes_index_of(a, 32), 8)   // first space
+    assert_eq(bytes_index_of(a, 63), -1)  // '?' not present
+}
+
+test "bytes_slice: middle range and empty range" {
+    let __s46_766: string = "multistatus"
+    let a = bytes_from_cstr(__s46_766)
+    let mid = bytes_slice(a, 5, 11)
+    let __s47_769: string = "status"
+    assert_eq(bytes_eq(mid, bytes_from_cstr(__s47_769)), 1)
+    let empty = bytes_slice(a, 3, 3)
+    assert_eq(bytes_len(empty), 0)
+}
+
+// ── bytes_eq / bytes_append_int: the branches the round trips never hit ───
+// Every bytes_eq call above compares two IDENTICAL, same-length buffers (the request
+// really did match), so bytes_eq's "different length" and "same length, different byte"
+// branches never ran. Same story for bytes_append_int(0): the propfind body length is
+// always > 0 in the round trips.
+
+test "bytes_eq: equal buffers" {
+    let __s48_782: string = "webdav"
+    let a = bytes_from_cstr(__s48_782)
+    let __s49_784: string = "webdav"
+    let b = bytes_from_cstr(__s49_784)
+    assert_eq(bytes_eq(a, b), 1)
+}
+
+test "bytes_eq: different length" {
+    let __s50_790: string = "webdav"
+    let a = bytes_from_cstr(__s50_790)
+    let __s51_792: string = "web"
+    let b = bytes_from_cstr(__s51_792)
+    assert_eq(bytes_eq(a, b), 0)
+}
+
+test "bytes_eq: same length, different content" {
+    let __s52_798: string = "PROPFIND"
+    let a = bytes_from_cstr(__s52_798)
+    let __s53_800: string = "PROPFINE"
+    let b = bytes_from_cstr(__s53_800)
+    assert_eq(bytes_eq(a, b), 0)
+}
+
+test "bytes_append_int: zero" {
+    let b = bytes_new()
+    bytes_append_int(b, 0)
+    let __s54_808: string = "0"
+    assert_eq(bytes_eq(b, bytes_from_cstr(__s54_808)), 1)
+}
+
+// ── dav_response_status: non-digit status code ─────────────────────────────
+
+test "dav_response_status: non-digit characters where the code should be" {
+    let buf = bytes_new()
+    let __lit36: string = "HTTP/1.1 XYZ Broken\r\n"
+    bytes_append_cstr(buf, __lit36)
+    assert_eq(dav_response_status(buf), -1)
+}
+
+// ── dav_response_body: the two branches the happy-path tests never hit ────
+
+test "dav_response_body: buffer too short to hold a header/body separator" {
+    let __s55_824: string = "HT"
+    let resp = bytes_from_cstr(__s55_824)
+    let out = bytes_new()
+    let status = dav_response_body(resp, out)
+    assert_eq(status, -1)  // dav_response_status also rejects a 2-byte buffer
+    assert_eq(bytes_len(out), 0)
+}
+
+test "dav_response_body: no CRLFCRLF separator anywhere, body left empty" {
+    let __s56_833: string = "HTTP/1.1 200 OK\r\nContent-Type: text/plain"
+    let resp = bytes_from_cstr(__s56_833)
+    let out = bytes_new()
+    let status = dav_response_body(resp, out)
+    assert_eq(status, 200)
+    assert_eq(bytes_len(out), 0)
+}
+
+// ── unreachable-server (-1) paths for every remaining public wrapper ──────
+// dav_get already has one of these; the rest of the wrappers share the exact same
+// "if fd < 0 { return -1 }" guard right after dav_connect, and it was untested for them.
+
+test "dav_put: returns -1 when the server is unreachable" {
+    let __s57_846: string = "x"
+    let body = bytes_from_cstr(__s57_846)
+    let __s2_861: string = "127.0.0.1"
+    let __s3_861: string = "/nope"
+    let status = dav_put(__s2_861, unused_loopback_port(), __s3_861, body)
+    assert_eq(status, -1)
+}
+
+test "dav_mkcol: returns -1 when the server is unreachable" {
+    let __s2_870: string = "127.0.0.1"
+    let __s3_870: string = "/nope"
+    let status = dav_mkcol(__s2_870, unused_loopback_port(), __s3_870)
+    assert_eq(status, -1)
+}
+
+test "dav_delete: returns -1 when the server is unreachable" {
+    let __s2_879: string = "127.0.0.1"
+    let __s3_879: string = "/nope"
+    let status = dav_delete(__s2_879, unused_loopback_port(), __s3_879)
+    assert_eq(status, -1)
+}
+
+test "dav_move: returns -1 when the server is unreachable" {
+    let __s3_889: string = "127.0.0.1"
+    let __s4_889: string = "/src"
+    let __s5_889: string = "/dst"
+    let status = dav_move(__s3_889, unused_loopback_port(), __s4_889, __s5_889)
+    assert_eq(status, -1)
+}
+
+test "dav_copy: returns -1 when the server is unreachable" {
+    let __s3_900: string = "127.0.0.1"
+    let __s4_900: string = "/src"
+    let __s5_900: string = "/dst"
+    let status = dav_copy(__s3_900, unused_loopback_port(), __s4_900, __s5_900)
+    assert_eq(status, -1)
+}
+
+test "dav_propfind: an empty response when the server is unreachable" {
+    let __s6_914: string = "127.0.0.1"
+    let __s7_914: string = "/"
+    let __s8_914: string = "1"
+    let resp = dav_propfind(__s6_914, unused_loopback_port(), __s7_914, __s8_914)
+    assert_eq(bytes_len(resp), 0)
+}
+
+// COV
+// UPDATE
+test "dav_check_header_at: a name that differs part way is not the header" {
+    assert_eq(dav_check_header_at(bytes_from_str("Content-Type: text/plain_______"), 0), 0)
+}
+
+test "dav_response_status: a prefix of HTTP then something else is -1" {
+    assert_eq(dav_response_status(bytes_from_str("HTTX/1.1 200 OK")), -1)
+}

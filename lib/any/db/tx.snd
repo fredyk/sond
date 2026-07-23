@@ -1,0 +1,80 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// RFC-0022 part B: what a `transaction` block needs from the library.
+//
+//   let o = transaction tx in db isolation serializable retry 3 { .. }
+//
+// The compiler turns the block into a loop of attempts that calls the driver interface `Tx`
+// below, and binds `o` to a `TxOutcome`. A program selects its driver with `use Tx`; the driver is
+// an `impl Tx for <target>` (PostgreSQL over the wire protocol is the first one). Handles are
+// machine words: a connection, and the transaction the driver opened on it.
+//
+// The driver's codes:
+//   tx_begin      the transaction's handle, >= 0, or a negative error (the outcome is Failed(-e))
+//   tx_commit     0, or the SQLSTATE packed into a number (its 5 bytes, the first one highest),
+//                 or another positive error
+//   the others    0 on success
+// `isolation` is 0 for the server's default level, 1 read committed, 2 repeatable read,
+// 3 serializable; a driver that lacks the level asked for refuses it in `tx_begin`. `mode` of
+// `tx_lock_row` is 0 to wait for the lock, 1 for `nowait`, 2 for `skip locked`.
+
+// What a transaction ended in.
+pub enum TxOutcome {
+    Committed,
+    RolledBack(i64),
+    Exhausted,
+    Failed(i64)
+}
+
+pub port Tx {
+    fn tx_begin(conn: i64, isolation: i64) -> i64
+    fn tx_commit(tx: i64) -> i64
+    fn tx_rollback(tx: i64) -> i64
+    fn tx_savepoint(tx: i64, name: string) -> i64
+    fn tx_release(tx: i64, name: string) -> i64
+    fn tx_rollback_to(tx: i64, name: string) -> i64
+    fn tx_lock_row(tx: i64, sql: string, key: i64, mode: i64) -> i64
+    fn tx_exec(tx: i64, sql: string, args: i64[]) -> i64
+    fn tx_query(tx: i64, sql: string, args: i64[], out: i64[]) -> i64
+    // Waits `ms` milliseconds between two attempts of a retried transaction.
+    fn tx_sleep_ms(ms: i64) -> i64
+}
+
+// SQLSTATE 40001, serialization failure, packed.
+let TX_SERIALIZATION_FAILURE = 224146763825
+// SQLSTATE 40P01, deadlock detected.
+let TX_DEADLOCK = 224148860977
+// The code of `Failed` when the `ensures` clause of a transaction is false at commit.
+let TX_ENSURES_FAILED = 2230
+
+// Whether a failed commit may succeed on a new attempt: a serialization failure or a deadlock.
+pub fn tx_retryable(code: i64) -> bool {
+    code == TX_SERIALIZATION_FAILURE || code == TX_DEADLOCK
+}
+
+// The wait before attempt `n + 1`, in milliseconds: 1, 2, 4, 8 .. and never more than 100. A
+// fixed table and no randomness, so replicas and tests wait alike.
+pub fn tx_backoff_ms(n: i64) -> i64 {
+    let mut ms = 1
+    let mut i = 1
+    for i < n && ms < 100 {
+        ms = ms * 2
+        i = i + 1
+    }
+    if ms > 100 { 100 } else { ms }
+}
+
+// The outcome from the two words the compiled transaction keeps: a tag in the order of the
+// variants, and the code of `RolledBack` or `Failed`.
+pub fn tx_outcome(tag: i64, code: i64) -> TxOutcome {
+    if tag == 0 {
+        Committed
+    } else if tag == 1 {
+        RolledBack(code)
+    } else if tag == 2 {
+        Exhausted
+    } else {
+        Failed(code)
+    }
+}

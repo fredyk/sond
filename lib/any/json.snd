@@ -1,0 +1,564 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// lib/any/json.snd: a small JSON parser (RFC 8259 subset) over typed nodes.
+//
+// A node is a `*JNode` struct allocated from the heap. Its fields: `tag` (the JSON_ kind), `num`
+// (the integer of an INT, 0/1 of a BOOL), `text` (the decoded bytes of a STR, and the key of an
+// object entry), `count` and the child list: `first`, `last`, and `next` links between siblings.
+// An ARR holds its values as the list; an OBJ holds its entries, each an entry node (tag
+// JSON_ENTRY) whose `text` is the key and whose `first` is the value. No address is ever an
+// integer here: a node is reached through its pointer, and a missing node is a node tagged
+// JSON_NONE, so `json_type` answers for every handle without a null test.
+//
+// Numbers are parsed as i64 (a leading fraction/exponent is not decoded yet, so a float keeps its
+// integer part). String escapes \" \\ \/ \b \f \n \r \t are decoded, and \uXXXX to UTF-8 (a
+// surrogate pair to one 4-byte sequence; a lone or mismatched surrogate is an error). A decoded
+// string may hold a NUL byte: json_str_len, not a NUL scan, is its length.
+//
+// API (stable):
+//   json_parse(data, len)              the root node, or a JSON_NONE node on error
+//   json_type(node)                    the kind; JSON_NONE for a node that names nothing
+//   json_int(node) / json_bool(node)   the value of an INT / a BOOL
+//   json_str(node) / json_str_len(node) the decoded bytes (u8[]) of a STR and their length
+//   json_arr_len(node) / json_arr_get(node, i)
+//   json_get(obj, key)                 the value node of key (a string), or a JSON_NONE node
+//   json_new_null/json_new_bool/json_new_int/json_new_str/json_new_bytes/json_new_obj/
+//     json_new_arr/json_none           builders; json_obj_put(obj, key, val), json_arr_push(arr, val)
+//   json_encode(node)                  -> a *Bytes holding the document
+//   json_encode_into(node, out)        -> length, keys in insertion order
+//   json_encode_canonical_into(node, out) -> length, object keys sorted bytewise
+//   json_write_str(w, p) / json_write_str_ascii(w, p)  a string value into a BufWriter
+// The _into encoders return JSON_ENC_ERR_SPACE when `out` is too small, JSON_ENC_ERR_NODE for a
+// JSON_NONE node, and JSON_ENC_ERR_DUP_KEY for an object that repeats a key (canonically ambiguous).
+
+include "any/strings.snd"
+include "x86_64/linux/heap.snd"
+include "x86_64/linux/bytes.snd"
+include "any/bufwriter.snd"
+include "any/span.snd"
+
+let JSON_NULL = 0
+let JSON_BOOL = 1
+let JSON_INT  = 2
+let JSON_STR  = 3
+let JSON_ARR  = 4
+let JSON_OBJ  = 5
+let JSON_ENTRY = 6           // an object entry: text is the key, first the value
+
+// The kind of a node that names nothing: a key that is not in the object, a document that did not
+// parse. Distinct from JSON_NULL on purpose: "the field is not there" and "it holds null" differ.
+let JSON_NONE = 0 - 1
+
+let JSON_ENC_ERR_SPACE = -1      // the output buffer is too small
+let JSON_ENC_ERR_DUP_KEY = -2    // canonical encoding of an object with a repeated key
+let JSON_ENC_ERR_NODE = -3       // a JSON_NONE node
+
+let JSON_EOF = 256               // sentinel returned past the end (no real byte is 256)
+
+let JNODE_BYTES = 160            // room for JNode (tag, num, text, count, first, last, next)
+let JPARSER_BYTES = 96           // room for JParser (data, len, pos, err)
+let JBUF_BYTES = 96              // room for a BufWriter (buf, cap, len, overflow)
+
+struct JNode { tag: i64, num: i64, text: u8[], count: i64, first: *JNode, last: *JNode, next: *JNode }
+struct JParser { data: u8[], len: i64, pos: i64, err: i64 }
+
+priv fn __node(tag: i64, num: i64) -> *JNode {
+    let n = heap_alloc(JNODE_BYTES) as *JNode
+    n.tag = tag
+    n.num = num
+    n
+}
+
+// Adds child to the end of parent's child list.
+priv fn __append(parent: *JNode, child: *JNode) {
+    if parent.count == 0 { parent.first = child } else { parent.last.next = child }
+    parent.last = child
+    parent.count = parent.count + 1
+}
+
+// A heap copy of the bytes of the string constant s (the caller keeps no buffer).
+priv fn __copy_str(s: string) -> u8[] {
+    let t: u8[] = text_view(s)
+    let out = heap_alloc(t.len)
+    for i in 0..out.len {
+        if i < t.len { out[i] = t[i] }
+    }
+    out
+}
+
+// Stores v at out[i] when it fits; 1 when stored, 0 otherwise.
+priv fn __put(out: u8[], i: i64, v: i64) -> i64 {
+    if i < 0 { return 0 }
+    if i >= out.len { return 0 }
+    out[i] = v
+    1
+}
+
+priv fn __peek(p: JParser) -> i64 {
+    let i = p.pos
+    if i < 0 { return JSON_EOF }
+    if i >= p.len { return JSON_EOF }
+    if i >= p.data.len { return JSON_EOF }
+    p.data[i]
+}
+
+priv fn __ws(p: *JParser) {
+    for {
+        let c = __peek(p)
+        if c == 32 || c == 9 || c == 10 || c == 13 { p.pos = p.pos + 1 } else { break }
+    }
+}
+
+// The value of the 4 hex digits at the cursor (advanced past them), or -1.
+priv fn __hex4(p: *JParser) -> i64 {
+    let mut v = 0
+    for k in 0..4 {
+        let d = hex_value(__peek(p))
+        if d < 0 { return 0 - 1 }
+        v = v * 16 + d
+        p.pos = p.pos + 1
+    }
+    v
+}
+
+// Decodes the code point of a \uXXXX escape (cursor after the 'u'; a high surrogate takes the
+// \uXXXX low one that must follow) and writes its UTF-8 at out[w..]. Returns the byte count, or
+// -1 for a bad digit or a surrogate that is not half of a pair.
+priv fn __unicode_escape(p: *JParser, out: u8[], w: i64) -> i64 {
+    let mut cp = __hex4(p)
+    if cp < 0 { return 0 - 1 }
+    if cp >= 0xDC00 && cp <= 0xDFFF { return 0 - 1 }
+    if cp >= 0xD800 && cp <= 0xDBFF {
+        if __peek(p) != 92 { return 0 - 1 }
+        p.pos = p.pos + 1
+        if __peek(p) != 117 { return 0 - 1 }
+        p.pos = p.pos + 1
+        let lo = __hex4(p)
+        if lo < 0xDC00 || lo > 0xDFFF { return 0 - 1 }
+        cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00)
+    }
+    if cp < 0x80 {
+        __put(out, w, cp)
+        return 1
+    }
+    if cp < 0x800 {
+        __put(out, w, 0xC0 | (cp >> 6))
+        __put(out, w + 1, 0x80 | (cp & 0x3F))
+        return 2
+    }
+    if cp < 0x10000 {
+        __put(out, w, 0xE0 | (cp >> 12))
+        __put(out, w + 1, 0x80 | ((cp >> 6) & 0x3F))
+        __put(out, w + 2, 0x80 | (cp & 0x3F))
+        return 3
+    }
+    __put(out, w, 0xF0 | (cp >> 18))
+    __put(out, w + 1, 0x80 | ((cp >> 12) & 0x3F))
+    __put(out, w + 2, 0x80 | ((cp >> 6) & 0x3F))
+    __put(out, w + 3, 0x80 | (cp & 0x3F))
+    4
+}
+
+// Reads a JSON string (cursor on the opening quote) and returns its decoded bytes.
+priv fn __string(p: *JParser) -> u8[] {
+    p.pos = p.pos + 1                              // skip opening quote
+    let cap = p.len - p.pos + 2                    // upper bound: no escape grows the string
+    let out = heap_alloc(cap)
+    let mut w = 0
+    for {
+        let c = __peek(p)
+        if c == JSON_EOF { p.err = 1; break }
+        if c == 34 { p.pos = p.pos + 1; break }    // closing quote
+        if c == 92 {                               // backslash
+            p.pos = p.pos + 1
+            let e = __peek(p)
+            if e == 117 {                          // \uXXXX
+                p.pos = p.pos + 1
+                let k = __unicode_escape(p, out, w)
+                if k < 0 { p.err = 1; break }
+                w = w + k
+            } else {
+                let d = if e == 110 { 10 } else { if e == 116 { 9 } else { if e == 114 { 13 } else { if e == 98 { 8 } else { if e == 102 { 12 } else { e } } } } }
+                w = w + __put(out, w, d)
+                p.pos = p.pos + 1
+            }
+        } else {
+            w = w + __put(out, w, c)
+            p.pos = p.pos + 1
+        }
+    }
+    if w <= out.len { out[0:w] } else { out }
+}
+
+// Reads a JSON number as an integer (optional leading minus). A fraction or exponent is consumed
+// but not decoded (the integer part is kept).
+priv fn __number(p: *JParser) -> *JNode {
+    let mut neg = 0
+    if __peek(p) == 45 { neg = 1; p.pos = p.pos + 1 }   // '-'
+    let mut v = 0
+    for {
+        let c = __peek(p)
+        if c >= 48 && c <= 57 { v = v * 10 + (c - 48); p.pos = p.pos + 1 } else { break }
+    }
+    for {
+        let c = __peek(p)
+        if c == 46 || c == 101 || c == 69 || c == 43 || c == 45 || (c >= 48 && c <= 57) { p.pos = p.pos + 1 } else { break }
+    }
+    if neg == 1 { v = 0 - v }
+    __node(JSON_INT, v)
+}
+
+// Consumes `word` at the cursor; returns 1 if it matched.
+priv fn __lit(p: *JParser, word: string) -> i64 {
+    let w: u8[] = text_view(word)
+    let mut i = 0
+    for i < w.len {
+        if __peek(p) != w[i] { return 0 }
+        p.pos = p.pos + 1
+        i = i + 1
+    }
+    1
+}
+
+priv fn __array(p: *JParser) -> *JNode {
+    p.pos = p.pos + 1                     // skip [
+    let arr = __node(JSON_ARR, 0)
+    __ws(p)
+    if __peek(p) == 93 { p.pos = p.pos + 1; return arr }     // empty ]
+    for {
+        __append(arr, __value(p))
+        __ws(p)
+        let c = __peek(p)
+        if c == 44 { p.pos = p.pos + 1 }                     // comma -> another item
+        else { if c == 93 { p.pos = p.pos + 1; break } else { p.err = 1; break } }
+    }
+    arr
+}
+
+priv fn __object(p: *JParser) -> *JNode {
+    p.pos = p.pos + 1                     // skip {
+    let obj = __node(JSON_OBJ, 0)
+    __ws(p)
+    if __peek(p) == 125 { p.pos = p.pos + 1; return obj }    // empty }
+    for {
+        __ws(p)
+        if __peek(p) != 34 { p.err = 1; break }
+        let key = __string(p)
+        __ws(p)
+        if __peek(p) != 58 { p.err = 1; break }             // ':'
+        p.pos = p.pos + 1
+        let val = __value(p)
+        let entry = __node(JSON_ENTRY, 0)
+        entry.text = key
+        entry.first = val
+        __append(obj, entry)
+        __ws(p)
+        let c = __peek(p)
+        if c == 44 { p.pos = p.pos + 1 }
+        else { if c == 125 { p.pos = p.pos + 1; break } else { p.err = 1; break } }
+    }
+    obj
+}
+
+priv fn __value(p: *JParser) -> *JNode {
+    __ws(p)
+    let c = __peek(p)
+    if c == 123 { return __object(p) }                       // {
+    if c == 91 { return __array(p) }                         // [
+    if c == 34 {                                             // "
+        let s = __string(p)
+        let n = __node(JSON_STR, 0)
+        n.text = s
+        return n
+    }
+    let lit_true: string = "true"
+    let lit_false: string = "false"
+    let lit_null: string = "null"
+    if c == 116 { if __lit(p, lit_true) == 1 { return __node(JSON_BOOL, 1) } p.err = 1; return __node(JSON_NULL, 0) }
+    if c == 102 { if __lit(p, lit_false) == 1 { return __node(JSON_BOOL, 0) } p.err = 1; return __node(JSON_NULL, 0) }
+    if c == 110 { if __lit(p, lit_null) == 1 { return __node(JSON_NULL, 0) } p.err = 1; return __node(JSON_NULL, 0) }
+    if c == 45 || (c >= 48 && c <= 57) { return __number(p) }
+    p.err = 1
+    __node(JSON_NULL, 0)
+}
+
+// Parses one JSON value from data[0..len). Returns the root node, or a JSON_NONE node on error.
+pub fn json_parse(data: u8[], len: i64) -> *JNode {
+    let p = heap_alloc(JPARSER_BYTES) as *JParser
+    p.data = data
+    p.len = len
+    p.pos = 0
+    p.err = 0
+    let root = __value(p)
+    if p.err == 1 { __node(JSON_NONE, 0) } else { root }
+}
+
+// A node that names nothing: the answer of a missing key or a bad index.
+pub fn json_none() -> *JNode { __node(JSON_NONE, 0) }
+
+// Total on purpose: the kind of any node, including the JSON_NONE ones json_parse and json_get
+// hand back when there is nothing to hand back.
+pub fn json_type(node: JNode) -> i64 { node.tag }
+pub fn json_int(node: JNode) -> i64 { node.num }
+pub fn json_bool(node: JNode) -> i64 { node.num }
+pub fn json_str(node: JNode) -> u8[] { node.text }
+pub fn json_str_len(node: JNode) -> i64 { node.text.len }
+
+pub fn json_arr_len(node: JNode) -> i64 { node.count }
+
+// The i-th value of an ARR, or a JSON_NONE node when i is outside 0..count.
+pub fn json_arr_get(node: JNode, i: i64) -> *JNode {
+    if node.tag != JSON_ARR || i < 0 || i >= node.count { return __node(JSON_NONE, 0) }
+    let mut e = node.first
+    let mut k = 0
+    for k < i {
+        e = e.next
+        k = k + 1
+    }
+    e
+}
+
+// 1 when the decoded key t is the n bytes at key.
+priv fn __key_is(t: u8[], key: string) -> i64 {
+    let k: u8[] = text_view(key)
+    if t.len != k.len { return 0 }
+    for i in 0..t.len {
+        if i < k.len && t[i] != k[i] { return 0 }
+    }
+    1
+}
+
+// The value of key in an OBJ, or a JSON_NONE node when it is not there.
+pub fn json_get(obj: JNode, key: string) -> *JNode {
+    if obj.tag != JSON_OBJ { return __node(JSON_NONE, 0) }
+    let mut e = obj.first
+    let mut i = 0
+    for i < obj.count {
+        if __key_is(e.text, key) == 1 { return e.first }
+        e = e.next
+        i = i + 1
+    }
+    __node(JSON_NONE, 0)
+}
+
+// ── Builders (construct a value tree, then json_encode it) ──────────
+pub fn json_new_null() -> *JNode { __node(JSON_NULL, 0) }
+pub fn json_new_bool(b: i64) -> *JNode { __node(JSON_BOOL, b) }
+pub fn json_new_int(n: i64) -> *JNode { __node(JSON_INT, n) }
+pub fn json_new_str(s: string) -> *JNode {
+    let n = __node(JSON_STR, 0)
+    n.text = __copy_str(s)
+    n
+}
+pub fn json_new_bytes(s: u8[]) -> *JNode {
+    let n = __node(JSON_STR, 0)
+    n.text = s
+    n
+}
+pub fn json_new_obj() -> *JNode { __node(JSON_OBJ, 0) }
+pub fn json_new_arr() -> *JNode { __node(JSON_ARR, 0) }
+
+// Adds key -> value to an object node.
+pub fn json_obj_put(obj: *JNode, key: string, val: *JNode) {
+    let entry = __node(JSON_ENTRY, 0)
+    entry.text = __copy_str(key)
+    entry.first = val
+    __append(obj, entry)
+}
+// The same as json_obj_put, with the key's bytes as a u8[] slice (no copy: the caller keeps them).
+pub fn json_obj_put_bytes(obj: *JNode, key: u8[], val: *JNode) {
+    let entry = __node(JSON_ENTRY, 0)
+    entry.text = key
+    entry.first = val
+    __append(obj, entry)
+}
+pub fn json_arr_push(arr: *JNode, val: *JNode) { __append(arr, val) }
+
+// The short escape of byte c ('"' '\\' b t n f r), or 0 when it has none.
+priv fn json_short_escape(c: i64) -> (r: i64) ensures { r >= 0; r <= 116 } effects [] {
+    if c == 34 { 34 } else if c == 92 { 92 } else if c == 8 { 98 } else if c == 9 { 116 }
+    else if c == 10 { 110 } else if c == 12 { 102 } else if c == 13 { 114 } else { 0 }
+}
+
+priv fn json_write_u00(w: *BufWriter, c: i64) {
+    bw_str(w, "\\u00")
+    bw_byte(w, hex_digit_lower(c >> 4))
+    bw_byte(w, hex_digit_lower(c))
+}
+
+pub fn json_write_str(w: *BufWriter, s: u8[]) {
+    bw_byte(w, 34)
+    for i in 0..s.len {
+        let c = s[i]
+        let e = json_short_escape(c)
+        if e != 0 {
+            bw_byte(w, 92)
+            bw_byte(w, e)
+        } else if c < 0x20 {
+            json_write_u00(w, c)
+        } else {
+            bw_byte(w, c)
+        }
+    }
+    bw_byte(w, 34)
+}
+
+pub fn json_write_str_ascii(w: *BufWriter, s: u8[]) {
+    bw_byte(w, 34)
+    for i in 0..s.len {
+        let c = s[i]
+        if c == 34 || c == 92 {
+            bw_byte(w, 92)
+            bw_byte(w, c)
+        } else if c < 0x20 || c > 0x7e {
+            json_write_u00(w, c)
+        } else {
+            bw_byte(w, c)
+        }
+    }
+    bw_byte(w, 34)
+}
+
+// 1 when two entries of the object have the same key (the canonical form would be ambiguous).
+priv fn __has_dup_key(node: JNode) -> i64 {
+    let mut a = node.first
+    for i in 0..node.count {
+        let mut b = a.next
+        let mut k = i + 1
+        for k < node.count {
+            if span_eq(a.text, a.text.len, b.text, b.text.len) == 1 { return 1 }
+            b = b.next
+            k = k + 1
+        }
+        a = a.next
+    }
+    0
+}
+
+// How writing a value tree ended: the overflow of the buffer is the writer's own flag.
+enum JsonEnc { Done, DupKey, BadNode }
+
+priv fn json_enc_failed(s: JsonEnc) -> i64 {
+    match s { Done => 0, DupKey => 1, BadNode => 1 }
+}
+
+// Writes the entries of obj sorted bytewise by key, one smallest-above-the-previous at a time.
+priv fn __enc_canonical(obj: JNode, w: *BufWriter) -> JsonEnc {
+    let m = obj.count
+    let mut prev = obj.first
+    let mut have = 0
+    let mut j = 0
+    for j < m {
+        let mut best = obj.first
+        let mut found = 0
+        let mut e = obj.first
+        let mut k = 0
+        for k < m {
+            let above = if have == 0 { 1 } else if span_cmp(e.text, e.text.len, prev.text, prev.text.len) > 0 { 1 } else { 0 }
+            if above == 1 {
+                if found == 0 || span_cmp(e.text, e.text.len, best.text, best.text.len) < 0 {
+                    best = e
+                    found = 1
+                }
+            }
+            e = e.next
+            k = k + 1
+        }
+        if j > 0 { bw_byte(w, 44) }
+        json_write_str(w, best.text)
+        bw_byte(w, 58)
+        let r = json_enc(best.first, w, 1)
+        if json_enc_failed(r) == 1 { return r }
+        prev = best
+        have = 1
+        j = j + 1
+    }
+    Done
+}
+
+// Writes `node` into w.
+priv fn json_enc(node: JNode, w: *BufWriter, canonical: i64) -> JsonEnc {
+    let t = json_type(node)
+    if t == JSON_NONE { return BadNode }
+    if t == JSON_NULL { bw_str(w, "null"); return Done }
+    if t == JSON_BOOL {
+        if node.num == 1 { bw_str(w, "true") } else { bw_str(w, "false") }
+        return Done
+    }
+    if t == JSON_INT { bw_dec(w, node.num); return Done }
+    if t == JSON_STR { json_write_str(w, node.text); return Done }
+    if t == JSON_ARR {
+        bw_byte(w, 91)                    // [
+        let mut e = node.first
+        for i in 0..node.count {
+            if i > 0 { bw_byte(w, 44) }
+            let r = json_enc(e, w, canonical)
+            if json_enc_failed(r) == 1 { return r }
+            e = e.next
+        }
+        bw_byte(w, 93)                    // ]
+        return Done
+    }
+    if canonical == 1 && __has_dup_key(node) == 1 { return DupKey }
+    bw_byte(w, 123)                       // {
+    let r = if canonical == 1 { __enc_canonical(node, w) } else { __enc_plain(node, w) }
+    if json_enc_failed(r) == 1 { return r }
+    bw_byte(w, 125)                       // }
+    Done
+}
+
+// The entries of obj in insertion order.
+priv fn __enc_plain(obj: JNode, w: *BufWriter) -> JsonEnc {
+    let mut e = obj.first
+    for j in 0..obj.count {
+        if j > 0 { bw_byte(w, 44) }
+        json_write_str(w, e.text)
+        bw_byte(w, 58)                    // :
+        let r = json_enc(e.first, w, 0)
+        if json_enc_failed(r) == 1 { return r }
+        e = e.next
+    }
+    Done
+}
+
+priv fn json_enc_into(node: JNode, out: u8[], canonical: i64) -> i64 {
+    let w = heap_alloc(JBUF_BYTES) as *BufWriter
+    w.buf = out
+    w.cap = out.len
+    w.len = 0
+    w.overflow = 0
+    let r = match json_enc(node, w, canonical) {
+        Done => 0,
+        DupKey => JSON_ENC_ERR_DUP_KEY,
+        BadNode => JSON_ENC_ERR_NODE,
+    }
+    if r != 0 { r } else if w.overflow == 1 { JSON_ENC_ERR_SPACE } else { w.len }
+}
+
+pub fn json_encode_into(node: JNode, out: u8[]) -> i64 {
+    json_enc_into(node, out, 0)
+}
+
+pub fn json_encode_canonical_into(node: JNode, out: u8[]) -> i64 {
+    json_enc_into(node, out, 1)
+}
+
+// Encodes a value tree to a fresh byte buffer: the bounded encoder into a heap buffer that doubles
+// until the document fits. A JSON_NONE node encodes to an empty buffer.
+pub fn json_encode(node: JNode) -> *Bytes {
+    let mut cap = 256
+    for {
+        let tmp = heap_alloc(cap)
+        let n = json_encode_into(node, tmp)
+        if n >= 0 {
+            let out = bytes_new()
+            for i in 0..tmp.len {
+                if i < n { bytes_push(out, tmp[i]) }
+            }
+            return out
+        }
+        if n != JSON_ENC_ERR_SPACE { return bytes_new() }
+        cap = cap * 2
+    }
+}

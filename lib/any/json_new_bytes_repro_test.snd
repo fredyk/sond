@@ -1,0 +1,45 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Minimal repro for lib/any/json.snd's json_new_bytes: a node from a `priv` constructor, bound
+// by an untyped let, takes a u8[] parameter into its text field. The store must compile.
+
+include "x86_64/linux/heap.snd"
+include "x86_64/linux/testing.snd"
+
+struct JNode { tag: i64, num: i64, text: u8[], count: i64, first: *JNode, last: *JNode, next: *JNode }
+
+let JNODE_BYTES = 160
+
+priv fn __node(tag: i64, num: i64) -> *JNode {
+    let n = heap_alloc(JNODE_BYTES) as *JNode
+    n.tag = tag
+    n.num = num
+    n
+}
+
+pub fn json_new_bytes(s: u8[]) -> *JNode {
+    let n = __node(3, 0)
+    n.text = s
+    n
+}
+
+test "a node built by json_new_bytes keeps the text it was given" {
+    let node = json_new_bytes(heap_alloc(2))
+    assert_eq(node.text.len, 2)
+}
+
+// The same store, but the node is bound by a let inside an `if` statement, as json.snd's __value does.
+priv fn __pick(c: i64, s: u8[]) -> *JNode {
+    if c == 34 {
+        let n = __node(3, 0)
+        n.text = s
+        return n
+    }
+    __node(0, 0)
+}
+
+test "a node bound by a let inside an if takes the text it is given" {
+    let node = __pick(34, heap_alloc(2))
+    assert_eq(node.text.len, 2)
+}

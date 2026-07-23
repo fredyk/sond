@@ -1,0 +1,134 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Tests for lib/any/db/redis/resp.snd.
+
+include "x86_64/linux/testing.snd"
+include "any/db/redis/resp.snd"
+
+fn parse(text: string) -> *Reply {
+    let at: i64[1]
+    at[0] = 0
+    resp_parse(bytes_from_str(text), at)
+}
+
+test "enc_int: :42" {
+    assert_eq(bytes_eq(enc_int(42), bytes_from_str(":42\r\n")), 1)
+}
+
+test "enc_int: a negative number" {
+    assert_eq(bytes_eq(enc_int(0 - 5), bytes_from_str(":-5\r\n")), 1)
+}
+
+test "enc_nil and enc_array_nil" {
+    assert_eq(bytes_eq(enc_nil(), bytes_from_str("$-1\r\n")), 1)
+    assert_eq(bytes_eq(enc_array_nil(), bytes_from_str("*-1\r\n")), 1)
+}
+
+test "resp_encode_command: PING" {
+    let c = vec_new<*Bytes>()
+    vec_push(c, bytes_from_str("PING"))
+    assert_eq(bytes_eq(resp_encode_command(c), bytes_from_str("*1\r\n$4\r\nPING\r\n")), 1)
+}
+
+test "resp_encode_command: no arguments" {
+    assert_eq(bytes_eq(resp_encode_command(vec_new<*Bytes>()), bytes_from_str("*0\r\n")), 1)
+}
+
+test "resp_parse: simple string" {
+    let r = parse("+OK\r\n")
+    assert_eq(r.kind, 43)
+    assert_eq(bytes_eq(r.text, bytes_from_str("OK")), 1)
+}
+
+test "resp_parse: error" {
+    let r = parse("-ERR bad\r\n")
+    assert_eq(r.kind, 45)
+    assert_eq(bytes_eq(r.text, bytes_from_str("ERR bad")), 1)
+}
+
+test "resp_parse: integers, positive, zero and negative" {
+    assert_eq(parse(":1000\r\n").num, 1000)
+    assert_eq(parse(":0\r\n").num, 0)
+    assert_eq(parse(":-7\r\n").num, 0 - 7)
+}
+
+test "resp_parse: an integer stops at a non-digit" {
+    assert_eq(parse(":12x4\r\n").num, 12)
+}
+
+test "resp_parse: bulk string" {
+    let r = parse("$5\r\nhello\r\n")
+    assert_eq(r.kind, 36)
+    assert_eq(r.num, 5)
+    assert_eq(bytes_eq(r.text, bytes_from_str("hello")), 1)
+}
+
+test "resp_parse: empty bulk string" {
+    let r = parse("$0\r\n\r\n")
+    assert_eq(r.kind, 36)
+    assert_eq(bytes_len(r.text), 0)
+}
+
+test "resp_parse: nil bulk string" {
+    let r = parse("$-1\r\n")
+    assert_eq(r.kind, 36)
+    assert_eq(r.num, 0 - 1)
+}
+
+test "resp_parse: array of mixed values" {
+    let r = parse("*3\r\n+a\r\n:2\r\n$1\r\nc\r\n")
+    assert_eq(r.kind, 42)
+    assert_eq(r.num, 3)
+    assert_eq(vec_get(r.items, 0).kind, 43)
+    assert_eq(vec_get(r.items, 1).num, 2)
+    assert_eq(bytes_eq(vec_get(r.items, 2).text, bytes_from_str("c")), 1)
+}
+
+test "resp_parse: nested arrays" {
+    let r = parse("*2\r\n*1\r\n:1\r\n*0\r\n")
+    assert_eq(r.kind, 42)
+    assert_eq(vec_get(r.items, 0).kind, 42)
+    assert_eq(vec_get(vec_get(r.items, 0).items, 0).num, 1)
+    assert_eq(vec_len(vec_get(r.items, 1).items), 0)
+}
+
+test "resp_parse: nil array" {
+    let r = parse("*-1\r\n")
+    assert_eq(r.kind, 42)
+    assert_eq(r.num, 0 - 1)
+}
+
+test "resp_parse: the cursor moves past one value and the next can be read" {
+    let data = bytes_from_str("+A\r\n:9\r\n")
+    let at: i64[1]
+    at[0] = 0
+    let first = resp_parse(data, at)
+    assert_eq(at[0], 4)
+    let second = resp_parse(data, at)
+    assert_eq(second.num, 9)
+    assert_eq(first.kind, 43)
+}
+
+test "resp_parse: input that ends early is kind 0" {
+    assert_eq(parse("").kind, 0)
+    assert_eq(parse("+OK").kind, 0)
+    assert_eq(parse("$5\r\nhel").kind, 0)
+    assert_eq(parse("*2\r\n:1\r\n").kind, 0)
+}
+
+test "resp_parse: a type byte that is not RESP is kind -1" {
+    assert_eq(parse("?x\r\n").kind, 0 - 1)
+}
+
+test "resp_parse: arrays nested too deep are kind -1" {
+    let mut deep = bytes_new()
+    let mut i = 0
+    for i < 20 {
+        bytes_append(deep, bytes_from_str("*1\r\n"))
+        i = i + 1
+    }
+    let at: i64[1]
+    at[0] = 0
+    assert_eq(resp_parse(deep, at).kind, 0 - 1)
+}

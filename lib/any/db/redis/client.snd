@@ -1,0 +1,730 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// lib/any/db/redis/client.snd: a Redis client over TCP and RESP2.
+//
+//   let fd = redis_connect("127.0.0.1", 6379)      // a socket, or -1
+//   let r = redis_get(fd, "key")                   // a *Reply (see resp.snd)
+//   redis_close(fd)
+//
+// Every command is `redis_<name>(fd, args...) -> *Reply`; keys and values are text, counts and
+// scores are `i64`, and a command over several keys takes a `*Vec<*Bytes>`. `redis_call` sends any
+// command built with `rc_new` and `rc_s`/`rc_i`/`rc_l`. A reply of kind 0 means the connection
+// ended or timed out before a whole value arrived.
+
+include "x86_64/linux/net.snd"
+include "x86_64/linux/io.snd"
+include "x86_64/linux/bytes.snd"
+include "x86_64/linux/vec.snd"
+include "any/ip4.snd"
+include "any/db/redis/resp.snd"
+
+// ── Connection ──────────────────────────────────────────────────────────
+
+// Connect to <host>:<port> (`host` is an IPv4 dot-string). The socket, or -1 on failure.
+pub fn redis_connect(host: string, port: i64) -> i64 {
+    let fd = sock(AF_INET, SOCK_STREAM, 0)  // a failed socket makes connect fail too (EBADF)
+    let sa: i64[2]
+    sockaddr_in_build(sa, ip4_parse(host), port)
+    if connect_sock(fd, sa, 16) < 0 {
+        if fd >= 0 { close_fd(fd) }
+        return -1
+    }
+    set_rcvtimeo(fd, 5)  // a reply that never comes ends the read after 5 s
+    fd
+}
+
+pub fn redis_close(fd: i64) {
+    close_fd(fd)
+}
+
+// ── Building a command ──────────────────────────────────────────────────
+
+// A command whose first word is `word`.
+pub fn rc_new(word: string) -> *Vec<*Bytes> {
+    let c = vec_new<*Bytes>()
+    vec_push(c, bytes_from_str(word))
+    c
+}
+
+// Add a text argument.
+pub fn rc_s(c: *Vec<*Bytes>, s: string) {
+    vec_push(c, bytes_from_str(s))
+}
+
+// Add an integer argument, in decimal.
+pub fn rc_i(c: *Vec<*Bytes>, n: i64) {
+    let b = bytes_new()
+    bytes_append_int(b, n)
+    vec_push(c, b)
+}
+
+// Add every buffer of `more` as an argument.
+pub fn rc_l(c: *Vec<*Bytes>, more: Vec<*Bytes>) {
+    let n = vec_len(more)
+    let mut i = 0
+    for i >= 0 && i < n {
+        vec_push(c, vec_get(more, i))
+        i = i + 1
+    }
+}
+
+// ── Sending it ──────────────────────────────────────────────────────────
+
+// Send `args` and read until one whole reply has arrived. The reply is of kind 0 when the
+// socket closed or timed out first, or when the command could not be written.
+pub fn redis_call(fd: i64, args: Vec<*Bytes>) -> *Reply {
+    let cmd = resp_encode_command(args)
+    if write_buf(fd, bytes_data(cmd), bytes_len(cmd)) <= 0 {
+        return reply_new(0, 0, bytes_new())
+    }
+    let got = bytes_new()
+    let chunk: u8[4096]
+    for {
+        let n = read_buf(fd, chunk, 4096)
+        if n <= 0 { return reply_new(0, 0, bytes_new()) }
+        bytes_append(got, bytes_from_prefix(chunk, n))
+        let at: i64[1]
+        at[0] = 0
+        let r = resp_parse(got, at)
+        if r.kind != 0 { return r }
+    }
+}
+
+// ── Commands ────────────────────────────────────────────────────────────
+
+pub fn redis_ping(fd: i64) -> *Reply {
+    let c = rc_new("PING")
+    redis_call(fd, c)
+}
+
+pub fn redis_get(fd: i64, key: string) -> *Reply {
+    let c = rc_new("GET")
+    rc_s(c, key)
+    redis_call(fd, c)
+}
+
+pub fn redis_set(fd: i64, key: string, value: string) -> *Reply {
+    let c = rc_new("SET")
+    rc_s(c, key)
+    rc_s(c, value)
+    redis_call(fd, c)
+}
+
+pub fn redis_setex(fd: i64, key: string, value: string, secs: i64) -> *Reply {
+    let c = rc_new("SET")
+    rc_s(c, key)
+    rc_s(c, value)
+    rc_s(c, "EX")
+    rc_i(c, secs)
+    redis_call(fd, c)
+}
+
+pub fn redis_setex2(fd: i64, key: string, secs: i64, value: string) -> *Reply {
+    let c = rc_new("SETEX")
+    rc_s(c, key)
+    rc_i(c, secs)
+    rc_s(c, value)
+    redis_call(fd, c)
+}
+
+pub fn redis_getset(fd: i64, key: string, value: string) -> *Reply {
+    let c = rc_new("GETSET")
+    rc_s(c, key)
+    rc_s(c, value)
+    redis_call(fd, c)
+}
+
+pub fn redis_append(fd: i64, key: string, value: string) -> *Reply {
+    let c = rc_new("APPEND")
+    rc_s(c, key)
+    rc_s(c, value)
+    redis_call(fd, c)
+}
+
+pub fn redis_strlen(fd: i64, key: string) -> *Reply {
+    let c = rc_new("STRLEN")
+    rc_s(c, key)
+    redis_call(fd, c)
+}
+
+pub fn redis_incr(fd: i64, key: string) -> *Reply {
+    let c = rc_new("INCR")
+    rc_s(c, key)
+    redis_call(fd, c)
+}
+
+pub fn redis_incrby(fd: i64, key: string, amount: i64) -> *Reply {
+    let c = rc_new("INCRBY")
+    rc_s(c, key)
+    rc_i(c, amount)
+    redis_call(fd, c)
+}
+
+pub fn redis_decr(fd: i64, key: string) -> *Reply {
+    let c = rc_new("DECR")
+    rc_s(c, key)
+    redis_call(fd, c)
+}
+
+pub fn redis_decrby(fd: i64, key: string, amount: i64) -> *Reply {
+    let c = rc_new("DECRBY")
+    rc_s(c, key)
+    rc_i(c, amount)
+    redis_call(fd, c)
+}
+
+pub fn redis_del(fd: i64, keys: Vec<*Bytes>) -> *Reply {
+    let c = rc_new("DEL")
+    rc_l(c, keys)
+    redis_call(fd, c)
+}
+
+pub fn redis_exists(fd: i64, key: string) -> *Reply {
+    let c = rc_new("EXISTS")
+    rc_s(c, key)
+    redis_call(fd, c)
+}
+
+pub fn redis_ttl(fd: i64, key: string) -> *Reply {
+    let c = rc_new("TTL")
+    rc_s(c, key)
+    redis_call(fd, c)
+}
+
+pub fn redis_expire(fd: i64, key: string, seconds: i64) -> *Reply {
+    let c = rc_new("EXPIRE")
+    rc_s(c, key)
+    rc_i(c, seconds)
+    redis_call(fd, c)
+}
+
+pub fn redis_type(fd: i64, key: string) -> *Reply {
+    let c = rc_new("TYPE")
+    rc_s(c, key)
+    redis_call(fd, c)
+}
+
+pub fn redis_rename(fd: i64, key: string, newkey: string) -> *Reply {
+    let c = rc_new("RENAME")
+    rc_s(c, key)
+    rc_s(c, newkey)
+    redis_call(fd, c)
+}
+
+pub fn redis_keys(fd: i64, pattern: string) -> *Reply {
+    let c = rc_new("KEYS")
+    rc_s(c, pattern)
+    redis_call(fd, c)
+}
+
+pub fn redis_flushdb(fd: i64) -> *Reply {
+    let c = rc_new("FLUSHDB")
+    redis_call(fd, c)
+}
+
+pub fn redis_dbsize(fd: i64) -> *Reply {
+    let c = rc_new("DBSIZE")
+    redis_call(fd, c)
+}
+
+pub fn redis_select(fd: i64, index: i64) -> *Reply {
+    let c = rc_new("SELECT")
+    rc_i(c, index)
+    redis_call(fd, c)
+}
+
+pub fn redis_echo(fd: i64, msg: string) -> *Reply {
+    let c = rc_new("ECHO")
+    rc_s(c, msg)
+    redis_call(fd, c)
+}
+
+pub fn redis_ping_msg(fd: i64, msg: string) -> *Reply {
+    let c = rc_new("PING")
+    rc_s(c, msg)
+    redis_call(fd, c)
+}
+
+pub fn redis_lpush(fd: i64, key: string, value: string) -> *Reply {
+    let c = rc_new("LPUSH")
+    rc_s(c, key)
+    rc_s(c, value)
+    redis_call(fd, c)
+}
+
+pub fn redis_rpush(fd: i64, key: string, value: string) -> *Reply {
+    let c = rc_new("RPUSH")
+    rc_s(c, key)
+    rc_s(c, value)
+    redis_call(fd, c)
+}
+
+pub fn redis_lpop(fd: i64, key: string) -> *Reply {
+    let c = rc_new("LPOP")
+    rc_s(c, key)
+    redis_call(fd, c)
+}
+
+pub fn redis_rpop(fd: i64, key: string) -> *Reply {
+    let c = rc_new("RPOP")
+    rc_s(c, key)
+    redis_call(fd, c)
+}
+
+pub fn redis_llen(fd: i64, key: string) -> *Reply {
+    let c = rc_new("LLEN")
+    rc_s(c, key)
+    redis_call(fd, c)
+}
+
+pub fn redis_lrange(fd: i64, key: string, start: i64, stop: i64) -> *Reply {
+    let c = rc_new("LRANGE")
+    rc_s(c, key)
+    rc_i(c, start)
+    rc_i(c, stop)
+    redis_call(fd, c)
+}
+
+pub fn redis_lindex(fd: i64, key: string, index: i64) -> *Reply {
+    let c = rc_new("LINDEX")
+    rc_s(c, key)
+    rc_i(c, index)
+    redis_call(fd, c)
+}
+
+pub fn redis_lset(fd: i64, key: string, index: i64, value: string) -> *Reply {
+    let c = rc_new("LSET")
+    rc_s(c, key)
+    rc_i(c, index)
+    rc_s(c, value)
+    redis_call(fd, c)
+}
+
+pub fn redis_ltrim(fd: i64, key: string, start: i64, stop: i64) -> *Reply {
+    let c = rc_new("LTRIM")
+    rc_s(c, key)
+    rc_i(c, start)
+    rc_i(c, stop)
+    redis_call(fd, c)
+}
+
+pub fn redis_lrem(fd: i64, key: string, count: i64, value: string) -> *Reply {
+    let c = rc_new("LREM")
+    rc_s(c, key)
+    rc_i(c, count)
+    rc_s(c, value)
+    redis_call(fd, c)
+}
+
+pub fn redis_hset(fd: i64, key: string, field: string, value: string) -> *Reply {
+    let c = rc_new("HSET")
+    rc_s(c, key)
+    rc_s(c, field)
+    rc_s(c, value)
+    redis_call(fd, c)
+}
+
+pub fn redis_hget(fd: i64, key: string, field: string) -> *Reply {
+    let c = rc_new("HGET")
+    rc_s(c, key)
+    rc_s(c, field)
+    redis_call(fd, c)
+}
+
+pub fn redis_hdel(fd: i64, key: string, fields: Vec<*Bytes>) -> *Reply {
+    let c = rc_new("HDEL")
+    rc_s(c, key)
+    rc_l(c, fields)
+    redis_call(fd, c)
+}
+
+pub fn redis_hgetall(fd: i64, key: string) -> *Reply {
+    let c = rc_new("HGETALL")
+    rc_s(c, key)
+    redis_call(fd, c)
+}
+
+pub fn redis_hlen(fd: i64, key: string) -> *Reply {
+    let c = rc_new("HLEN")
+    rc_s(c, key)
+    redis_call(fd, c)
+}
+
+pub fn redis_hkeys(fd: i64, key: string) -> *Reply {
+    let c = rc_new("HKEYS")
+    rc_s(c, key)
+    redis_call(fd, c)
+}
+
+pub fn redis_hvals(fd: i64, key: string) -> *Reply {
+    let c = rc_new("HVALS")
+    rc_s(c, key)
+    redis_call(fd, c)
+}
+
+pub fn redis_hexists(fd: i64, key: string, field: string) -> *Reply {
+    let c = rc_new("HEXISTS")
+    rc_s(c, key)
+    rc_s(c, field)
+    redis_call(fd, c)
+}
+
+pub fn redis_hincrby(fd: i64, key: string, field: string, amount: i64) -> *Reply {
+    let c = rc_new("HINCRBY")
+    rc_s(c, key)
+    rc_s(c, field)
+    rc_i(c, amount)
+    redis_call(fd, c)
+}
+
+pub fn redis_sadd(fd: i64, key: string, member: string) -> *Reply {
+    let c = rc_new("SADD")
+    rc_s(c, key)
+    rc_s(c, member)
+    redis_call(fd, c)
+}
+
+pub fn redis_srem(fd: i64, key: string, member: string) -> *Reply {
+    let c = rc_new("SREM")
+    rc_s(c, key)
+    rc_s(c, member)
+    redis_call(fd, c)
+}
+
+pub fn redis_smembers(fd: i64, key: string) -> *Reply {
+    let c = rc_new("SMEMBERS")
+    rc_s(c, key)
+    redis_call(fd, c)
+}
+
+pub fn redis_sismember(fd: i64, key: string, member: string) -> *Reply {
+    let c = rc_new("SISMEMBER")
+    rc_s(c, key)
+    rc_s(c, member)
+    redis_call(fd, c)
+}
+
+pub fn redis_scard(fd: i64, key: string) -> *Reply {
+    let c = rc_new("SCARD")
+    rc_s(c, key)
+    redis_call(fd, c)
+}
+
+pub fn redis_spop(fd: i64, key: string) -> *Reply {
+    let c = rc_new("SPOP")
+    rc_s(c, key)
+    redis_call(fd, c)
+}
+
+pub fn redis_srandmember(fd: i64, key: string, count: i64) -> *Reply {
+    let c = rc_new("SRANDMEMBER")
+    rc_s(c, key)
+    rc_i(c, count)
+    redis_call(fd, c)
+}
+
+pub fn redis_sdiff(fd: i64, keys: Vec<*Bytes>) -> *Reply {
+    let c = rc_new("SDIFF")
+    rc_l(c, keys)
+    redis_call(fd, c)
+}
+
+pub fn redis_sinter(fd: i64, keys: Vec<*Bytes>) -> *Reply {
+    let c = rc_new("SINTER")
+    rc_l(c, keys)
+    redis_call(fd, c)
+}
+
+pub fn redis_sunion(fd: i64, keys: Vec<*Bytes>) -> *Reply {
+    let c = rc_new("SUNION")
+    rc_l(c, keys)
+    redis_call(fd, c)
+}
+
+pub fn redis_zadd(fd: i64, key: string, score: i64, member: string) -> *Reply {
+    let c = rc_new("ZADD")
+    rc_s(c, key)
+    rc_i(c, score)
+    rc_s(c, member)
+    redis_call(fd, c)
+}
+
+pub fn redis_zrange(fd: i64, key: string, start: i64, stop: i64) -> *Reply {
+    let c = rc_new("ZRANGE")
+    rc_s(c, key)
+    rc_i(c, start)
+    rc_i(c, stop)
+    redis_call(fd, c)
+}
+
+pub fn redis_zscore(fd: i64, key: string, member: string) -> *Reply {
+    let c = rc_new("ZSCORE")
+    rc_s(c, key)
+    rc_s(c, member)
+    redis_call(fd, c)
+}
+
+pub fn redis_zcard(fd: i64, key: string) -> *Reply {
+    let c = rc_new("ZCARD")
+    rc_s(c, key)
+    redis_call(fd, c)
+}
+
+pub fn redis_zrem(fd: i64, key: string, member: string) -> *Reply {
+    let c = rc_new("ZREM")
+    rc_s(c, key)
+    rc_s(c, member)
+    redis_call(fd, c)
+}
+
+pub fn redis_zrank(fd: i64, key: string, member: string) -> *Reply {
+    let c = rc_new("ZRANK")
+    rc_s(c, key)
+    rc_s(c, member)
+    redis_call(fd, c)
+}
+
+pub fn redis_zrevrank(fd: i64, key: string, member: string) -> *Reply {
+    let c = rc_new("ZREVRANK")
+    rc_s(c, key)
+    rc_s(c, member)
+    redis_call(fd, c)
+}
+
+pub fn redis_zincrby(fd: i64, key: string, increment: i64, member: string) -> *Reply {
+    let c = rc_new("ZINCRBY")
+    rc_s(c, key)
+    rc_i(c, increment)
+    rc_s(c, member)
+    redis_call(fd, c)
+}
+
+pub fn redis_zcount(fd: i64, key: string, min: i64, max: i64) -> *Reply {
+    let c = rc_new("ZCOUNT")
+    rc_s(c, key)
+    rc_i(c, min)
+    rc_i(c, max)
+    redis_call(fd, c)
+}
+
+pub fn redis_zlexcount(fd: i64, key: string, min: string, max: string) -> *Reply {
+    let c = rc_new("ZLEXCOUNT")
+    rc_s(c, key)
+    rc_s(c, min)
+    rc_s(c, max)
+    redis_call(fd, c)
+}
+
+pub fn redis_zremrangebyrank(fd: i64, key: string, start: i64, stop: i64) -> *Reply {
+    let c = rc_new("ZREMRANGEBYRANK")
+    rc_s(c, key)
+    rc_i(c, start)
+    rc_i(c, stop)
+    redis_call(fd, c)
+}
+
+pub fn redis_zremrangebyscore(fd: i64, key: string, min: i64, max: i64) -> *Reply {
+    let c = rc_new("ZREMRANGEBYSCORE")
+    rc_s(c, key)
+    rc_i(c, min)
+    rc_i(c, max)
+    redis_call(fd, c)
+}
+
+pub fn redis_zremrangebylex(fd: i64, key: string, min: string, max: string) -> *Reply {
+    let c = rc_new("ZREMRANGEBYLEX")
+    rc_s(c, key)
+    rc_s(c, min)
+    rc_s(c, max)
+    redis_call(fd, c)
+}
+
+pub fn redis_zrangebyscore(fd: i64, key: string, min: i64, max: i64) -> *Reply {
+    let c = rc_new("ZRANGEBYSCORE")
+    rc_s(c, key)
+    rc_i(c, min)
+    rc_i(c, max)
+    redis_call(fd, c)
+}
+
+pub fn redis_zrangebylex(fd: i64, key: string, min: string, max: string) -> *Reply {
+    let c = rc_new("ZRANGEBYLEX")
+    rc_s(c, key)
+    rc_s(c, min)
+    rc_s(c, max)
+    redis_call(fd, c)
+}
+
+pub fn redis_zinterstore(fd: i64, dst: string, keys: Vec<*Bytes>) -> *Reply {
+    let c = rc_new("ZINTERSTORE")
+    rc_s(c, dst)
+    rc_i(c, vec_len(keys))
+    rc_l(c, keys)
+    redis_call(fd, c)
+}
+
+pub fn redis_zunionstore(fd: i64, dst: string, keys: Vec<*Bytes>) -> *Reply {
+    let c = rc_new("ZUNIONSTORE")
+    rc_s(c, dst)
+    rc_i(c, vec_len(keys))
+    rc_l(c, keys)
+    redis_call(fd, c)
+}
+
+pub fn redis_zmscore(fd: i64, key: string, members: Vec<*Bytes>) -> *Reply {
+    let c = rc_new("ZMSCORE")
+    rc_s(c, key)
+    rc_l(c, members)
+    redis_call(fd, c)
+}
+
+pub fn redis_info(fd: i64) -> *Reply {
+    let c = rc_new("INFO")
+    redis_call(fd, c)
+}
+
+pub fn redis_config_get(fd: i64, param: string) -> *Reply {
+    let c = rc_new("CONFIG")
+    rc_s(c, "GET")
+    rc_s(c, param)
+    redis_call(fd, c)
+}
+
+pub fn redis_save(fd: i64) -> *Reply {
+    let c = rc_new("SAVE")
+    redis_call(fd, c)
+}
+
+pub fn redis_bgsave(fd: i64) -> *Reply {
+    let c = rc_new("BGSAVE")
+    redis_call(fd, c)
+}
+
+pub fn redis_lastsave(fd: i64) -> *Reply {
+    let c = rc_new("LASTSAVE")
+    redis_call(fd, c)
+}
+
+pub fn redis_shutdown(fd: i64) -> *Reply {
+    let c = rc_new("SHUTDOWN")
+    redis_call(fd, c)
+}
+
+pub fn redis_debug_object(fd: i64, key: string) -> *Reply {
+    let c = rc_new("DEBUG")
+    rc_s(c, "OBJECT")
+    rc_s(c, key)
+    redis_call(fd, c)
+}
+
+pub fn redis_monitor(fd: i64) -> *Reply {
+    let c = rc_new("MONITOR")
+    redis_call(fd, c)
+}
+
+pub fn redis_client_list(fd: i64) -> *Reply {
+    let c = rc_new("CLIENT")
+    rc_s(c, "LIST")
+    redis_call(fd, c)
+}
+
+pub fn redis_client_kill(fd: i64, id: string) -> *Reply {
+    let c = rc_new("CLIENT")
+    rc_s(c, "KILL")
+    rc_s(c, "ID")
+    rc_s(c, id)
+    redis_call(fd, c)
+}
+
+pub fn redis_auth(fd: i64, password: string) -> *Reply {
+    let c = rc_new("AUTH")
+    rc_s(c, password)
+    redis_call(fd, c)
+}
+
+pub fn redis_quit(fd: i64) -> *Reply {
+    let c = rc_new("QUIT")
+    redis_call(fd, c)
+}
+
+pub fn redis_time(fd: i64) -> *Reply {
+    let c = rc_new("TIME")
+    redis_call(fd, c)
+}
+
+pub fn redis_uptime(fd: i64) -> *Reply {
+    let c = rc_new("UPTIME")
+    redis_call(fd, c)
+}
+
+pub fn redis_slaveof(fd: i64, host: string, port: i64) -> *Reply {
+    let c = rc_new("SLAVEOF")
+    rc_s(c, host)
+    rc_i(c, port)
+    redis_call(fd, c)
+}
+
+pub fn redis_wait(fd: i64, num_slaves: i64, timeout: i64) -> *Reply {
+    let c = rc_new("WAIT")
+    rc_i(c, num_slaves)
+    rc_i(c, timeout)
+    redis_call(fd, c)
+}
+
+pub fn redis_multi(fd: i64) -> *Reply {
+    let c = rc_new("MULTI")
+    redis_call(fd, c)
+}
+
+pub fn redis_exec(fd: i64) -> *Reply {
+    let c = rc_new("EXEC")
+    redis_call(fd, c)
+}
+
+pub fn redis_discard(fd: i64) -> *Reply {
+    let c = rc_new("DISCARD")
+    redis_call(fd, c)
+}
+
+pub fn redis_watch(fd: i64, keys: Vec<*Bytes>) -> *Reply {
+    let c = rc_new("WATCH")
+    rc_l(c, keys)
+    redis_call(fd, c)
+}
+
+pub fn redis_unwatch(fd: i64) -> *Reply {
+    let c = rc_new("UNWATCH")
+    redis_call(fd, c)
+}
+
+pub fn redis_subscribe(fd: i64, channels: Vec<*Bytes>) -> *Reply {
+    let c = rc_new("SUBSCRIBE")
+    rc_l(c, channels)
+    redis_call(fd, c)
+}
+
+pub fn redis_unsubscribe(fd: i64, channels: Vec<*Bytes>) -> *Reply {
+    let c = rc_new("UNSUBSCRIBE")
+    rc_l(c, channels)
+    redis_call(fd, c)
+}
+
+pub fn redis_psubscribe(fd: i64, patterns: Vec<*Bytes>) -> *Reply {
+    let c = rc_new("PSUBSCRIBE")
+    rc_l(c, patterns)
+    redis_call(fd, c)
+}
+
+pub fn redis_punsubscribe(fd: i64, patterns: Vec<*Bytes>) -> *Reply {
+    let c = rc_new("PUNSUBSCRIBE")
+    rc_l(c, patterns)
+    redis_call(fd, c)
+}
+
+pub fn redis_publish(fd: i64, channel: string, message: string) -> *Reply {
+    let c = rc_new("PUBLISH")
+    rc_s(c, channel)
+    rc_s(c, message)
+    redis_call(fd, c)
+}

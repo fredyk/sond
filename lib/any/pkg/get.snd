@@ -1,0 +1,1525 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// lib/any/pkg/get.snd: the Sond package manager, written in Sond.
+//
+// `sond get github.com/owner/repo@ref` fetches a module from a GitHub repository over
+// the TLS stack that lives in this same tree: resolve `ref` (a tag, a branch or a SHA)
+// to a commit SHA via the GitHub API, list the `.snd` files of the tree, GET each one
+// raw, canonicalize (see canon.snd), hash, write the module into the package cache under
+// its hash, and record the `use` block in deps.snd so a later build can find it. This file is
+// the ONLY place in the whole system that touches the network: `sond build` and
+// `sond test` never do.
+//
+// THE CACHE  (this is the format `sond get` writes and `sond verify` reads; the two sides
+// must agree on the byte or nothing ever resolves):
+//   root:    $SOND_CACHE/pkg if set, else ~/.cache/sond/pkg
+//   module:  <root>/<content-hash>/     one dir per module content, named by its hash
+//   files:   <root>/<content-hash>/<relative path inside the module>
+// A module appears in the cache ONLY complete: every file goes first to a sibling dir
+// `.get-<hash>` and the dir is renamed to its final hash name only when every byte of every
+// file is on disk. A cache dir named by a hash is therefore trustworthy; a half-fetched
+// module never wears the name of a hash.
+//
+// THE DEPS FILE: deps.snd in the current project, one `use` block per fetched module:
+//   use <module-name> = sond:sha256:<content-hash> [contract sond:sha256:<contract-hash>]
+//       from "<source-url>@<commit-sha>"
+//       grants {}
+// <module-name> is the friendly name the module is imported under (the repo basename),
+// <content-hash> is the canonical hash over the fetched bytes, <source-url> is what was
+// asked for minus the ref ("github.com/owner/repo"), and <commit-sha> is the RESOLVED
+// commit the ref named (a tag may be moved; what gets pinned here is a commit, which never
+// moves). `grants {}` is always written, empty: the effects a module may perform are granted
+// by hand (RFC-0006). The optional `contract` is the hash of the module's public interface;
+// it is pinned by hand too, and a get that re-points a block keeps the contract that block
+// pinned, so a module whose interface moved stops building until the pin is changed on
+// purpose. `pkg_verify` recomputes the content hash from the cache and flags any block whose
+// recorded hash no longer matches, with no network at all.
+//
+// `pkg_get` is what a program calls with the ref; `pkg_verify` checks deps. A few module
+// globals (all `pkg_`-prefixed, with production defaults) keep the functions testable:
+// a test points them at a loopback server and a recorded-response table, and the functions
+// never know which world they are in.
+//
+// Every new function here carries the `pkg_` prefix: canon.snd already owns some, and the
+// namespace is flat. This file is included (flat splice), so every name must be unique.
+
+unsafe
+
+include "any/pkg/canon.snd"
+include "any/json.snd"
+include "any/tls/https.snd"
+include "any/tls/session.snd"
+include "x86_64/linux/io.snd"
+include "x86_64/linux/env.snd"
+include "x86_64/linux/net.snd"
+include "x86_64/linux/dns.snd"
+include "x86_64/linux/syscall-nums.snd"
+include "x86_64/linux/time.snd"
+include "any/x509/roots.snd"
+
+// Endpoints and test seams. Every default is the production GitHub; a test overrides them
+// to point at a loopback server and, when pkg_rec_n > 0, a table of recorded responses.
+let mut pkg_api_host = 0            // cstr; 0 => "api.github.com"
+let mut pkg_api_port = 443
+let mut pkg_raw_host = 0            // cstr; 0 => "raw.githubusercontent.com"
+let mut pkg_raw_port = 443
+let mut pkg_resolve_dns = 1         // 1 = resolve the host name via DNS before TLS; 0 = an IP
+let mut pkg_roots: *DerList = ptr_from_int(0)   // root certificates; pkg_nroots == 0 => built-in store
+let mut pkg_nroots = 0
+let mut pkg_now = 0                 // cstr "YYYYMMDDHHMMSS"; 0 => current clock
+let mut pkg_cache_root = 0          // cstr; 0 => $SOND_CACHE/pkg else ~/.cache/sond/pkg
+let mut pkg_deps_path = 0           // cstr; 0 => "deps.snd"
+let mut pkg_rec_n = 0               // >0 arms the recorded-response seam (tests; no network)
+let mut pkg_rec_calls = 0           // recorded fetches served (tests count them to check no re-download)
+let mut pkg_rec_path: i64[16]            // recorded full request targets (cstr)
+let mut pkg_rec_resp: i64[16]            // recorded full raw HTTP responses (cstr)
+
+// Syscalls and flags this module needs that syscall-nums.snd does not ship; the numbers are
+// Linux x86-64 and are shared with the rest of the target.
+let SYS_rename = 82
+let SYS_rmdir = 84
+let O_DIRECTORY = 65536             // 0o200000
+let PKG_DIR_MODE = 493              // 0o755
+let PKG_FILE_MODE = 420             // 0o644
+
+// A zeroed block of `n` bytes, handed back as its address: the records, paths and buffers of this
+// file are cstrings and word rows reached by address.
+fn pkg_alloc(n: i64) -> i64 {
+    let raw, at = heap_alloc_ret_addr(n)
+    at.addr
+}
+
+// The bytes of the cstr at address `a`, copied into a buffer.
+fn pkg_bytes_of(a: i64) -> *Bytes {
+    unsafe { let v: u8[] = ptr_from_int(a, strlen(a)) }
+    bytes_from_raw(v)
+}
+
+// Appends the cstr at address `a` to `b`.
+fn pkg_append_cstr(b: *Bytes, a: i64) {
+    bytes_append(b, pkg_bytes_of(a))
+}
+
+// The address of the first byte of a slice.
+fn pkg_addr(v: u8[]) -> i64 {
+    v.ptr
+}
+
+// `open_file` on the cstr at address `path`.
+fn pkg_open(path: i64, flags: i64, mode: i64) -> i64 {
+    unsafe { let v: u8[] = ptr_from_int(path, strlen(path) + 1) }
+    open_file(v, flags, mode)
+}
+
+// ── String and path helpers ─────────────────────────────────────────────────────────────────
+
+// A heap cstr copy of the bytes buffer `b`.
+fn pkg_bytes_cstr(b: Bytes) -> i64 {
+    let n = bytes_len(b)
+    let out = pkg_alloc(n + 1)
+    let mut i = 0
+    unsafe {
+        for i < n { *((out + i) as *u8) = bytes_get(b, i); i = i + 1 }
+        *((out + n) as *u8) = 0
+    }
+    out
+}
+
+// 1 if the bytes buffer `b` starts with the cstr `pre`.
+fn pkg_b_startswith(b: Bytes, pre: i64) -> i64 {
+    let n = bytes_len(b)
+    let mut i = 0
+    unsafe {
+        for *((pre + i) as *u8) != 0 {
+            if i >= n { return 0 }
+            unsafe { if bytes_get(b, i) != *((pre + i) as *u8) { return 0 } }
+            i = i + 1
+        }
+    }
+    1
+}
+
+// 1 if the cstr `s` (length `sl`) ends with ".snd".
+fn pkg_snd_suffix(s: i64, sl: i64) -> i64 {
+    let lit: string = ".snd"
+    if sl < 4 { return 0 }
+    unsafe {
+        if *((s + sl - 4) as *u8) != 46 { return 0 }
+        if *((s + sl - 3) as *u8) != 115 { return 0 }
+        if *((s + sl - 2) as *u8) != 110 { return 0 }
+        if *((s + sl - 1) as *u8) != 100 { return 0 }
+    }
+    1
+}
+
+// Writes `s` (a cstr, length `sl`) into the output cstr buffer `out` (space for `outcap`),
+// NUL-terminated. Returns 0, or -1 if it does not fit.
+fn pkg_copy_cstr_out(s: i64, sl: i64, out: i64, outcap: i64) -> i64 {
+    if sl + 1 > outcap { return 0 - 1 }
+    let mut i = 0
+    unsafe {
+        for i < sl { *((out + i) as *u8) = *((s + i) as *u8); i = i + 1 }
+        *((out + sl) as *u8) = 0
+    }
+    0
+}
+
+// ── Parsing the ref a user typed ─────────────────────────────────────────────────────────────
+
+// Parses `spec`, a cstr like "github.com/example/strings@v1.4.2" (a leading "https://"
+// is accepted) into host, owner, repo, ref and name, each written NUL-terminated into the
+// caller's buffers (all at least 128 bytes). src (host/owner/repo joined) is built by the
+// caller. Returns 0, or -1 if the spec does not parse.
+fn pkg_parse_spec(spec: i64, host: i64, owner: i64, repo: i64, ref: i64, name: i64) -> i64 {
+    let b = pkg_bytes_of(spec)
+    let at = bytes_index_of(b, 64)
+    if at < 1 { return 0 - 1 }
+    if at >= bytes_len(b) - 1 { return 0 - 1 }
+    let mut main_start = 0
+    let https = pkg_b_startswith(b, pkg_https_lit())
+    if https == 1 {
+        main_start = 8
+    } else {
+        let pkg_http_lit = fn() -> i64 {
+            let s: string = "http://"
+            s.utf8
+        }
+        let http = pkg_b_startswith(b, pkg_http_lit())
+        if http == 1 { main_start = 7 }
+    }
+    // split b[main_start..at] into segments on '/'
+    let seg: i64[16]
+    let seglen: i64[16]
+    let mut nseg = 0
+    let mut p = main_start
+    for p < at {
+        if nseg >= 16 { return 0 - 1 }
+        seg[nseg] = p
+        let mut q = p
+        for q < at { if bytes_get(b, q) == 47 { break } q = q + 1 }
+        if q == p { return 0 - 1 }
+        seglen[nseg] = q - p
+        nseg = nseg + 1
+        p = q
+        for p < at { if bytes_get(b, p) == 47 { p = p + 1 } else { break } }
+    }
+    // exactly "host/owner/repo" (3) or "owner/repo" (2, host defaults to github.com)
+    // seg holds OFFSETS into the bytes buffer b; the copy helpers below want pointers, so
+    // every offset is turned into a pointer via bp (the buffer's data).
+    unsafe { let bp = *(b as *i64) }
+    let mut hsrc = 0
+    let mut hlen = 0
+    let mut osrc = 0
+    let mut olen = 0
+    let mut rsrc = 0
+    let mut rlen = 0
+    if nseg == 2 {
+        let pkg_github_lit = fn() -> i64 {
+            let s: string = "github.com"
+            s.utf8
+        }
+        hsrc = pkg_github_lit()
+        hlen = strlen(hsrc)
+        osrc = bp + seg[0]
+        olen = seglen[0]
+        rsrc = bp + seg[1]
+        rlen = seglen[1]
+    }
+    if nseg == 3 {
+        hsrc = bp + seg[0]
+        hlen = seglen[0]
+        osrc = bp + seg[1]
+        olen = seglen[1]
+        rsrc = bp + seg[2]
+        rlen = seglen[2]
+    }
+    if nseg != 2 && nseg != 3 { return 0 - 1 }
+    // The ref cannot be empty here: the `at >= len - 1` test above is what rejects a spec whose
+    // '@' is the last byte, so by this point there is at least one byte after it.
+    let mut refb = bytes_slice(b, at + 1, bytes_len(b))
+    if pkg_copy_cstr_out(hsrc, hlen, host, 128) != 0 { return 0 - 1 }
+    if pkg_copy_cstr_out(osrc, olen, owner, 128) != 0 { return 0 - 1 }
+    if pkg_copy_cstr_out(rsrc, rlen, repo, 128) != 0 { return 0 - 1 }
+    unsafe { if pkg_copy_cstr_out(*(refb as *i64), bytes_len(refb), ref, 128) != 0 { return 0 - 1 } }
+    // `name` is the repo basename: the same bytes into a field of the same size the copy just
+    // above accepted, so this one cannot come up short.
+    pkg_copy_cstr_out(rsrc, rlen, name, 128)
+    0
+}
+
+// The literal "https://" as a cstr, boxed so it can be returned from a helper.
+fn pkg_https_lit() -> i64 {
+    let s: string = "https://"
+    s.utf8
+}
+
+
+
+// ── Building request paths and URLs ─────────────────────────────────────────────────────────
+
+// One uppercase hex digit for a nibble (for URL percent-encoding).
+fn pkg_url_hx(v: i64) -> i64 {
+    if v < 10 { return 48 + v }
+    65 + v - 10
+}
+
+// 1 if byte `c` may appear verbatim in a URL path segment (RFC 3986 unreserved plus the
+// path separator; everything else is percent-encoded).
+fn pkg_url_safe(c:i64) -> i64 {
+    if c >= 48 && c <=57 { return 1 }
+    if c >=65 && c <=90 { return 1 }
+    if c >=97 && c <=122 { return 1 }
+    if c ==45 { return 1 }                 // -
+    if c ==46 { return 1 }                 // .
+    if c ==95 { return 1 }                 // _
+    if c ==126 { return 1 }                // ~
+    if c ==47 { return 1 }                 // /
+    0
+}
+
+// A heap cstr for the raw.githubusercontent URL of one module file:
+// "/owner/repo/sha/percent-encoded-path". Non-ASCII bytes of the path (an "año.snd"
+// really carries UTF-8) are percent-encoded so the URL is valid ASCII on the wire.
+fn pkg_url_path(owner:i64, repo:i64, sha:i64, path:i64) -> i64 {
+    let ob = pkg_bytes_of(owner)
+    let rb = pkg_bytes_of(repo)
+    let sb = pkg_bytes_of(sha)
+    let pb = pkg_bytes_of(path)
+    let out = bytes_new()
+    bytes_push(out, 47)
+    bytes_append(out, ob)
+    bytes_push(out, 47)
+    bytes_append(out, rb)
+    bytes_push(out, 47)
+    bytes_append(out, sb)
+    bytes_push(out, 47)
+    let n = bytes_len(pb)
+    let mut i = 0
+    for i < n {
+        let c = bytes_get(pb, i)
+        if pkg_url_safe(c) == 1 {
+            bytes_push(out, c)
+        } else {
+            bytes_push(out, 37)                       // '%'
+            bytes_push(out, pkg_url_hx((c >> 4) & 15))
+            bytes_push(out, pkg_url_hx(c & 15))
+        }
+        i = i + 1
+    }
+    unsafe {
+        *((*(out as *i64) + bytes_len(out)) as *u8) = 0
+        *(out as *i64)
+    }
+}
+
+// A heap cstr built by appending a literal and a cstr with no separator, e.g. the API paths
+// "/repos/" + owner + "/commits/" + ref. Callers build URLs out of literals and dynamic parts
+// without hand-counting lengths.
+fn pkg_cat2(a:i64, b:i64) -> i64 {
+    let r = bytes_new()
+    pkg_append_cstr(r, a)
+    pkg_append_cstr(r, b)
+    unsafe {
+        *((*(r as *i64) + bytes_len(r)) as *u8) = 0
+        *(r as *i64)
+    }
+}
+
+fn pkg_cat3(a:i64, b:i64, c:i64) -> i64 {
+    let r = bytes_new()
+    pkg_append_cstr(r, a)
+    pkg_append_cstr(r, b)
+    pkg_append_cstr(r, c)
+    unsafe {
+        *((*(r as *i64) + bytes_len(r)) as *u8) = 0
+        *(r as *i64)
+    }
+}
+
+fn pkg_cat4(a:i64, b:i64, c:i64, d:i64) -> i64 {
+    let r = bytes_new()
+    pkg_append_cstr(r, a)
+    pkg_append_cstr(r, b)
+    pkg_append_cstr(r, c)
+    pkg_append_cstr(r, d)
+    unsafe {
+        *((*(r as *i64) + bytes_len(r)) as *u8) = 0
+        *(r as *i64)
+    }
+}
+
+// The API request path for the commit a ref names:
+// "/repos/{owner}/{repo}/commits/{ref}".
+
+// The API request path for the recursive tree of a sha:
+// "/repos/{owner}/{repo}/git/trees/{sha}?recursive=1".
+
+// helper: "/" + repo
+fn pkg_slash_repo(repo:i64) -> i64 {
+    let s: string = "/"
+    pkg_cat2(s.utf8, repo)
+}
+
+// ── Bytes output helpers used by error messages ─────────────────────────────────────────────
+
+// Writes `n` bytes of `src` to stdout via write(1): the portable way to print a run-time
+// string (the print builtin only accepts a literal).
+fn pkg_write_out(src:i64, n:i64) {
+    unsafe { if n >0 { syscall(SYS_write, 1, src, n) } }
+}
+
+// Prints a cstr.
+fn pkg_puts(s:i64) {
+    pkg_write_out(s, strlen(s))
+}
+
+// Prints a bytes buffer.
+fn pkg_puts_bytes(b: Bytes) {
+    unsafe { pkg_write_out(*(b as *i64), bytes_len(b)) }
+}
+
+// ── The single network call ──────────────────────────────────────────────────────────────────
+
+// Fetches `path` (a cstr request target, e.g. "/repos/...") over HTTPS from `host` with server
+// name `sni`, writing the RAW response (headers+body) into `out` (up to `cap` bytes). Returns
+// the byte count placed in `out`, or a negative value on transport/response failure.
+//
+// When the recorded-response seam is armed (pkg_rec_n > 0), this serves the table instead of
+// touching any socket: same shape, same callers, no network. The tests live entirely there;
+// the live path is proven by the loopback TLS test. The empty-body case is impossible here
+// (every recorded and live response has a status line), so 0 means the peer sent zero bytes,
+// an error.
+fn pkg_raw_get(host:i64, port:i64, sni:i64, snilen:i64, path:i64,
+               out:i64, cap:i64, roots: DerList, nroots:i64, now14:i64) -> i64 {
+    if pkg_rec_n >0 {
+        pkg_rec_calls = pkg_rec_calls + 1
+        // recorded seam: serve the first entry whose recorded target equals `path`.
+        let mut i = 0
+        for i < pkg_rec_n && i < 16 {
+            if streq(pkg_rec_path[i], path) == 1 {
+                let r = pkg_rec_resp[i]
+                let rl = strlen(r)
+                if rl > cap { return 0 - 3 }
+                let mut j = 0
+                unsafe { for j < rl { *((out + j) as *u8) = *((r + j) as *u8); j = j + 1 } }
+                return rl
+            }
+            i = i + 1
+        }
+        // No recorded response for this exact target: the caller asked for something the fixture
+        // does not know, which is a programming error in the test, not a real 404.
+        return 0 - 2
+    }
+    // live path: build a GET with a User-Agent (GitHub refuses requests without one),
+    // connect (resolving the host first iff the caller wants it), handshake, and read the
+    // whole response until the server closes.
+    let ua_name: string = "User-Agent"
+    let ua_val: string = "sond-get"
+    let m: string = "GET"
+    let nobody: string = ""
+    // The module keeps its strings as NUL-terminated addresses; the TLS layer takes typed byte
+    // views, so the views are made here, at the one place the two meet.
+    unsafe {
+        let hostv: u8[] = ptr_from_int(host, strlen(host))
+        let pathv: u8[] = ptr_from_int(path, strlen(path))
+        let sniv: u8[] = ptr_from_int(sni, snilen)
+        let nowv: u8[] = ptr_from_int(now14, 14)
+        let outv: u8[] = ptr_from_int(out, cap)
+    }
+    let req: u8[] = heap_alloc(4096)
+    let mut o = tls_req_start(req, tls_text(m), pathv, sniv)
+    o = tls_req_header(req, o, tls_text(ua_name), tls_text(ua_val))
+    o = tls_req_end(req, o, tls_text(nobody), 0)
+    if o <= 0 { return 0 - 1 }
+    let alpn: string = "http/1.1"
+    let fd = sock(AF_INET, SOCK_STREAM, 0)
+    if fd < 0 { return 0 - 1 }
+    let sa: i64[2]
+    let mut ip = 0
+    if pkg_resolve_dns == 1 {
+        ip = dns_resolve_bytes(hostv)
+        if ip < 0 { close_fd(fd); return 0 - 1 }
+    } else {
+        ip = tls_ipv4(hostv)
+    }
+    sockaddr_in_build(sa, ip, port)
+    if connect_sock(fd, sa, 16) < 0 { close_fd(fd); return 0 - 1 }
+    let sess = tls_connect_fd(fd_from_int(fd), sniv, snilen, tls_text(alpn), 8, roots, nroots, nowv)
+    if tls_sess_ok(sess) == 0 { return 0 - 1 }            // handshake or chain failure; fd already closed
+    if tls_write(sess, req, o) < 0 { tls_close(sess); return 0 - 1 }
+    let mut olen = 0
+    let mut reads = 0
+    for reads < 2048 {
+        if olen < 0 || olen > cap || cap > outv.len { break }
+        let part: u8[] = outv[olen:cap]
+        let n = tls_read(sess, part, cap - olen)
+        if n <= 0 { break }
+        olen = olen + n
+        if olen >= cap { tls_close(sess); return 0 - 3 }
+        reads = reads + 1
+    }
+    tls_close(sess)
+    if olen <= 0 { return 0 - 1 }
+    olen
+}
+
+// ── Endpoint configuration and one-time credential load ──────────────────────────────────────
+
+fn pkg_api_host_resolve() -> i64 {
+    if pkg_api_host != 0 { return pkg_api_host }
+    let s: string = "api.github.com"
+    s.utf8
+}
+
+
+// Loads the built-in trust store and the current clock once, unless a test already supplied
+// its own roots and/or a fixed date. Returns 0.
+fn pkg_ensure_creds() {
+    if pkg_nroots == 0 {
+        let store = x509_list_new()
+        pkg_nroots = x509_load_default_roots(store)
+        pkg_roots = store
+    }
+    if pkg_now == 0 {
+        let nb, at = heap_alloc_ret_addr(16)
+        format_now14(nb)
+        pkg_now = at.addr
+    }
+}
+
+// Returns a heap cstr for the package cache root (the dir that holds one subdir per module
+// hash). $SOND_CACHE/pkg if the variable is set, else ~/.cache/sond/pkg.
+fn pkg_cache_root_resolve() -> i64 {
+    if pkg_cache_root != 0 { return pkg_cache_root }
+    let envn: string = "SOND_CACHE"
+    let sc = env_get(envn.utf8)
+    if sc != 0 {
+        let lit2: string = "/pkg"
+        pkg_cache_root = pkg_cat2(sc, lit2.utf8)
+        return pkg_cache_root
+    }
+    let homen: string = "HOME"
+    let hd = env_get(homen.utf8)
+    if hd != 0 {
+        let lit1: string = "/.cache/sond/pkg"
+        pkg_cache_root = pkg_cat2(hd, lit1.utf8)
+        return pkg_cache_root
+    }
+    let fb: string = "/tmp/sond-pkg-cache"
+    pkg_cache_root = fb.utf8
+    pkg_cache_root
+}
+
+// Returns a heap cstr for the deps file path: the caller's override, or "deps.snd".
+fn pkg_deps_path_resolve() -> i64 {
+    if pkg_deps_path != 0 { return pkg_deps_path }
+    let d: string = "deps.snd"
+    d.utf8
+}
+
+// A heap cstr for a cache path: root + "/" + name (name may itself contain '/', e.g. a
+// module-relative path).
+fn pkg_join2(root:i64, name:i64) -> i64 {
+    let s: string = "/"
+    pkg_cat3(root, s.utf8, name)
+}
+
+// ── HTTP response reading ────────────────────────────────────────────────────────────────────
+
+// The HTTP status code of the raw response in `out` (length `olen`).
+fn pkg_status(out:i64, olen:i64) -> i64 {
+    unsafe { let ov: u8[] = ptr_from_int(out, olen) }
+    http_status(ov, olen)
+}
+
+// The body pointer and length (via `lp`) of the raw response; 0 if the headers never ended.
+fn pkg_body(out:i64, olen:i64, lp:i64) -> i64 {
+    unsafe {
+        let ov: u8[] = ptr_from_int(out, olen)
+        let mut l: i64[1]
+        let off = http_body(ov, olen, l)
+        if off == 0 { return 0 }
+        *(lp as *u32) = l[0]
+    }
+    out + off
+}
+
+// ── Ref resolution ───────────────────────────────────────────────────────────────────────────
+
+// Resolves `ref` to the SHA of the commit it names via the GitHub API and writes the 40 hex
+// digits (plus NUL) into `sha_out`. Returns 0; -1 transport or bad response; -2 repo not found;
+// -3 ref not found; -6 unexpected HTTP status. On a 404 it checks whether the repo itself
+// exists, so the error names the one that is actually missing.
+fn pkg_resolve_sha(owner:i64, repo:i64, ref:i64, sha_out:i64) -> i64 {
+    pkg_ensure_creds()
+    let pkg_commit_path = fn(owner:i64, repo:i64, ref:i64) -> i64 {
+        let a: string = "/repos/"
+        let b: string = "/commits/"
+        let base = pkg_slash_repo(repo)
+        let h1 = pkg_cat3(a.utf8, owner, base)
+        let h2 = pkg_cat2(h1, b.utf8)
+        pkg_cat2(h2, ref)
+    }
+    let path = pkg_commit_path(owner, repo, ref)
+    let out = pkg_alloc(1 << 22)
+    let host = pkg_api_host_resolve()
+    let olen = pkg_raw_get(host, pkg_api_port, host, strlen(host), path, out, 1 << 22,
+        pkg_roots, pkg_nroots, pkg_now)
+    if olen < 0 { return 0 - 1 }
+    let st = pkg_status(out, olen)
+    if st == 200 {
+        let lp: i64[1]
+        let body = pkg_body(out, olen, lp)
+        if body == 0 { return 0 - 1 }
+        unsafe { let root = json_parse(ptr_from_int(body, *(lp as *u32)), *(lp as *u32)) }
+        if root <= 0 { return 0 - 1 }
+        if json_type(root) != JSON_OBJ { return 0 - 1 }
+        let pkg_sha_lit = fn() -> i64 {
+            let s: string = "sha"
+            s.utf8
+        }
+        let sv = json_get(root, pkg_sha_lit())
+        if sv <= 0 { return 0 - 1 }
+        if json_type(sv) != JSON_STR { return 0 - 1 }
+        if json_str_len(sv) != 40 { return 0 - 1 }
+        // 40 bytes and a NUL into 64: the length test above is what makes this fit.
+        pkg_copy_cstr_out(pkg_addr(json_str(sv)), 40, sha_out, 64)
+        return 0
+    }
+    if st == 404 {
+        let pkg_repo_exists = fn(owner:i64, repo:i64) -> i64 {
+            // The API request path for the repo itself (used to tell "repo missing" from "ref missing"):
+            // "/repos/{owner}/{repo}".
+            let pkg_repo_path = fn(owner:i64, repo:i64) -> i64 {
+                let a: string = "/repos/"
+                let u = pkg_slash_repo(repo)
+                pkg_cat3(a.utf8, owner, u)
+            }
+            let path = pkg_repo_path(owner, repo)
+            let out = pkg_alloc(1 << 20)
+            let host = pkg_api_host_resolve()
+            let olen = pkg_raw_get(host, pkg_api_port, host, strlen(host), path, out, 1 << 20,
+                pkg_roots, pkg_nroots, pkg_now)
+            if olen < 0 { return 0 }
+            if pkg_status(out, olen) == 200 { return 1 }
+            0
+        }
+        if pkg_repo_exists(owner, repo) != 1 { return 0 - 2 }
+        return 0 - 3
+    }
+    0 - 6
+}
+
+
+// 1 if the repo answers a GET /repos/{owner}/{repo} with 200.
+
+// ── Tree listing ──────────────────────────────────────────────────────────────────────────────
+
+// Fetches the recursive git tree for `sha` and writes one heap cstr per `.snd` blob path (a
+// module-relative path, e.g. "año.snd" or "sub/niño.snd") into the caller's `paths` array.
+// Returns the number of paths, or a negative error: -1 transport/bad response, -4 tree truncated
+// (the repo is too big for the recursive listing; a half tree must not become half a module),
+// -6 unexpected HTTP status.
+fn pkg_fetch_tree(owner:i64, repo:i64, sha:i64, paths:i64, cap:i64) -> i64 {
+    pkg_ensure_creds()
+    let pkg_tree_path = fn(owner:i64, repo:i64, sha:i64) -> i64 {
+        let a: string = "/repos/"
+        let d: string = "/git/trees/"
+        let c: string = "?recursive=1"
+        let base = pkg_slash_repo(repo)
+        let h1 = pkg_cat3(a.utf8, owner, base)
+        let h2 = pkg_cat2(h1, d.utf8)
+        let h3 = pkg_cat2(h2, sha)
+        pkg_cat2(h3, c.utf8)
+    }
+    let path = pkg_tree_path(owner, repo, sha)
+    let out = pkg_alloc(1 << 22)
+    let host = pkg_api_host_resolve()
+    let olen = pkg_raw_get(host, pkg_api_port, host, strlen(host), path, out, 1 << 22,
+        pkg_roots, pkg_nroots, pkg_now)
+    if olen < 0 { return 0 - 1 }
+    let st = pkg_status(out, olen)
+    if st != 200 { return 0 - 6 }
+    let lp: i64[1]
+    let body = pkg_body(out, olen, lp)
+    if body == 0 { return 0 - 1 }
+    unsafe { let root = json_parse(ptr_from_int(body, *(lp as *u32)), *(lp as *u32)) }
+    if root <= 0 { return 0 - 1 }
+    if json_type(root) != JSON_OBJ { return 0 - 1 }
+    let pkg_truncated_lit = fn() -> i64 { let s: string = "truncated"; s.utf8 }
+    let tr = json_get(root, pkg_truncated_lit())
+    if tr > 0 {
+        if json_type(tr) == JSON_BOOL && json_bool(tr) == 1 {
+            let m: string = "sond get: the git tree is truncated (recursive listing did not fit); the module is too big to fetch reliably\n"
+            pkg_puts(m.utf8)
+            return 0 - 4
+        }
+    }
+    let pkg_tree_lit = fn() -> i64 { let s: string = "tree"; s.utf8 }
+    let tv = json_get(root, pkg_tree_lit())
+    if tv <= 0 { return 0 - 1 }
+    if json_type(tv) != JSON_ARR { return 0 - 1 }
+    let tn = json_arr_len(tv)
+    let mut c = 0
+    let mut i = 0
+    for i < tn {
+        let e = json_arr_get(tv, i)
+        if json_type(e) != JSON_OBJ { i = i + 1; continue }
+        let pkg_type_lit = fn() -> i64 { let s: string = "type"; s.utf8 }
+        let ty = json_get(e, pkg_type_lit())
+        if ty <= 0 { i = i + 1; continue }
+        if json_type(ty) != JSON_STR { i = i + 1; continue }
+        let blob: string = "blob"
+        if streq(pkg_addr(json_str(ty)), blob.utf8) != 1 { i = i + 1; continue }
+        let pkg_path_lit = fn() -> i64 { let s: string = "path"; s.utf8 }
+        let pv = json_get(e, pkg_path_lit())
+        if pv <= 0 { i = i + 1; continue }
+        if json_type(pv) != JSON_STR { i = i + 1; continue }
+        if pkg_snd_suffix(pkg_addr(json_str(pv)), json_str_len(pv)) == 1 {
+            if c >= cap { return 0 - 6 }
+            unsafe { *((paths + c * 8) as *i64) = pkg_addr(json_str(pv)) }
+            c = c + 1
+        }
+        i = i + 1
+    }
+    c
+}
+
+
+// ── Fetching the files and hashing the module ────────────────────────────────────────────────
+
+// Fetches the file at each of the `n` tree paths (cstrs in `paths`) and prepares the module
+// records `[path, data, len]` in `recs` (n entries), then canonical-hashes the whole module.
+// Returns a heap cstr of the 64-hex content hash, or 0 on any failure (a message was printed).
+fn pkg_fetch_and_hash(owner:i64, repo:i64, sha:i64, paths:i64, n:i64, recs:i64) -> i64 {
+    pkg_ensure_creds()
+    let pkg_raw_host_resolve = fn() -> i64 {
+        if pkg_raw_host != 0 { return pkg_raw_host }
+        let s: string = "raw.githubusercontent.com"
+        s.utf8
+    }
+    let host = pkg_raw_host_resolve()
+    let mut i = 0
+    for i < n {
+        unsafe { let p = *((paths + i * 8) as *i64) }
+        let url = pkg_url_path(owner, repo, sha, p)
+        let out = pkg_alloc(1 << 24)
+        let olen = pkg_raw_get(host, pkg_raw_port, host, strlen(host), url, out, 1 << 24,
+            pkg_roots, pkg_nroots, pkg_now)
+        if olen < 0 {
+            let m: string = "sond get: cannot fetch "
+            pkg_puts(m.utf8)
+            pkg_puts(p)
+            let m2: string = " (transport)\n"
+            pkg_puts(m2.utf8)
+            return 0
+        }
+        let st = pkg_status(out, olen)
+        if st != 200 {
+            let m: string = "sond get: cannot fetch "
+            pkg_puts(m.utf8)
+            pkg_puts(p)
+            let m2: string = ": HTTP "
+            pkg_puts(m2.utf8)
+            print_int(st)
+            let m3: string = "\n"
+            pkg_puts(m3.utf8)
+            return 0
+        }
+        let lp: i64[1]
+        let body = pkg_body(out, olen, lp)
+        if body == 0 { return 0 }
+        unsafe {
+            let blen = *(lp as *u32)
+            let data = pkg_alloc(blen + 8)
+            let mut k = 0
+            for k < blen { *((data + k) as *u8) = *((body + k) as *u8); k = k + 1 }
+            let rec = pkg_alloc(24)
+            *(rec as *i64) = p
+            *((rec + 8) as *i64) = data
+            *((rec + 16) as *i64) = blen
+            *((recs + i * 8) as *i64) = rec
+        }
+        i = i + 1
+    }
+    unsafe { pkg_canon_hash(ptr_from_int(recs, n), n) }
+}
+
+// ── Filesystem helpers for the cache ────────────────────────────────────────────────────────
+
+fn pkg_dot_lit() -> i64 { let s: string = "."; s.utf8 }
+fn pkg_dotdot_lit() -> i64 { let s: string = ".."; s.utf8 }
+fn pkg_slash_lit() -> i64 { let s: string = "/"; s.utf8 }
+
+// 1 if `path` is an existing directory.
+fn pkg_dir_exists(path:i64) -> i64 {
+    let fd = pkg_open(path, O_RDONLY | O_DIRECTORY, 0)
+    if fd < 0 { return 0 }
+    // The error is behind us: the descriptor is owned from here and settled immediately.
+    let f: File = fd
+    close_fd(f)
+    1
+}
+
+// Removes a file, or a directory tree, at `path` (a cstr). Returns 0.
+fn pkg_rmtree(path:i64) {
+    let fd = pkg_open(path, O_RDONLY | O_DIRECTORY, 0)
+    if fd < 0 {
+        unsafe { syscall(SYS_unlink, path) }
+        return
+    }
+    // The error is behind us: the directory is owned from here, one close_fd on every path.
+    let f: File = fd
+    let buf = pkg_alloc(8192)
+    for {
+        unsafe { let r = syscall(SYS_getdents64, f, buf, 8192) }
+        if r <= 0 { break }
+        let mut off = 0
+        for off < r {
+            unsafe {
+                let reclen = *((buf + off + 16) as *u16)
+                if reclen <= 0 { break }
+                let dt = *((buf + off + 18) as *u8)
+            }
+            let namep = buf + off + 19
+            if streq(namep, pkg_dot_lit()) != 1 && streq(namep, pkg_dotdot_lit()) != 1 {
+                let child = pkg_join2(path, namep)
+                unsafe { if dt == 4 { pkg_rmtree(child) } else { syscall(SYS_unlink, child) } }
+            }
+            off = off + reclen
+        }
+    }
+    close_fd(f)
+    unsafe { syscall(SYS_rmdir, path) }
+}
+
+// Creates any missing parent directories of the file path `file` (a cstr), so a cache file can
+// be written into a not-yet-existing subdir. Existing dirs (EEXIST) are fine.
+fn pkg_mkdir_parents(file:i64) {
+    let b = pkg_bytes_of(file)
+    let n = bytes_len(b)
+    let mut i = 0
+    for i < n {
+        if bytes_get(b, i) == 47 {
+            if i > 0 {
+                let p = pkg_bytes_cstr(bytes_slice(b, 0, i))
+                unsafe { let r = syscall(SYS_mkdir, p, PKG_DIR_MODE) }
+                if r != 0 && r != 0 - 17 {
+                    // a real mkdir error other than EEXIST: nothing sensible to do but continue;
+                    // the file write that follows will fail and the temp dir gets cleaned up.
+                }
+            }
+        }
+        i = i + 1
+    }
+}
+
+// Writes the module held in `recs` (n records of [path_cstr, data, len]) into the cache under
+// `<root>/<hash>` ATOMICALLY: every file goes first to a fresh `.get-<hash>` sibling dir and
+// the dir is renamed to its final hash name only when all bytes are on disk. A cache dir that
+// already wears the hash is left untouched. Returns 1, or 0 on any failure (the temp dir is
+// removed, so no half module survives under any name).
+fn pkg_write_cache(hash:i64, recs:i64, n:i64) -> i64 {
+    if n <= 0 { return 0 }
+    let root = pkg_cache_root_resolve()
+    let fin = pkg_join2(root, hash)
+    if pkg_dir_exists(fin) == 1 { return 1 }
+    let tmp = pkg_cat4(root, pkg_slash_lit(), pkg_getdash_lit(), hash)
+    pkg_rmtree(tmp)
+    pkg_mkdir_parents(tmp)
+    unsafe { syscall(SYS_mkdir, tmp, PKG_DIR_MODE) }
+    let mut i = 0
+    for i < n {
+        unsafe {
+            let r = *((recs + i * 8) as *i64)
+            let rel = *(r as *i64)
+            let data = *((r + 8) as *i64)
+            let clen = *((r + 16) as *i64)
+            let f = pkg_join2(tmp, rel)
+            pkg_mkdir_parents(f)
+            let fd = pkg_open(f, O_WRONLY | O_CREAT | O_TRUNC, PKG_FILE_MODE)
+            if fd < 0 { pkg_rmtree(tmp); return 0 }
+            // The error is behind us: the file is owned from here and settled in this turn.
+            let out: File = fd
+            if write_buf(out, ptr_from_int(data, clen), clen) < 0 {
+                close_fd(out)
+                pkg_rmtree(tmp)
+                return 0
+            }
+        }
+        close_fd(out)
+        i = i + 1
+    }
+    unsafe { let rr = syscall(SYS_rename, tmp, fin) }
+    if rr != 0 { pkg_rmtree(tmp); return 0 }
+    1
+}
+
+fn pkg_getdash_lit() -> i64 { let s: string = ".get-"; s.utf8 }
+
+// ── deps.snd parsing and rewriting ───────────────────────────────────────────────────────────
+
+// The offset just past the newline at/after `start` in bytes buffer `b` (written to `le_out`),
+// returning the next line start, or -1 when there is no more.
+fn pkg_line_end(b: Bytes, start:i64, le_out:i64) -> i64 {
+    let n = bytes_len(b)
+    let mut e = start
+    for e < n { if bytes_get(b, e) == 10 { break } e = e + 1 }
+    unsafe { *(le_out as *i64) = e }
+    if e >= n { return 0 - 1 }
+    e + 1
+}
+
+// Writes the offset and length of the k-th space-separated field of the bytes line `b[ls,le)`
+// into `o`/`l`. Returns 1, or 0 if the field does not exist.
+fn pkg_field(b: Bytes, ls:i64, le:i64, k:i64, o:i64, l:i64) -> i64 {
+    let mut p = ls
+    let mut t = 0
+    for t <= k {
+        for p < le { if bytes_get(b, p) == 32 { p = p + 1 } else { break } }
+        let ts = p
+        for p < le { if bytes_get(b, p) == 32 { break } p = p + 1 }
+        if t == k {
+            if p == ts { return 0 }
+            unsafe {
+                *(o as *i64) = ts
+                *(l as *i64) = p - ts
+            }
+            return 1
+        }
+        if p == ts { return 0 }
+        t = t + 1
+    }
+    1
+}
+
+// A heap cstr copy of the bytes range b[o, o+l).
+fn pkg_field_cstr(b: Bytes, o:i64, l:i64) -> i64 {
+    let out = pkg_alloc(l + 1)
+    let mut i = 0
+    unsafe {
+        for i < l { *((out + i) as *u8) = bytes_get(b, o + i); i = i + 1 }
+        *((out + l) as *u8) = 0
+    }
+    out
+}
+
+// 1 if the bytes line b[ls,le2) is a "use <name> = sond:sha256:<hash>" line; writes the
+// name and hash byte ranges into (no2,nl) and (ho,hl). The hash is returned WITHOUT its
+// "sond:sha256:" prefix (the cache is named by the bare hash).
+fn pkg_parse_use(b: Bytes, ls:i64, le2:i64, no2:i64, nl:i64, ho:i64, hl:i64) -> i64 {
+    let fo: i64[1]
+    let fl: i64[1]
+    if pkg_field(b, ls, le2, 0, fo, fl) == 0 { return 0 }
+    if fl[0] != 3 { return 0 }
+    if bytes_get(b, fo[0]) != 117 { return 0 }
+    if bytes_get(b, fo[0] + 1) != 115 { return 0 }
+    if bytes_get(b, fo[0] + 2) != 101 { return 0 }
+    let mut p = fo[0] + 3
+    for p < le2 { let c = bytes_get(b, p); if c == 32 { p = p + 1 } else { break } }
+    let ns = p
+    for p < le2 { let c = bytes_get(b, p); if c == 32 || c == 61 { break } p = p + 1 }
+    if p == ns { return 0 }
+    unsafe {
+        *(no2 as *i64) = ns
+        *(nl as *i64) = p - ns
+    }
+    for p < le2 { let c = bytes_get(b, p); if c == 32 { p = p + 1 } else { break } }
+    if p >= le2 { return 0 }
+    if bytes_get(b, p) != 61 { return 0 }
+    p = p + 1
+    for p < le2 { let c = bytes_get(b, p); if c == 32 { p = p + 1 } else { break } }
+    // expect the "sond:sha256:" scheme prefix (12 bytes)
+    if p + 12 > le2 { return 0 }
+    if bytes_get(b, p + 0) != 115 { return 0 }
+    if bytes_get(b, p + 1) != 111 { return 0 }
+    if bytes_get(b, p + 2) != 110 { return 0 }
+    if bytes_get(b, p + 3) != 100 { return 0 }
+    if bytes_get(b, p + 4) != 58 { return 0 }
+    if bytes_get(b, p + 5) != 115 { return 0 }
+    if bytes_get(b, p + 6) != 104 { return 0 }
+    if bytes_get(b, p + 7) != 97 { return 0 }
+    if bytes_get(b, p + 8) != 50 { return 0 }
+    if bytes_get(b, p + 9) != 53 { return 0 }
+    if bytes_get(b, p + 10) != 54 { return 0 }
+    if bytes_get(b, p + 11) != 58 { return 0 }
+    let hs = p + 12
+    let mut hp = hs
+    for hp < le2 { let c = bytes_get(b, hp); if c == 32 { break } hp = hp + 1 }
+    if hp == hs { return 0 }
+    unsafe {
+        *(ho as *i64) = hs
+        *(hl as *i64) = hp - hs
+    }
+    1
+}
+
+// 1 if the bytes b[p, le2) start with the cstr `lit`.
+fn pkg_b_at(b: Bytes, p:i64, le2:i64, lit:i64) -> i64 {
+    let n = strlen(lit)
+    if p + n > le2 { return 0 }
+    let mut i = 0
+    for i < n {
+        unsafe { if bytes_get(b, p + i) != *((lit + i) as *u8) { return 0 } }
+        i = i + 1
+    }
+    1
+}
+
+// 1 if the `use` line b[.., le2) pins a contract after its content hash, as in
+// "use <name> = sond:sha256:<hash> contract sond:sha256:<contract>"; writes the bare contract
+// hash's byte range into (co,cl). `he` is where the content hash ends (pkg_parse_use's ho + hl).
+fn pkg_use_contract(b: Bytes, he:i64, le2:i64, co:i64, cl:i64) -> i64 {
+    let mut p = he
+    for p < le2 { if bytes_get(b, p) == 32 { p = p + 1 } else { break } }
+    let kw: string = "contract"
+    if pkg_b_at(b, p, le2, kw.utf8) == 0 { return 0 }
+    p = p + 8
+    if p >= le2 { return 0 }
+    if bytes_get(b, p) != 32 { return 0 }
+    for p < le2 { if bytes_get(b, p) == 32 { p = p + 1 } else { break } }
+    let sch: string = "sond:sha256:"
+    if pkg_b_at(b, p, le2, sch.utf8) == 0 { return 0 }
+    let cs = p + 12
+    let mut cp = cs
+    for cp < le2 { if bytes_get(b, cp) == 32 { break } cp = cp + 1 }
+    if cp == cs { return 0 }
+    unsafe {
+        *(co as *i64) = cs
+        *(cl as *i64) = cp - cs
+    }
+    1
+}
+
+// 1 if b[ls,le2) is a "from <value>" line; writes the value byte range (quotes around it, if
+// any, stripped) into (vo,vl).
+fn pkg_line_is_from(b: Bytes, ls:i64, le2:i64, vo:i64, vl:i64) -> i64 {
+    let fo: i64[1]
+    let fl: i64[1]
+    if pkg_field(b, ls, le2, 0, fo, fl) == 0 { return 0 }
+    if fl[0] != 4 { return 0 }
+    if bytes_get(b, fo[0]) != 102 { return 0 }
+    if bytes_get(b, fo[0] + 1) != 114 { return 0 }
+    if bytes_get(b, fo[0] + 2) != 111 { return 0 }
+    if bytes_get(b, fo[0] + 3) != 109 { return 0 }
+    let mut p = fo[0] + 4
+    for p < le2 { let c = bytes_get(b, p); if c == 32 { p = p + 1 } else { break } }
+    let mut vs = p
+    let mut ve = le2
+    for ve > vs { if bytes_get(b, ve - 1) == 32 { ve = ve - 1 } else { break } }
+    if ve <= vs { return 0 }
+    if bytes_get(b, vs) == 34 && bytes_get(b, ve - 1) == 34 {
+        vs = vs + 1
+        ve = ve - 1
+    }
+    if ve <= vs { return 0 }
+    unsafe {
+        *(vo as *i64) = vs
+        *(vl as *i64) = ve - vs
+    }
+    1
+}
+
+// 1 if b[ls,le2) is a "grants ..." line.
+fn pkg_line_is_grants(b: Bytes, ls:i64, le2:i64) -> i64 {
+    let fo: i64[1]
+    let fl: i64[1]
+    if pkg_field(b, ls, le2, 0, fo, fl) == 0 { return 0 }
+    if fl[0] != 6 { return 0 }
+    if bytes_get(b, fo[0]) != 103 { return 0 }
+    if bytes_get(b, fo[0] + 1) != 114 { return 0 }
+    if bytes_get(b, fo[0] + 2) != 97 { return 0 }
+    if bytes_get(b, fo[0] + 3) != 110 { return 0 }
+    if bytes_get(b, fo[0] + 4) != 116 { return 0 }
+    if bytes_get(b, fo[0] + 5) != 115 { return 0 }
+    1
+}
+
+// If the deps bytes buffer `b` has a "use <name> = sond:sha256:<hash>" block whose `from`
+// line names `src` (the source URL, before the "@<commit>"), writes that block's commit sha
+// and content hash (heap cstrs) into `sha_out`/`hash_out`, and its pinned contract hash (a heap
+// cstr, or 0 when it pins none) into `con_out`, and returns 1; else 0.
+fn pkg_deps_find(b: Bytes, src:i64, sha_out:i64, hash_out:i64, con_out:i64) -> i64 {
+    let n = bytes_len(b)
+    let mut start = 0
+    for start < n {
+        let le_out: i64[1]
+        let nxt = pkg_line_end(b, start, le_out)
+        let le = le_out[0]
+        let mut le2 = le
+        if le2 > start { if bytes_get(b, le2 - 1) == 13 { le2 = le2 - 1 } }
+        let no2: i64[1]
+        let nl: i64[1]
+        let ho: i64[1]
+        let hl: i64[1]
+        if pkg_parse_use(b, start, le2, no2, nl, ho, hl) == 1 {
+            // walk the contiguous continuation lines looking for the `from`
+            let mut sub = nxt
+            for sub != -1 {
+                let sle_out: i64[1]
+                let snxt = pkg_line_end(b, sub, sle_out)
+                let sle = sle_out[0]
+                let mut sle2 = sle
+                if sle2 > sub { if bytes_get(b, sle2 - 1) == 13 { sle2 = sle2 - 1 } }
+                let vo: i64[1]
+                let vl: i64[1]
+                if pkg_line_is_from(b, sub, sle2, vo, vl) == 1 {
+                    let fv = pkg_field_cstr(b, vo[0], vl[0])
+                    let fbb = pkg_bytes_of(fv)
+                    let at = bytes_index_of(fbb, 64)
+                    if at > 0 && at + 1 < bytes_len(fbb) {
+                        let spre = bytes_slice(fbb, 0, at)
+                        let spc = pkg_bytes_cstr(spre)
+                        if streq(spc, src) == 1 {
+                            let shp = bytes_slice(fbb, at + 1, bytes_len(fbb))
+                            unsafe {
+                                *(sha_out as *i64) = pkg_bytes_cstr(shp)
+                                *(hash_out as *i64) = pkg_field_cstr(b, ho[0], hl[0])
+                            }
+                            let co: i64[1]
+                            let cl: i64[1]
+                            if pkg_use_contract(b, ho[0] + hl[0], le2, co, cl) == 1 {
+                                unsafe { *(con_out as *i64) = pkg_field_cstr(b, co[0], cl[0]) }
+                            } else {
+                                unsafe { *(con_out as *i64) = 0 }
+                            }
+                            return 1
+                        }
+                    }
+                    break
+                }
+                if pkg_line_is_grants(b, sub, sle2) == 1 { sub = snxt; continue }
+                break
+            }
+        }
+        if nxt < 0 { break }
+        start = nxt
+    }
+    0
+}
+
+// Rewrites the old deps bytes buffer `old` into the new buffer `nb`: every line is kept
+// verbatim except the whole block of a `use` whose `from` names `src`, which is dropped (it
+// is replaced by the caller's new block). Comments and other entries around it survive intact.
+// Lines are re-emitted each ending with a newline.
+fn pkg_deps_rewrite(old: Bytes, src:i64, nb: *Bytes) {
+    let n = bytes_len(old)
+    let mut start = 0
+    for start < n {
+        let le_out: i64[1]
+        let nxt = pkg_line_end(old, start, le_out)
+        let le = le_out[0]
+        let mut le2 = le
+        if le2 > start { if bytes_get(old, le2 - 1) == 13 { le2 = le2 - 1 } }
+        let no2: i64[1]
+        let nl: i64[1]
+        let ho: i64[1]
+        let hl: i64[1]
+        if pkg_parse_use(old, start, le2, no2, nl, ho, hl) == 1 {
+            // find the block extent and whether it belongs to `src`
+            let mut sub = nxt
+            let mut drop = 0
+            for sub != -1 {
+                let sle_out: i64[1]
+                let snxt = pkg_line_end(old, sub, sle_out)
+                let sle = sle_out[0]
+                let mut sle2 = sle
+                if sle2 > sub { if bytes_get(old, sle2 - 1) == 13 { sle2 = sle2 - 1 } }
+                let vo: i64[1]
+                let vl: i64[1]
+                if pkg_line_is_from(old, sub, sle2, vo, vl) == 1 {
+                    if drop == 0 {
+                        let fv = pkg_field_cstr(old, vo[0], vl[0])
+                        let fbb = pkg_bytes_of(fv)
+                        let at = bytes_index_of(fbb, 64)
+                        if at > 0 {
+                            let spre = bytes_slice(fbb, 0, at)
+                            let spc = pkg_bytes_cstr(spre)
+                            if streq(spc, src) == 1 { drop = 1 }
+                        }
+                    }
+                    sub = snxt
+                    continue
+                }
+                if pkg_line_is_grants(old, sub, sle2) == 1 { sub = snxt; continue }
+                break
+            }
+            if drop == 1 {
+                if sub == -1 { break }
+                start = sub
+                continue
+            }
+        }
+        let mut k = start
+        for k < le { bytes_push(nb, bytes_get(old, k)); k = k + 1 }
+        bytes_push(nb, 10)
+        if nxt < 0 { break }
+        start = nxt
+    }
+}
+
+// Writes deps.snd so it pins (src, sha, hash, name) as a `use` block, with `contract` (a cstr
+// contract hash, or 0 for none) after the content hash: any previous block for `src` is
+// replaced, otherwise the block is appended. The file is written to a temp name and renamed
+// over the real one, so an interrupted write never leaves deps.snd half-edited. Returns 1, or 0.
+fn pkg_deps_write(src:i64, sha:i64, hash:i64, contract:i64, name:i64) -> i64 {
+    let dp = pkg_deps_path_resolve()
+    let old = pkg_alloc(1 << 20)
+    unsafe { let olen = read_file(ptr_from_int(dp, 4096), ptr_from_int(old, 1 << 20), 1 << 20) }
+    let nb = bytes_new()
+    if olen > 0 {
+        unsafe { let ob = bytes_from_raw(ptr_from_int(old, olen)) }
+        pkg_deps_rewrite(ob, src, nb)
+    } else {
+        if olen == 0 - EFBIG {
+            let m: string = "sond get: deps.snd is too big to rewrite\n"
+            pkg_puts(m.utf8)
+            return 0
+        }
+    }
+    let u: string = "use "
+    bytes_append_str(nb, u)
+    pkg_append_cstr(nb, name)
+    let eq: string = " = sond:sha256:"
+    bytes_append_str(nb, eq)
+    pkg_append_cstr(nb, hash)
+    if contract != 0 {
+        let ct: string = " contract sond:sha256:"
+        bytes_append_str(nb, ct)
+        pkg_append_cstr(nb, contract)
+    }
+    bytes_push(nb, 10)
+    let fr: string = "    from \""
+    bytes_append_str(nb, fr)
+    pkg_append_cstr(nb, src)
+    bytes_push(nb, 64)
+    pkg_append_cstr(nb, sha)
+    bytes_push(nb, 34)
+    bytes_push(nb, 10)
+    let gr: string = "    grants {}"
+    bytes_append_str(nb, gr)
+    bytes_push(nb, 10)
+    let pkg_tmpsuf_lit = fn() -> i64 { let s: string = ".pkgtmp"; s.utf8 }
+    let tp = pkg_cat2(dp, pkg_tmpsuf_lit())
+    unsafe {
+        syscall(SYS_unlink, tp)
+        pkg_mkdir_parents(tp)
+        let fd = pkg_open(tp, O_WRONLY | O_CREAT | O_TRUNC, PKG_FILE_MODE)
+        if fd < 0 { return 0 }
+        let out: File = fd
+        let w = write_buf(out, bytes_data(nb), bytes_len(nb))
+        close_fd(out)
+        if w < 0 { syscall(SYS_unlink, tp); return 0 }
+        if syscall(SYS_rename, tp, dp) != 0 { syscall(SYS_unlink, tp); return 0 }
+    }
+    1
+}
+
+// ── The module walker (for verify) ───────────────────────────────────────────────────────────
+
+// A relative join that keeps the root prefix empty: reljoin("", "a") is "a", reljoin("sub",
+// "niño.snd") is "sub/niño.snd". Keeps canonical paths free of a leading "/".
+fn pkg_reljoin(base:i64, name:i64) -> i64 {
+    if strlen(base) == 0 {
+        let nl = strlen(name)
+        let out = pkg_alloc(nl + 1)
+        let mut i = 0
+        unsafe {
+            for i < nl { *((out + i) as *u8) = *((name + i) as *u8); i = i + 1 }
+            *((out + nl) as *u8) = 0
+        }
+        return out
+    }
+    pkg_join2(base, name)
+}
+
+
+// Recursively walks `dir` (an absolute dir path) and appends one [relpath_cstr, data, len]
+// record per `.snd` file into `recs` (a pointer array of `cap` entries). `base` is the
+// module-relative prefix ("" for the root). `idx` is an in/out counter (a pointer).
+fn pkg_walk(dir:i64, base:i64, recs:i64, cap:i64, idx:i64) {
+    let fd = pkg_open(dir, O_RDONLY | O_DIRECTORY, 0)
+    if fd < 0 { return }
+    // The error is behind us: the directory is owned from here, one close_fd on every path.
+    let d: File = fd
+    let buf = pkg_alloc(8192)
+    for {
+        unsafe { let rcount = syscall(SYS_getdents64, d, buf, 8192) }
+        if rcount <= 0 { break }
+        let mut off = 0
+        for off < rcount {
+            unsafe {
+                let reclen = *((buf + off + 16) as *u16)
+                if reclen <= 0 { break }
+                let dt = *((buf + off + 18) as *u8)
+            }
+            let namep = buf + off + 19
+            if streq(namep, pkg_dot_lit()) != 1 && streq(namep, pkg_dotdot_lit()) != 1 {
+                if dt == 4 {
+                    let subdir = pkg_join2(dir, namep)
+                    let subbase = pkg_reljoin(base, namep)
+                    pkg_walk(subdir, subbase, recs, cap, idx)
+                } else {
+                    let nl = strlen(namep)
+                    if pkg_snd_suffix(namep, nl) == 1 {
+                        unsafe { let ci = *(idx as *i64) }
+                        if ci < cap {
+                            let fpath = pkg_join2(dir, namep)
+                            let rel = pkg_reljoin(base, namep)
+                            let data = pkg_alloc(1 << 24)
+                            unsafe {
+                                let flen = read_file(ptr_from_int(fpath, 4096), ptr_from_int(data, 1 << 24), 1 << 24)
+                                let rec = pkg_alloc(24)
+                                *(rec as *i64) = rel
+                                *((rec + 8) as *i64) = data
+                                *((rec + 16) as *i64) = flen
+                                *((recs + ci * 8) as *i64) = rec
+                                *(idx as *i64) = ci + 1
+                            }
+                        }
+                    }
+                }
+            }
+            off = off + reclen
+        }
+    }
+    close_fd(d)
+}
+
+// The canonical hash of the `.snd` files under the module dir `dir`, exactly as pkg_get wrote
+// them: every file, paths relative to `dir`, sorted byte-wise, SHA-256 over the concatenation.
+// Returns a heap 64-hex cstr, or 0 if the dir has no `.snd` files (or cannot be read).
+fn pkg_dir_hash(dir:i64) -> i64 {
+    let recs = pkg_alloc(8 * 65536)
+    let idx: i64[1]
+    idx[0] = 0
+    let pkg_empty_lit = fn() -> i64 { let s: string = ""; s.utf8 }
+    pkg_walk(dir, pkg_empty_lit(), recs, 65536, idx)
+    let count = idx[0]
+    if count == 0 { return 0 }
+    unsafe { pkg_canon_hash(ptr_from_int(recs, count), count) }
+}
+
+// ── pkg_get: the whole fetch ─────────────────────────────────────────────────────────────────
+
+// `sond get spec`: fetches the module `spec` names, caches it under its content hash and pins
+// the resolved commit in deps.snd. Returns 0 on success; a negative code otherwise (a message
+// was already printed). Codes: -1 transport/parse/bad response, -2 repo not found, -3 ref not
+// found, -4 tree truncated, -5 module content moved, -6 unexpected HTTP status, -7 cache/deps
+// write failed, -8 malformed spec, -9 the module has no .snd files.
+//
+// Running it twice is idempotent: a second get of the same ref, with the same content already
+// pinned and cached, downloads nothing and edits nothing.
+fn pkg_get(spec:i64) -> i64 {
+    pkg_ensure_creds()
+    let hostb: i64[128]
+    let ownerb: i64[128]
+    let repob: i64[128]
+    let refb: i64[128]
+    let nameb: i64[128]
+    if pkg_parse_spec(spec, hostb, ownerb, repob, refb, nameb) != 0 {
+        let m: string = "sond get: cannot parse \""
+        pkg_puts(m.utf8)
+        pkg_puts(spec)
+        let m2: string = "\": want github.com/owner/repo@ref\n"
+        pkg_puts(m2.utf8)
+        return 0 - 8
+    }
+    let hz = pkg_cat3(hostb, pkg_slash_lit(), ownerb)
+    let src = pkg_cat3(hz, pkg_slash_lit(), repob)
+    let dp = pkg_deps_path_resolve()
+    let old = pkg_alloc(1 << 20)
+    unsafe {
+        let olen = read_file(ptr_from_int(dp, 4096), ptr_from_int(old, 1 << 20), 1 << 20)
+        if olen == 0 - EFBIG {
+            let m: string = "sond get: deps.snd is too big to read\n"
+            pkg_puts(m.utf8)
+            return 0 - 7
+        }
+        let rsha = pkg_alloc(64)
+        let rhash = pkg_alloc(128)
+        let rcon = pkg_alloc(8)
+        *(rcon as *i64) = 0
+    }
+    let mut hit = 0
+    if olen > 0 {
+        unsafe { let ob = bytes_from_raw(ptr_from_int(old, olen)) }
+        if pkg_deps_find(ob, src, rsha, rhash, rcon) == 1 { hit = 1 }
+    }
+    let sha: i64[64]
+    let rr = pkg_resolve_sha(ownerb, repob, refb, sha)
+    if rr != 0 { return rr }
+    if hit == 1 {
+        unsafe {
+            let rhashp = *(rhash as *i64)
+            if streq(sha, *(rsha as *i64)) == 1 {
+                let cache_dir = pkg_join2(pkg_cache_root_resolve(), rhashp)
+                if pkg_dir_exists(cache_dir) == 1 {
+                    let m2: string = "sond get: "
+                    pkg_puts(m2.utf8)
+                    pkg_puts(src)
+                    let m3: string = " already cached ("
+                    pkg_puts(m3.utf8)
+                    pkg_puts(rhashp)
+                    let m4: string = "); no download needed\n"
+                    pkg_puts(m4.utf8)
+                    return 0
+                }
+            }
+        }
+    }
+    unsafe { let expect_hash = if hit == 1 { if streq(sha, *(rsha as *i64)) == 1 { *(rhash as *i64) } else { 0 } } else { 0 } }
+    let paths = pkg_alloc(8 * 65536)
+    let n = pkg_fetch_tree(ownerb, repob, sha, paths, 65536)
+    if n < 0 { return n }
+    if n == 0 {
+        let m: string = "sond get: the module has no .snd files; nothing to cache\n"
+        pkg_puts(m.utf8)
+        return 0 - 9
+    }
+    let recs = pkg_alloc(8 * n)
+    let hashp = pkg_fetch_and_hash(ownerb, repob, sha, paths, n, recs)
+    if hashp == 0 { return 0 - 1 }
+    if expect_hash != 0 {
+        if streq(hashp, expect_hash) != 1 {
+            let m: string = "sond get: the content behind "
+            pkg_puts(m.utf8)
+            pkg_puts(src)
+            let m2: string = " changed: fetched it and it hashes to "
+            pkg_puts(m2.utf8)
+            pkg_puts(hashp)
+            let m3: string = " but deps.snd pins "
+            pkg_puts(m3.utf8)
+            pkg_puts(expect_hash)
+            let m4: string = "; aborting and writing nothing (the module moved; re-pin it explicitly)\n"
+            pkg_puts(m4.utf8)
+            return 0 - 5
+        }
+    }
+    if pkg_write_cache(hashp, recs, n) != 1 {
+        let m: string = "sond get: could not write the package cache\n"
+        pkg_puts(m.utf8)
+        return 0 - 7
+    }
+    // The contract the replaced block pinned stays pinned: re-pointing the content is what a get
+    // does, re-pointing the contract is a decision a get does not take.
+    unsafe { let carried = if hit == 1 { *(rcon as *i64) } else { 0 } }
+    if pkg_deps_write(src, sha, hashp, carried, nameb) != 1 { return 0 - 7 }
+    let m: string = "sond get: "
+    pkg_puts(m.utf8)
+    pkg_puts(src)
+    let m2: string = " resolved to "
+    pkg_puts(m2.utf8)
+    pkg_puts(sha)
+    let m3: string = " and is cached as "
+    pkg_puts(m3.utf8)
+    pkg_puts(hashp)
+    let m4: string = "\n"
+    pkg_puts(m4.utf8)
+    0
+}
+
+// ── pkg_verify: check the cache against deps.snd, no network ─────────────────────────────────
+
+// Recomputes the canonical hash of every module `use`-lined in deps.snd from its cache dir and
+// names any whose content no longer matches the recorded hash. Returns 0 when everything
+// matches, else the number of mismatches (each got a line on stdout).
+fn pkg_verify() -> i64 {
+    let dp = pkg_deps_path_resolve()
+    let old = pkg_alloc(1 << 20)
+    unsafe {
+        let olen = read_file(ptr_from_int(dp, 4096), ptr_from_int(old, 1 << 20), 1 << 20)
+        if olen <= 0 {
+            let m: string = "sond verify: no deps.snd; nothing to verify\n"
+            pkg_puts(m.utf8)
+            return 0
+        }
+        let bob = bytes_from_raw(ptr_from_int(old, olen))
+    }
+    let mut fails = 0
+    let n = bytes_len(bob)
+    let mut start = 0
+    for start < n {
+        let le_out: i64[1]
+        let nxt = pkg_line_end(bob, start, le_out)
+        let le = le_out[0]
+        let mut le2 = le
+        if le2 > start { if bytes_get(bob, le2 - 1) == 13 { le2 = le2 - 1 } }
+        let no2: i64[1]
+        let nl: i64[1]
+        let ho: i64[1]
+        let hl: i64[1]
+        // deps block is "use <name> = sond:sha256:<hash>" plus optional from/grants lines;
+        // verify keys on the name and the bare hash.
+        if pkg_parse_use(bob, start, le2, no2, nl, ho, hl) == 1 {
+            let name = pkg_field_cstr(bob, no2[0], nl[0])
+            let hash = pkg_field_cstr(bob, ho[0], hl[0])
+            // the optional "from" of the same block, just for the message
+            let srs = 0
+            let mut sub = nxt
+            for sub != -1 {
+                let sle_out: i64[1]
+                let snxt = pkg_line_end(bob, sub, sle_out)
+                let sle = sle_out[0]
+                let mut sle2 = sle
+                if sle2 > sub { if bytes_get(bob, sle2 - 1) == 13 { sle2 = sle2 - 1 } }
+                let vo: i64[1]
+                let vl: i64[1]
+                if pkg_line_is_from(bob, sub, sle2, vo, vl) == 1 {
+                    srs = pkg_field_cstr(bob, vo[0], vl[0])
+                    break
+                }
+                if pkg_line_is_grants(bob, sub, sle2) == 1 { sub = snxt; continue }
+                break
+            }
+            let root = pkg_cache_root_resolve()
+            let mdir = pkg_join2(root, hash)
+            let got = pkg_dir_hash(mdir)
+            let mut ok = 0
+            if got != 0 {
+                if streq(got, hash) == 1 { ok = 1 }
+            }
+            if ok == 0 {
+                fails = fails + 1
+                let m: string = "sond verify: "
+                pkg_puts(m.utf8)
+                pkg_puts(name)
+                let m1: string = " ("
+                pkg_puts(m1.utf8)
+                if srs == 0 {
+                    let m0: string = "no origin"
+                    pkg_puts(m0.utf8)
+                } else {
+                    pkg_puts(srs)
+                }
+                let m2: string = ") does not match "
+                pkg_puts(m2.utf8)
+                pkg_puts(hash)
+                if got == 0 {
+                    let m4: string = ": its cache dir is missing or empty\n"
+                    pkg_puts(m4.utf8)
+                } else {
+                    let m5: string = "; its content hashes to "
+                    pkg_puts(m5.utf8)
+                    pkg_puts(got)
+                    let m6: string = "\n"
+                    pkg_puts(m6.utf8)
+                }
+            }
+        }
+        if nxt < 0 { break }
+        start = nxt
+    }
+    if fails == 0 {
+        let m: string = "sond verify: every module matches its recorded hash\n"
+        pkg_puts(m.utf8)
+    } else {
+        let m: string = "sond verify: "
+        pkg_puts(m.utf8)
+        print_int(fails)
+        let m2: string = " module(s) failed\n"
+        pkg_puts(m2.utf8)
+    }
+    fails
+}

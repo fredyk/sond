@@ -1,0 +1,295 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// lib/any/webdav/xml.snd: minimal XML builder and parser for WebDAV multistatus bodies.
+// Only the elements used by PROPFIND 207 are covered:
+//   multistatus, response, href, propstat, prop, resourcetype (collection),
+//   getcontentlength, getlastmodified, displayname, lockdiscovery, lockinfo.
+//
+// Design: values are byte buffers (`*Bytes`) and tag names text.  The DAV: namespace is
+// implicit.  Multi-result parsers write into a delimited output buffer; the
+// caller splits on NUL bytes.
+
+include "x86_64/linux/bytes.snd"
+include "any/text.snd"
+
+// ── XML tag builders ────────────────────────────────────────────────────
+
+// Append <name>value</name> to buf.  Returns buf.
+pub fn xml_element(buf: *Bytes, name: string, value: string) {
+    bytes_push(buf, 60)                           // <
+    bytes_append_cstr(buf, name)
+    bytes_push(buf, 62)                           // >
+    bytes_append_cstr(buf, value)
+    bytes_push(buf, 60)                           // <
+    bytes_push(buf, 47)                           // /
+    bytes_append_cstr(buf, name)
+    bytes_push(buf, 62)                           // >
+}
+
+// <name/> self-closing tag.
+pub fn xml_elem_self(buf: *Bytes, name: string) {
+    bytes_push(buf, 60)                           // <
+    bytes_append_cstr(buf, name)
+    bytes_push(buf, 47)                           // /
+    bytes_push(buf, 62)                           // >
+}
+
+// ── WebDAV multistatus element builders ─────────────────────────────────
+
+// A resource entry: <response><href>path</href> ...propstat...</propstat></response>
+// `has_collection` is 1 if collection, 0 if file.
+pub fn xml_propfind_response(buf: *Bytes, href_val: Bytes, displayname_val: Bytes, content_len_val: i64, has_collection: i64) {
+    let __lit0: string = "response"
+    bytes_push(buf, 60); bytes_append_cstr(buf, __lit0); bytes_push(buf, 62)
+    let __lit1: string = "href"
+    bytes_push(buf, 60); bytes_append_cstr(buf, __lit1); bytes_push(buf, 62)
+    bytes_append(buf, href_val)
+    let __lit2: string = "href"
+    bytes_push(buf, 60); bytes_push(buf, 47); bytes_append_cstr(buf, __lit2); bytes_push(buf, 62)
+    let __lit3: string = "propstat"
+    bytes_push(buf, 60); bytes_append_cstr(buf, __lit3); bytes_push(buf, 62)
+    let __lit4: string = "prop"
+    bytes_push(buf, 60); bytes_append_cstr(buf, __lit4); bytes_push(buf, 62)
+    let __lit5: string = "displayname"
+    bytes_push(buf, 60); bytes_append_cstr(buf, __lit5); bytes_push(buf, 62)
+    bytes_append(buf, displayname_val)
+    let __lit6: string = "displayname"
+    bytes_push(buf, 60); bytes_push(buf, 47); bytes_append_cstr(buf, __lit6); bytes_push(buf, 62)
+    let __lit7: string = "resourcetype"
+    bytes_push(buf, 60); bytes_append_cstr(buf, __lit7); bytes_push(buf, 62)
+    if has_collection != 0 {
+        let __lit8: string = "collection"
+        xml_elem_self(buf, __lit8)
+    } else {
+        let __lit9: string = "resourcetype"
+        xml_elem_self(buf, __lit9)
+    }
+    let __lit10: string = "resourcetype"
+    bytes_push(buf, 60); bytes_push(buf, 47); bytes_append_cstr(buf, __lit10); bytes_push(buf, 62)
+    let __lit11: string = "getcontentlength"
+    bytes_push(buf, 60); bytes_append_cstr(buf, __lit11); bytes_push(buf, 62)
+    if has_collection == 0 && content_len_val != 0 {
+        bytes_append_int(buf, content_len_val)
+    } else {
+        let __lit12: string = "0"
+        bytes_push(buf, 48)  // __lit12
+    }
+    let __lit13: string = "getcontentlength"
+    bytes_push(buf, 60); bytes_push(buf, 47); bytes_append_cstr(buf, __lit13); bytes_push(buf, 62)
+    let __lit14: string = "prop"
+    bytes_push(buf, 60); bytes_push(buf, 47); bytes_append_cstr(buf, __lit14); bytes_push(buf, 62)
+    let __lit15: string = "status"
+    bytes_push(buf, 60); bytes_append_cstr(buf, __lit15); bytes_push(buf, 62)
+    let __lit16: string = "HTTP/1.1 200 OK"
+    bytes_append_cstr(buf, __lit16)
+    let __lit17: string = "status"
+    bytes_push(buf, 60); bytes_push(buf, 47); bytes_append_cstr(buf, __lit17); bytes_push(buf, 62)
+    let __lit18: string = "propstat"
+    bytes_push(buf, 60); bytes_push(buf, 47); bytes_append_cstr(buf, __lit18); bytes_push(buf, 62)
+    let __lit19: string = "response"
+    bytes_push(buf, 60); bytes_push(buf, 47); bytes_append_cstr(buf, __lit19); bytes_push(buf, 62)
+}
+
+// The outer <multistatus xmlns="DAV:">...</multistatus> wrapper.
+pub fn xml_multistatus(buf: *Bytes, entries: Bytes) {
+    let __lit20: string = "xml version=\"1.0\" encoding=\"utf-8\""
+    bytes_push(buf, 60); bytes_push(buf, 63); bytes_append_cstr(buf, __lit20)
+    bytes_push(buf, 32); bytes_push(buf, 62); bytes_push(buf, 10)
+    let __lit21: string = "multistatus"
+    bytes_push(buf, 60); bytes_append_cstr(buf, __lit21); bytes_push(buf, 32)
+    let __lit22: string = "xmlns=\"DAV:\""
+    bytes_append_cstr(buf, __lit22)
+    bytes_push(buf, 62); bytes_push(buf, 10)
+    if bytes_len(entries) > 0 { bytes_append(buf, entries) }
+    let __lit23: string = "multistatus"
+    bytes_push(buf, 60); bytes_push(buf, 47); bytes_append_cstr(buf, __lit23); bytes_push(buf, 62)
+}
+
+// ── XML parsers ─────────────────────────────────────────────────────────
+
+// 1 when the text of `tag` sits in `buf` at `at` (the byte after it is not looked at).
+fn xml_tag_at(buf: Bytes, tag: u8[], at: i64) -> i64 {
+    let mut j = 0
+    for j < tag.len {
+        if bytes_get(buf, at + j) != tag[j] {
+            return 0
+        }
+        j = j + 1
+    }
+    1
+}
+
+// Find an opening tag <name> in buf starting at `from`.
+// Skips whitespace after the name to find '>'.
+fn xml_find_open_tag(buf: Bytes, tag_text: string, from: i64) -> i64 {
+    let tag: u8[] = text_view(tag_text)
+    let mut i = from
+    let n = bytes_len(buf)
+    for {
+        if i >= n { return -1 }
+        if bytes_get(buf, i) == 60 && xml_tag_at(buf, tag, i + 1) == 1 {  // '<' then the name
+            // Verify next byte is NOT a letter (prevents "res" matching "response")
+            let next_at = i + 1 + tag.len
+            let next_c = if next_at < n { bytes_get(buf, next_at) } else { 0 }
+            let in_name = if next_c >= 97 && next_c <= 122 { 1 } else { 0 }  // a-z
+            let in_name2 = if next_c >= 65 && next_c <= 90 { 1 } else { 0 }  // A-Z
+            let in_name3 = if next_c >= 48 && next_c <= 57 { 1 } else { 0 }  // 0-9
+            if in_name == 0 && in_name2 == 0 && in_name3 == 0 {
+                // Skip everything until we find '>' (handles attributes like xmlns="...")
+                let mut k = next_at
+                for {
+                    if k >= n { break }
+                    if bytes_get(buf, k) == 62 { return i }  // '>'
+                    k = k + 1
+                }
+            }
+        }
+        i = i + 1
+    }
+}
+
+// Find closing tag </name> starting at `from`.
+fn xml_find_close_tag(buf: Bytes, tag_text: string, from: i64) -> i64 {
+    let tag: u8[] = text_view(tag_text)
+    let mut i = from
+    let n = bytes_len(buf)
+    for {
+        if i >= n { return -1 }
+        if i + 1 < n && bytes_get(buf, i) == 60 && bytes_get(buf, i + 1) == 47 && xml_tag_at(buf, tag, i + 2) == 1 {  // '</' then the name
+            let gt_pos = i + 2 + tag.len
+            if gt_pos < n && bytes_get(buf, gt_pos) == 62 { return i }
+        }
+        i = i + 1
+    }
+}
+
+pub fn xml_get_tag_content(buf: Bytes, tag: string, from: i64) -> *Bytes {
+    let open_pos = xml_find_open_tag(buf, tag, from)
+    if open_pos == -1 { return bytes_new() }
+    // Find '>' after the tag name (skipping whitespace/attributes)
+    let mut gt_pos = open_pos + 1
+    for gt_pos < bytes_len(buf) && bytes_get(buf, gt_pos) != 62 {  // up to '>'
+        gt_pos = gt_pos + 1
+    }
+    let content_start = gt_pos + 1
+    let close_pos = xml_find_close_tag(buf, tag, content_start)
+    if close_pos == -1 { return bytes_new() }
+    if close_pos > content_start { return bytes_slice(buf, content_start, close_pos) }
+    bytes_new()
+}
+
+pub fn xml_has_tag(buf: *Bytes, tag: string, from: i64) -> i64 {
+    // Find self-closing tag <name/> starting at `from`.
+    let xml_find_selfc_tag = fn(buf: *Bytes, tag_text: string, from: i64) -> i64 {
+        let tag: u8[] = text_view(tag_text)
+        let mut i = from
+        let n = bytes_len(buf)
+        for {
+            if i >= n { return -1 }
+            if bytes_get(buf, i) == 60 && xml_tag_at(buf, tag, i + 1) == 1 {  // '<' then the name
+                let slash_pos = i + 1 + tag.len
+                let gt_pos = i + 2 + tag.len
+                if slash_pos < n && gt_pos < n && bytes_get(buf, slash_pos) == 47 && bytes_get(buf, gt_pos) == 62 { return i }
+            }
+            i = i + 1
+        }
+    }
+    let pos = xml_find_selfc_tag(buf, tag, from)
+    if pos >= 0 { 1 } else { 0 }
+}
+
+pub fn xml_extract_hrefs(out: *Bytes, base: string, buf: Bytes) -> i64 {
+    let mut count = 0
+    let mut search_from = 0
+    for {
+        let __s0_231: string = "href"
+        let href_content = xml_get_tag_content(buf, __s0_231, search_from)
+        if bytes_len(href_content) == 0 { break }
+        // Prepend base if href doesn't start with '/'
+        if bytes_get(href_content, 0) != 47 && text_view(base).len > 0 {
+            let combined = bytes_new()
+            bytes_append_cstr(combined, base)
+            bytes_append(combined, href_content)
+            bytes_append(out, combined)
+        } else {
+            bytes_append(out, href_content)
+        }
+        bytes_push(out, 0); bytes_push(out, 10)
+        count = count + 1
+        let __lit24: string = "response"
+        search_from = xml_find_open_tag(buf, __lit24, search_from + 1)
+        if search_from == -1 { break }
+    }
+    count
+}
+
+pub fn xml_count_responses(buf: Bytes) -> i64 {
+    let mut count = 0
+    let mut from = 0
+    for {
+        let __s0_261: string = "response"
+        let pos = xml_find_open_tag(buf, __s0_261, from)
+        if pos == -1 { break }
+        count = count + 1
+        from = pos + 1
+    }
+    count
+}
+
+pub fn xml_parse_response(xml: *Bytes, start_pos: i64, out: *Bytes, cf_slot: i64[1]) -> i64 {
+    let __s0_271: string = "response"
+    let resp_end = xml_find_close_tag(xml, __s0_271, start_pos)
+    if resp_end == -1 { return 0 }
+    let __s1_272: string = "href"
+    let href = xml_get_tag_content(xml, __s1_272, start_pos)
+    bytes_append(out, href); bytes_push(out, 0)
+    let __s2_275: string = "displayname"
+    let dn = xml_get_tag_content(xml, __s2_275, start_pos)
+    bytes_append(out, dn); bytes_push(out, 0)
+    let __s0_280: string = "collection"
+    let has_coll = xml_has_tag(xml, __s0_280, start_pos)
+    cf_slot[0] = has_coll  // 1 for collection, 0 for file
+    let __s3_280: string = "getcontentlength"
+    let clen_str = xml_get_tag_content(xml, __s3_280, start_pos)
+    bytes_append(out, clen_str); bytes_push(out, 0)
+    1
+}
+
+pub fn xml_build_propfind_body(name: string) -> *Bytes {
+    let body = bytes_new()
+    let __lit25: string = "xml version=\"1.0\" encoding=\"utf-8\""
+    bytes_push(body, 60); bytes_push(body, 63); bytes_append_cstr(body, __lit25)
+    bytes_push(body, 32); bytes_push(body, 62); bytes_push(body, 10)
+    let __lit26: string = "propfind"
+    bytes_push(body, 60); bytes_append_cstr(body, __lit26); bytes_push(body, 32)
+    let __lit27: string = "xmlns=\"DAV:\""
+    bytes_append_cstr(body, __lit27)
+    bytes_push(body, 62); bytes_push(body, 10)
+    let __lit28: string = "prop"
+    bytes_push(body, 60); bytes_append_cstr(body, __lit28); bytes_push(body, 62)
+    bytes_push(body, 10)
+    let __lit29: string = "    <displayname/>"
+    bytes_append_cstr(body, __lit29)
+    bytes_push(body, 10)
+    let __lit30: string = "    <resourcetype/>"
+    bytes_append_cstr(body, __lit30)
+    bytes_push(body, 10)
+    let __lit31: string = "    <getcontentlength/>"
+    bytes_append_cstr(body, __lit31)
+    bytes_push(body, 10)
+    let __lit32: string = "    <getlastmodified/>"
+    bytes_append_cstr(body, __lit32)
+    bytes_push(body, 10)
+    let __lit33: string = "    <lockdiscovery/>"
+    bytes_append_cstr(body, __lit33)
+    bytes_push(body, 10)
+    let __lit34: string = "prop"
+    bytes_push(body, 60); bytes_push(body, 47); bytes_append_cstr(body, __lit34); bytes_push(body, 62)
+    bytes_push(body, 10)
+    let __lit35: string = "propfind"
+    bytes_push(body, 60); bytes_push(body, 47); bytes_append_cstr(body, __lit35); bytes_push(body, 62)
+    body
+}
+
+

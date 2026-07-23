@@ -1,0 +1,238 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// End-to-end test of db/postgres/client.snd (and the extended protocol of params.snd) against a
+// REAL PostgreSQL 17 server in a rootless container (no sudo). The test owns the container's
+// whole life: it removes a leftover with the same name, starts `postgres:17-alpine` on
+// 127.0.0.1:55605 with database `sond_pg_test`, waits for readiness within a bounded budget, drives the
+// scenarios below over one connection, then stops the container. Every check accumulates into
+// `fails` and the single aborting assert is at the very end, AFTER the stop, so a failure can
+// never leak the container.
+//
+// Docker is reached through its rootless socket with any/cloud/docker.snd; the socket path is
+// built from the current uid (`/run/user/<uid>/docker.sock`), so there is no machine-specific
+// literal and no environment inherited from the shell.
+//
+// What the star scenario proves: a value coming from outside (here `'); DROP TABLE t; --`) is
+// stored and read back LITERALLY, and the table is still there afterwards. `$1` cannot become
+// SQL because the server parses the statement before it ever sees the value.
+
+include "any/db/postgres/client.snd"
+include "any/cloud/docker.snd"
+include "x86_64/linux/sys.snd"
+include "x86_64/linux/os.snd"
+include "x86_64/linux/testing.snd"
+
+let PG_IMAGE: string = "postgres:17-alpine"
+let PG_CONTAINER: string = "sond-pg-test"
+let PG_HOST: string = "127.0.0.1"
+let PG_PORT = 55605
+let PG_USER: string = "postgres"
+let PG_PASS: string = "sond_test_pw"
+let PG_DB: string = "sond_pg_test"
+
+let SQL_CREATE_T: string = "CREATE TABLE t (id serial PRIMARY KEY, v text)"
+let SQL_INSERT_T: string = "INSERT INTO t (v) VALUES ($1)"
+let SQL_SELECT_T: string = "SELECT v FROM t ORDER BY id"
+let SQL_SELECT_T_ONE: string = "SELECT v FROM t WHERE v = $1"
+let SQL_COUNT_T: string = "SELECT count(*) FROM t"
+let SQL_CREATE_U: string = "CREATE TABLE u (id int PRIMARY KEY, v text)"
+let SQL_INSERT_U: string = "INSERT INTO u (id, v) VALUES ($1, $2)"
+let SQL_SELECT_U: string = "SELECT v FROM u WHERE id = $1"
+let INJECTION: string = "'); DROP TABLE t; --"
+
+// How long the test waits for the container to take a login, and how often it asks. A cold
+// start runs initdb and restarts the server before it listens for real, which on a loaded host
+// has taken well over 40 s; the budget is generous but finite, so a container that never comes
+// up still fails the test instead of hanging it.
+let PG_READY_BUDGET_MS = 180000
+let PG_READY_STEP_MS = 500
+
+// The rootless Docker socket of this user: `/run/user/<uid>/docker.sock`.
+fn docker_client() -> *DockerClient {
+    let path = bytes_from_str("/run/user/")
+    bytes_append_int(path, sys_getuid())
+    bytes_append_str(path, "/docker.sock")
+    docker_connect_unix_bytes(path)
+}
+
+// Removes a leftover `sond-pg-test` (best effort), then creates and starts a fresh container. Returns
+// its id, or an empty one when the image, the creation or the start failed.
+fn docker_start(c: DockerClient) -> *Bytes {
+    docker_container_remove(c, bytes_from_str(PG_CONTAINER), 1)
+    docker_image_pull(c, "postgres", "17-alpine")
+    let spec = docker_spec_new(PG_IMAGE)
+    docker_spec_env(spec, "POSTGRES_PASSWORD=sond_test_pw")
+    docker_spec_env(spec, "POSTGRES_DB=sond_pg_test")
+    docker_spec_publish(spec, 5432, PG_PORT)
+    let created = docker_container_create(c, spec, PG_CONTAINER)
+    if docker_ok(created) == 0 { return bytes_new() }
+    let id = docker_json_string(created.body, "Id")
+    if docker_ok(docker_container_start(c, id)) == 0 { return bytes_new() }
+    id
+}
+
+// Stops and removes the test's own container.
+fn docker_stop(c: DockerClient, id: Bytes) {
+    docker_container_stop(c, id, 0)
+    docker_container_remove(c, id, 1)
+}
+
+// Asks the server on 127.0.0.1:`port` for a login every PG_READY_STEP_MS until it authenticates
+// or `budget_ms` of monotonic time has passed. A slow connect attempt counts against the budget
+// too. Returns the connection, which is not ok when the budget ran out.
+fn wait_ready_within(port: i64, budget_ms: i64) -> *PgConn {
+    let deadline = os_monotonic_ms() + budget_ms
+    let most = budget_ms / PG_READY_STEP_MS + 2
+    let mut n = 0
+    for n < most {
+        let conn = pgx_connect(PG_HOST, port, PG_USER, PG_PASS, PG_DB)
+        if pgx_ok(conn) == 1 { return conn }
+        if os_monotonic_ms() >= deadline { return conn }
+        sys_sleep_ms(PG_READY_STEP_MS)
+        n = n + 1
+    }
+    pgx_connect(PG_HOST, port, PG_USER, PG_PASS, PG_DB)
+}
+
+// Counts a failed check (printing its code) without aborting, so the caller can always stop the
+// container before the single aborting assert.
+fn note(code: i64, cond: i64, fails: i64) -> i64 {
+    if cond == 0 {
+        print("  FAILED check #")
+        print_int(code)
+        print("\n")
+        fails + 1
+    } else {
+        fails
+    }
+}
+
+// The parameters of a statement: none, one text, two texts, one NULL.
+fn p0() -> *Vec<*PgParam> { vec_new<*PgParam>() }
+
+fn p1(a: string) -> *Vec<*PgParam> {
+    let ps = vec_new<*PgParam>()
+    vec_push<*PgParam>(ps, pgp_text(bytes_from_str(a)))
+    ps
+}
+
+fn p2(a: string, b: string) -> *Vec<*PgParam> {
+    let ps = p1(a)
+    vec_push<*PgParam>(ps, pgp_text(bytes_from_str(b)))
+    ps
+}
+
+fn pnull() -> *Vec<*PgParam> {
+    let ps = vec_new<*PgParam>()
+    vec_push<*PgParam>(ps, pgp_null())
+    ps
+}
+
+fn is_text(r: PgResult, row: i64, col: i64, want: string) -> i64 {
+    bytes_eq(pgx_val(r, row, col), bytes_from_str(want))
+}
+
+test "pg params: the readiness budget outlasts a cold start on a loaded host, and is bounded" {
+    // A cold postgres:17-alpine runs initdb, restarts, and only then takes a login: on a host
+    // under I/O pressure that alone has taken over 40 s, so a budget of that size fails a correct
+    // client. The budget is generous but finite, so a container that never comes up still ends.
+    assert(PG_READY_BUDGET_MS >= 120000)
+    assert(PG_READY_BUDGET_MS <= 600000)
+}
+
+test "pg params: waiting on a port nobody serves gives up at its budget, not long after" {
+    let port = unused_loopback_port()
+    assert(port > 0)
+    let t0 = os_monotonic_ms()
+    let conn = wait_ready_within(port, 1500)
+    let elapsed = os_monotonic_ms() - t0
+    assert_eq(pgx_ok(conn), 0)
+    assert(elapsed >= 1400)
+    assert(elapsed < 10000)
+}
+
+test "pg params: real PostgreSQL 17 end to end" {
+    let dc = docker_client()
+    let id = docker_start(dc)
+    let mut fails = 0
+    if bytes_len(id) == 0 {
+        docker_container_remove(dc, bytes_from_str(PG_CONTAINER), 1)
+        print("  docker could not create and start the container\n")
+        assert(0)
+        return
+    }
+    let conn = wait_ready_within(PG_PORT, PG_READY_BUDGET_MS)
+    if pgx_ok(conn) == 0 {
+        docker_stop(dc, id)
+        print("  PostgreSQL in container sond-pg-test did not accept a login on 127.0.0.1:55605 within ")
+        print_int(PG_READY_BUDGET_MS / 1000)
+        print(" s (PG_READY_BUDGET_MS); a cold postgres:17-alpine image, a missing pull or a host\n")
+        print("  starved of I/O are the usual causes: the container started, so the daemon answered\n")
+        assert(0)
+        return
+    }
+
+    // ── schema ──
+    fails = note(1, pgx_res_ok(pgx_query(conn, SQL_CREATE_T)), fails)
+    fails = note(2, pgx_res_ok(pgx_query(conn, SQL_CREATE_U)), fails)
+
+    // ── star: an outside value stays a value ──
+    let r_ins = pgx_exec_params(conn, SQL_INSERT_T, p1(INJECTION))
+    fails = note(3, pgx_res_ok(r_ins), fails)
+    let r_get = pgx_query_params(conn, SQL_SELECT_T_ONE, p1(INJECTION))
+    fails = note(4, pgx_res_ok(r_get), fails)
+    fails = note(5, pgx_nrows(r_get) == 1, fails)
+    fails = note(6, is_text(r_get, 0, 0, INJECTION), fails)
+    let r_cnt = pgx_query(conn, SQL_COUNT_T)        // the table survived the payload
+    fails = note(7, pgx_res_ok(r_cnt), fails)
+    fails = note(8, is_text(r_cnt, 0, 0, "1"), fails)
+
+    // ── NULL is not the empty string, and vice versa ──
+    fails = note(9, pgx_res_ok(pgx_exec_params(conn, SQL_INSERT_T, pnull())), fails)
+    fails = note(10, pgx_res_ok(pgx_exec_params(conn, SQL_INSERT_T, p1(""))), fails)
+    let r_all = pgx_query_params(conn, SQL_SELECT_T, p0())
+    fails = note(11, pgx_res_ok(r_all), fails)
+    fails = note(12, pgx_nrows(r_all) == 3, fails)
+    fails = note(13, pgx_is_null(r_all, 1, 0) == 1, fails)         // SQL NULL
+    fails = note(14, pgx_is_null(r_all, 2, 0) == 0, fails)         // "" is a real value
+    fails = note(15, is_text(r_all, 2, 0, ""), fails)
+
+    // ── 23505 read as SQLSTATE, and the connection still works afterwards ──
+    fails = note(16, pgx_res_ok(pgx_exec_params(conn, SQL_INSERT_U, p2("1", "x"))), fails)
+    let r_dup = pgx_exec_params(conn, SQL_INSERT_U, p2("1", "x"))
+    fails = note(17, pgx_res_ok(r_dup) == 0, fails)
+    fails = note(18, bytes_eq(pgx_res_sqlstate(r_dup), bytes_from_str("23505")), fails)
+    fails = note(19, bytes_len(pgx_res_error(r_dup)) > 0, fails)
+    fails = note(20, pgx_res_ok(pgx_query(conn, SQL_COUNT_T)), fails)   // still usable
+
+    // ── transactions on one connection ──
+    fails = note(21, pgx_res_ok(pgx_query(conn, "BEGIN")), fails)
+    fails = note(22, pgx_res_ok(pgx_exec_params(conn, SQL_INSERT_U, p2("2", "x"))), fails)
+    fails = note(23, pgx_res_ok(pgx_query(conn, "ROLLBACK")), fails)
+    let r_gone = pgx_query_params(conn, SQL_SELECT_U, p1("2"))
+    fails = note(24, pgx_res_ok(r_gone), fails)
+    fails = note(25, pgx_nrows(r_gone) == 0, fails)                // the ROLLBACK discarded it
+
+    // an error inside a transaction, then ROLLBACK, leaves the connection usable
+    fails = note(26, pgx_res_ok(pgx_query(conn, "BEGIN")), fails)
+    let r_dup2 = pgx_exec_params(conn, SQL_INSERT_U, p2("1", "x"))   // duplicate: 23505 inside the tx
+    fails = note(27, pgx_res_ok(r_dup2) == 0, fails)
+    fails = note(28, pgx_res_ok(pgx_query(conn, "ROLLBACK")), fails)
+    fails = note(29, pgx_res_ok(pgx_exec_params(conn, SQL_INSERT_U, p2("3", "y"))), fails)
+
+    // COMMIT persists
+    fails = note(30, pgx_res_ok(pgx_query(conn, "BEGIN")), fails)
+    fails = note(31, pgx_res_ok(pgx_exec_params(conn, SQL_INSERT_U, p2("4", "y"))), fails)
+    fails = note(32, pgx_res_ok(pgx_query(conn, "COMMIT")), fails)
+    let r_four = pgx_query_params(conn, SQL_SELECT_U, p1("4"))
+    fails = note(33, pgx_res_ok(r_four), fails)
+    fails = note(34, pgx_nrows(r_four) == 1, fails)
+
+    pgx_close(conn)
+    docker_stop(dc, id)
+    print("  pg params e2e: ")
+    print_int(fails)
+    print(" failed check(s)\n")
+    assert_eq(fails, 0)
+}

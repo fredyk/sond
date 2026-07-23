@@ -1,0 +1,75 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Test of db/postgres/params.snd: the byte layout of the PostgreSQL extended-query frontend
+// messages (Parse/Bind/Describe/Execute/Sync), read back byte by byte. The runner that sends
+// them is tested over a loopback socket in client_test.snd.
+
+include "any/db/postgres/params.snd"
+include "x86_64/linux/testing.snd"
+
+test "pg params: Parse message layout" {
+    let m = pgp_parse("SELECT 1")
+    assert_eq(bytes_len(m), 17)                     // 9 + 8 bytes of SQL
+    assert_eq(bytes_get(m, 0), 80)                  // 'P'
+    assert_eq(pg_get_u32be(m, 1), 16)               // length 16 = 8 + 8
+    assert_eq(bytes_get(m, 5), 0)                   // unnamed statement
+    assert(bytes_eq(bytes_slice(m, 6, 14), bytes_from_str("SELECT 1")))
+    assert_eq(bytes_get(m, 14), 0)                  // NUL ending the query
+    assert_eq(pg_get_u16be(m, 15), 0)               // zero parameter type OIDs
+}
+
+test "pg params: Bind message layout, text vs NULL" {
+    let ps = vec_new<*PgParam>()
+    vec_push<*PgParam>(ps, pgp_text(bytes_from_str("ab")))
+    vec_push<*PgParam>(ps, pgp_null())
+    vec_push<*PgParam>(ps, pgp_null())              // also NULL, to exercise -1 twice
+    let m = pgp_bind(ps)
+    // 13 + 4*3 params + 2 text bytes (the two NULLs add no bytes)
+    assert_eq(bytes_len(m), 27)
+    assert_eq(bytes_get(m, 0), 66)                  // 'B'
+    assert_eq(pg_get_u32be(m, 1), 26)               // length 26 = 12 + 12 + 2
+    assert_eq(bytes_get(m, 5), 0)                   // unnamed portal
+    assert_eq(bytes_get(m, 6), 0)                   // unnamed statement
+    assert_eq(pg_get_u16be(m, 7), 0)                // zero format codes -> all text
+    assert_eq(pg_get_u16be(m, 9), 3)                // three parameters
+    assert_eq(pg_get_u32be(m, 11), 2)               // param 0 length 2
+    assert(bytes_eq(bytes_slice(m, 15, 17), bytes_from_str("ab")))
+    assert_eq(pg_get_i32be(m, 17), -1)              // param 1: NULL
+    assert_eq(pg_get_i32be(m, 21), -1)              // param 2: NULL
+    assert_eq(pg_get_u16be(m, 25), 0)               // zero result format codes -> text
+}
+
+test "pg params: Describe, Execute and Sync layout" {
+    let d = pgp_describe()
+    assert_eq(bytes_len(d), 7)
+    assert_eq(bytes_get(d, 0), 68)                  // 'D'
+    assert_eq(pg_get_u32be(d, 1), 6)
+    assert_eq(bytes_get(d, 5), 80)                  // describe the PORTAL
+    assert_eq(bytes_get(d, 6), 0)                   // unnamed portal
+    let e = pgp_execute()
+    assert_eq(bytes_len(e), 10)
+    assert_eq(bytes_get(e, 0), 69)                  // 'E'
+    assert_eq(pg_get_u32be(e, 1), 9)
+    assert_eq(bytes_get(e, 5), 0)                   // unnamed portal
+    assert_eq(pg_get_u32be(e, 6), 0)                // no row limit
+    let s = pgp_sync()
+    assert_eq(bytes_len(s), 5)
+    assert_eq(bytes_get(s, 0), 83)                  // 'S'
+    assert_eq(pg_get_u32be(s, 1), 4)
+}
+
+test "pg params: the batch is Parse, Bind, Describe when asked, Execute and Sync" {
+    let ps = vec_new<*PgParam>()
+    vec_push<*PgParam>(ps, pgp_text(bytes_from_str("x")))
+    let plain = pgp_batch("SELECT 1", ps, 0)
+    let described = pgp_batch("SELECT 1", ps, 1)
+    // Parse 17 + Bind (13 + 4 + 1) + Execute 10 + Sync 5, and 7 more for the Describe
+    assert_eq(bytes_len(plain), 17 + 18 + 10 + 5)
+    assert_eq(bytes_len(described), bytes_len(plain) + 7)
+    assert_eq(bytes_get(plain, 0), 80)
+    assert_eq(bytes_get(plain, 17), 66)
+    assert_eq(bytes_get(plain, 35), 69)             // Execute follows Bind when nothing is described
+    assert_eq(bytes_get(described, 35), 68)
+    assert_eq(bytes_get(described, bytes_len(described) - 5), 83)
+}

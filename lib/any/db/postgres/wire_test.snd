@@ -1,0 +1,195 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Test of db/postgres/wire.snd: the PostgreSQL v3 message byte layout. These are pinned
+// by construction against the documented frame format (network byte order throughout).
+
+include "any/db/postgres/wire.snd"
+include "x86_64/linux/testing.snd"
+
+// A message of the given type with the given payload, framed the way a backend sends it.
+fn w_msg(kind: i64, payload: Bytes) -> *Bytes {
+    pg_frame(kind, payload)
+}
+
+test "pg wire: u32 and u16 big-endian round-trip" {
+    let b = bytes_new()
+    pg_put_u32be(b, 196608)
+    pg_put_u16be(b, 513)                            // 0x0201
+    assert_eq(bytes_get(b, 0), 0x00)
+    assert_eq(bytes_get(b, 1), 0x03)
+    assert_eq(bytes_get(b, 2), 0x00)
+    assert_eq(bytes_get(b, 3), 0x00)
+    assert_eq(bytes_get(b, 4), 0x02)
+    assert_eq(bytes_get(b, 5), 0x01)
+    assert_eq(pg_get_u32be(b, 0), 196608)
+    assert_eq(pg_get_u16be(b, 4), 513)
+}
+
+test "pg wire: int32 sign-extends, and reading outside the message gives 0" {
+    let b = bytes_new()
+    pg_put_u32be(b, 0xffffffff)
+    assert_eq(pg_get_i32be(b, 0), -1)               // -1, the NULL marker
+    assert_eq(pg_get_u32be(b, 10), 0)
+    assert_eq(pg_get_i32be(b, 2), 0xffff0000 - 4294967296)   // two bytes of the field, two outside
+}
+
+// StartupMessage for user="me", database="db":
+//   int32 len | int32 196608 | "user\0me\0database\0db\0\0"
+// payload = 5 + 3 + 9 + 3 + 1 = 21 bytes; total = 8 + 21 = 29.
+test "pg wire: StartupMessage layout (protocol 3.0, user/database params)" {
+    let m = pg_startup("me", "db")
+    assert_eq(bytes_len(m), 29)
+    assert_eq(pg_get_u32be(m, 0), 29)               // length field carries the total
+    assert_eq(pg_get_u32be(m, 4), 196608)           // protocol version 3.0
+    assert(bytes_eq(bytes_slice(m, 8, 12), bytes_from_str("user")))
+    assert_eq(bytes_get(m, 12), 0)
+    assert(bytes_eq(bytes_slice(m, 13, 15), bytes_from_str("me")))
+    assert_eq(bytes_get(m, 15), 0)
+    assert(bytes_eq(bytes_slice(m, 16, 24), bytes_from_str("database")))
+    assert_eq(bytes_get(m, 24), 0)
+    assert(bytes_eq(bytes_slice(m, 25, 27), bytes_from_str("db")))
+    assert_eq(bytes_get(m, 27), 0)
+    assert_eq(bytes_get(m, 28), 0)                  // empty key ends the parameter list
+}
+
+// Query "SELECT 1": 'Q' | int32 13 | "SELECT 1\0"; length excludes the type byte.
+test "pg wire: Simple Query layout" {
+    let m = pg_query("SELECT 1")
+    assert_eq(bytes_len(m), 14)                     // 1 type byte + 13 length
+    assert_eq(bytes_get(m, 0), 81)                  // 'Q'
+    assert_eq(pg_get_u32be(m, 1), 13)               // 4 + 8 sql + 1 NUL
+    assert(bytes_eq(bytes_slice(m, 5, 13), bytes_from_str("SELECT 1")))
+    assert_eq(bytes_get(m, 13), 0)                  // NUL terminator after the SQL
+}
+
+// Backend framing: type byte then a self-including int32 length. Build a ReadyForQuery
+// ('Z' | int32 5 | 'I') and read its header back.
+test "pg wire: backend message header accessors" {
+    let p = bytes_new()
+    bytes_push(p, 73)                               // 'I' (idle)
+    let m = w_msg(90, p)
+    assert_eq(pg_msg_type(m), 90)
+    assert_eq(pg_msg_len(m), 5)
+}
+
+// Authentication 'R' with code 5 (MD5).
+test "pg wire: Authentication code" {
+    let p = bytes_new()
+    pg_put_u32be(p, 5)
+    assert_eq(pg_auth_type(w_msg(82, p)), 5)
+}
+
+// RowDescription 'T' with two columns "id" and "name", 18-byte tails (all zero here).
+test "pg wire: RowDescription field count and names" {
+    let p = bytes_new()
+    pg_put_u16be(p, 2)
+    pg_put_cstr(p, "id")
+    for i in 0..18 { bytes_push(p, 0) }
+    pg_put_cstr(p, "name")
+    for i in 0..18 { bytes_push(p, 0) }
+    let m = w_msg(84, p)
+    assert_eq(pg_rowdesc_ncols(m), 2)
+    assert(bytes_eq(pg_rowdesc_name(m, 0), bytes_from_str("id")))
+    assert(bytes_eq(pg_rowdesc_name(m, 1), bytes_from_str("name")))
+}
+
+// DataRow 'D' with three fields: "42", SQL NULL and an empty string.
+test "pg wire: DataRow fields including NULL" {
+    let p = bytes_new()
+    pg_put_u16be(p, 3)
+    pg_put_u32be(p, 2)
+    bytes_append_str(p, "42")
+    pg_put_u32be(p, 0xffffffff)                     // length -1: NULL
+    pg_put_u32be(p, 0)                              // length 0: empty, not NULL
+    let m = w_msg(68, p)
+    assert_eq(pg_datarow_nfields(m), 3)
+    assert(bytes_eq(pg_datarow_field(m, 0), bytes_from_str("42")))
+    assert_eq(pg_datarow_field_len(m, 0), 2)
+    assert_eq(pg_datarow_field_len(m, 1), -1)
+    assert_eq(bytes_len(pg_datarow_field(m, 1)), 0)
+    assert_eq(pg_datarow_field_len(m, 2), 0)
+    // field 1's header sits 6 bytes after field 0's (4 len + 2 value), walking the loop
+    assert_eq(pg_datarow_field_at(m, 1) - pg_datarow_field_at(m, 0), 6)
+}
+
+// CommandComplete 'C' carries the command tag as a cstr in its payload.
+test "pg wire: CommandComplete tag" {
+    let p = bytes_new()
+    pg_put_cstr(p, "SELECT 1")
+    assert(bytes_eq(pg_cmdcomplete_tag(w_msg(67, p)), bytes_from_str("SELECT 1")))
+}
+
+// A string that never ends reads up to the end of the message.
+test "pg wire: an unterminated string stops at the end of the message" {
+    let p = bytes_new()
+    bytes_append_str(p, "abc")
+    assert(bytes_eq(pg_cmdcomplete_tag(w_msg(67, p)), bytes_from_str("abc")))
+}
+
+// ErrorResponse 'E': fields 'S' severity, 'M' message, ended by a 0 type byte.
+test "pg wire: ErrorResponse field lookup" {
+    let p = bytes_new()
+    bytes_push(p, 83)                               // 'S'
+    pg_put_cstr(p, "ERROR")
+    bytes_push(p, 77)                               // 'M'
+    pg_put_cstr(p, "boom")
+    bytes_push(p, 0)                                // terminator
+    let m = w_msg(69, p)
+    assert(bytes_eq(pg_error_field(m, 77), bytes_from_str("boom")))
+    assert(bytes_eq(pg_error_field(m, 83), bytes_from_str("ERROR")))
+    assert_eq(bytes_len(pg_error_field(m, 67)), 0)  // 'C' absent
+    assert_eq(pg_error_field_at(m, 67), -1)
+    assert_eq(pg_error_field_at(m, 77), 5 + 1 + 6 + 1)   // 'M' value starts at 'b'
+}
+
+// SASLInitialResponse ('p'): mechanism cstr, then an int32 length and the initial
+// response bytes. For mech "SCRAM-SHA-256" (13) and a 2-byte response "xy":
+//   'p' | int32 len | "SCRAM-SHA-256\0" | int32 2 | "xy"
+//   len = 4(self) + 14(mech cstr) + 4(resp len) + 2 = 24; total = 1 + 24 = 25.
+test "pg wire: SASLInitialResponse layout (mechanism + initial response)" {
+    let m = pg_sasl_initial("SCRAM-SHA-256", bytes_from_str("xy"))
+    assert_eq(bytes_len(m), 25)
+    assert_eq(bytes_get(m, 0), 112)                 // 'p'
+    assert_eq(pg_get_u32be(m, 1), 24)               // length carries everything after the type byte
+    assert(bytes_eq(bytes_slice(m, 5, 18), bytes_from_str("SCRAM-SHA-256")))
+    assert_eq(bytes_get(m, 18), 0)                  // NUL after the 13-char mechanism
+    assert_eq(pg_get_u32be(m, 19), 2)               // initial-response length
+    assert(bytes_eq(bytes_slice(m, 23, 25), bytes_from_str("xy")))
+}
+
+// SASLResponse ('p'): just the client-final message bytes, no mechanism, no inner length.
+//   'p' | int32 len | data ; len = 4(self) + datalen.
+test "pg wire: SASLResponse layout (client-final message)" {
+    let m = pg_sasl_response(bytes_from_str("abc"))
+    assert_eq(bytes_len(m), 8)                      // 1 type + 7 length
+    assert_eq(bytes_get(m, 0), 112)                 // 'p'
+    assert_eq(pg_get_u32be(m, 1), 7)                // 4 + 3
+    assert(bytes_eq(bytes_slice(m, 5, 8), bytes_from_str("abc")))
+}
+
+// PasswordMessage: 'p' | int32 len | password "\0".
+test "pg wire: PasswordMessage and Terminate layout" {
+    let m = pg_password("pw")
+    assert_eq(bytes_len(m), 8)
+    assert_eq(bytes_get(m, 0), 112)
+    assert_eq(pg_get_u32be(m, 1), 7)
+    assert(bytes_eq(bytes_slice(m, 5, 7), bytes_from_str("pw")))
+    assert_eq(bytes_get(m, 7), 0)
+    let t = pg_terminate()
+    assert_eq(bytes_len(t), 5)
+    assert_eq(bytes_get(t, 0), 88)                  // 'X'
+    assert_eq(pg_get_u32be(t, 1), 4)
+}
+
+// SASL data on an Authentication 'R' message whose payload is int32 code + bytes
+// (used for SASLContinue/SASLFinal, where the bytes are the server-first / server-final).
+//   'R' | int32 len | int32 code | data ; data starts at +9, length = len - 8.
+test "pg wire: SASL continue/final data" {
+    let p = bytes_new()
+    pg_put_u32be(p, 11)                             // AuthenticationSASLContinue
+    bytes_append_str(p, "r=foo")
+    let m = w_msg(82, p)
+    assert_eq(pg_msg_len(m), 13)                    // 4(self) + 4(code) + 5(data)
+    assert(bytes_eq(pg_sasl_data(m), bytes_from_str("r=foo")))
+}

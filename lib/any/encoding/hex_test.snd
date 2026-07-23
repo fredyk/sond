@@ -1,0 +1,183 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Tests for lib/any/encoding/hex.snd.
+//
+// The vectors are the base16 ones of RFC 4648 section 10 ("f" -> "66", "foobar" ->
+// "666f6f626172"), plus the edges a decoder must refuse: an odd length, a byte that is not a
+// hex digit, and an output buffer that cannot hold the result. Each refusal has its own code so
+// a caller can tell a malformed input from a short buffer.
+
+include "any/text.snd"
+include "any/encoding/hex.snd"
+include "x86_64/linux/testing.snd"
+
+// Copies the bytes of the string `s` into `dst`, which the caller sized to the string.
+fn fill(dst: u8[], s: string) {
+    for i in 0..dst.len {
+        dst[i] = text_byte(s, i)
+    }
+}
+
+// 1 if the first `n` bytes of `a` equal the first `n` bytes of `b`.
+fn same(a: u8[], b: u8[], n: i64) -> i64 {
+    for i in 0..n {
+        if i < a.len && i < b.len {
+            if a[i] != b[i] { return 0 }
+        } else { return 0 }
+    }
+    1
+}
+
+test "hex: a nibble is written as a lowercase digit" {
+    assert_eq(hex_digit_lower(0), '0')
+    assert_eq(hex_digit_lower(9), '9')
+    assert_eq(hex_digit_lower(10), 'a')
+    assert_eq(hex_digit_lower(15), 'f')
+    assert_eq(hex_digit_lower(0x1f), 'f')
+}
+
+test "hex: a digit's value is read in either case, anything else is -1" {
+    assert_eq(hex_value('0'), 0)
+    assert_eq(hex_value('9'), 9)
+    assert_eq(hex_value('a'), 10)
+    assert_eq(hex_value('f'), 15)
+    assert_eq(hex_value('A'), 10)
+    assert_eq(hex_value('F'), 15)
+    assert_eq(hex_value('g'), -1)
+    assert_eq(hex_value('G'), -1)
+    assert_eq(hex_value('/'), -1)
+    assert_eq(hex_value(':'), -1)
+    assert_eq(hex_value('@'), -1)
+    assert_eq(hex_value('`'), -1)
+}
+
+test "hex: the lowercase reader refuses uppercase digits" {
+    assert_eq(hex_value_lower('a'), 10)
+    assert_eq(hex_value_lower('7'), 7)
+    assert_eq(hex_value_lower('A'), -1)
+    assert_eq(hex_value_lower('g'), -1)
+}
+
+test "hex: RFC 4648 base16 vectors encode in lowercase" {
+    let out: u8[16]
+    let f: u8[1]
+    fill(f, "f")
+    assert_eq(hex_encode(f, 1, out), 2)
+    let fw: u8[2]
+    fill(fw, "66")
+    assert_eq(same(out, fw, 2), 1)
+    let foobar: u8[6]
+    fill(foobar, "foobar")
+    assert_eq(hex_encode(foobar, 6, out), 12)
+    let want: u8[12]
+    fill(want, "666f6f626172")
+    assert_eq(same(out, want, 12), 1)
+    assert_eq(hex_encode(foobar, 0, out), 0)
+}
+
+test "hex: every byte value encodes to two digits, high nibble first" {
+    let src: u8[3]
+    src[0] = 0x00
+    src[1] = 0xAB
+    src[2] = 0xff
+    let out: u8[6]
+    assert_eq(hex_encode(src, 3, out), 6)
+    let want: u8[6]
+    fill(want, "00abff")
+    assert_eq(same(out, want, 6), 1)
+}
+
+test "hex: encoding into a buffer that is too small writes nothing and says so" {
+    let src: u8[2]
+    fill(src, "ab")
+    let out: u8[3]
+    out[0] = 'x'
+    assert_eq(hex_encode(src, 2, out), HEX_ERR_SPACE)
+    assert_eq(out[0], 'x')
+    assert_eq(hex_encode(src, -1, out), HEX_ERR_LENGTH)
+}
+
+test "hex: a count longer than the source is refused, not read past its end" {
+    let src: u8[2]
+    fill(src, "ab")
+    let out: u8[8]
+    assert_eq(hex_encode(src, 3, out), HEX_ERR_LENGTH)
+    let h: u8[4]
+    fill(h, "00ff")
+    let dec: u8[4]
+    assert_eq(hex_decode(h, 6, dec), HEX_ERR_LENGTH)
+}
+
+test "hex: decoding reads either case" {
+    let h: u8[12]
+    fill(h, "666F6f626172")
+    let out: u8[6]
+    assert_eq(hex_decode(h, 12, out), 6)
+    let want: u8[6]
+    fill(want, "foobar")
+    assert_eq(same(out, want, 6), 1)
+}
+
+test "hex: decoding refuses an odd length, a short buffer and a non-hex byte" {
+    let out: u8[4]
+    let odd: u8[3]
+    fill(odd, "abc")
+    assert_eq(hex_decode(odd, 3, out), HEX_ERR_LENGTH)
+    assert_eq(hex_decode(odd, -2, out), HEX_ERR_LENGTH)
+    let h: u8[6]
+    fill(h, "00ff10")
+    let small: u8[2]
+    assert_eq(hex_decode(h, 6, small), HEX_ERR_SPACE)
+    let bad: u8[2]
+    fill(bad, "0g")
+    assert_eq(hex_decode(bad, 2, out), HEX_ERR_DIGIT)
+    let badlo: u8[2]
+    fill(badlo, "g0")
+    assert_eq(hex_decode(badlo, 2, out), HEX_ERR_DIGIT)
+}
+
+test "hex: the lowercase decoder refuses uppercase and keeps the lowercase result" {
+    let out: u8[3]
+    let h: u8[6]
+    fill(h, "00ff10")
+    assert_eq(hex_decode_lower(h, 6, out), 3)
+    assert_eq(out[1], 255)
+    assert_eq(out[2], 16)
+    let up: u8[6]
+    fill(up, "00FF10")
+    assert_eq(hex_decode_lower(up, 6, out), HEX_ERR_DIGIT)
+    assert_eq(hex_decode_lower(h, 5, out), HEX_ERR_LENGTH)
+    let two: u8[2]
+    assert_eq(hex_decode_lower(h, 6, two), HEX_ERR_SPACE)
+}
+
+test "hex: a decode of an encode returns the original bytes" {
+    let src: u8[256]
+    for i in 0..256 {
+        src[i] = i
+    }
+    let enc: u8[512]
+    let dec: u8[256]
+    assert_eq(hex_encode(src, 256, enc), 512)
+    assert_eq(hex_decode(enc, 512, dec), 256)
+    assert_eq(same(src, dec, 256), 1)
+}
+
+test "hex: a range is lowercase hex only when every byte is a lowercase digit" {
+    let ok: u8[4]
+    fill(ok, "09af")
+    assert_eq(hex_is_lower(ok, 4), 1)
+    let up: u8[4]
+    fill(up, "09aF")
+    assert_eq(hex_is_lower(up, 4), 0)
+    let g: u8[2]
+    fill(g, "0g")
+    assert_eq(hex_is_lower(g, 2), 0)
+    let nul: u8[2]
+    nul[0] = 0
+    nul[1] = 0x61
+    assert_eq(hex_is_lower(nul, 2), 0)
+    assert_eq(hex_is_lower(ok, 0), 1)
+    assert_eq(hex_is_lower(ok, -1), 0)
+}

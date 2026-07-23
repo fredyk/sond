@@ -1,0 +1,111 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// lib/any/db/postgres/params.snd: the frontend messages of the PostgreSQL EXTENDED QUERY
+// protocol, so a statement carries its values as `$1..$n` parameters instead of text
+// concatenated into the SQL. The server parses the statement once and receives the values
+// separately, which makes SQL injection impossible by construction rather than by careful
+// quoting.
+//
+// One round trip is the frontend batch Parse + Bind + Describe + Execute + Sync, built here as
+// one `*Bytes` and sent as one write by client.snd (`pgx_exec_params` / `pgx_query_params`),
+// whose replies fold into the SAME result model as the Simple Query path (result.snd), because
+// the backend messages are the same (RowDescription, DataRow, CommandComplete, ErrorResponse,
+// ReadyForQuery); ParseComplete/BindComplete/NoData are ignored by the fold. The one addition
+// is the ErrorResponse SQLSTATE ('C' field), read out with pgx_res_sqlstate so the caller can
+// tell 23505 from any other failure without parsing prose.
+//
+// Values travel in the TEXT format and result columns come back in the TEXT format, matching
+// what a Simple Query already answers. A parameter is either a text value or SQL NULL.
+
+include "any/db/postgres/wire.snd"
+include "x86_64/linux/heap.snd"
+include "x86_64/linux/vec.snd"
+
+pub struct PgParam {
+    is_null: i64,               // 1 = SQL NULL (no value follows)
+    val: *Bytes                 // the text of the value
+}
+
+// A text parameter.
+fn pgp_text(v: *Bytes) -> *PgParam {
+    let p = heap_alloc(16) as *PgParam
+    p.is_null = 0
+    p.val = v
+    p
+}
+
+// A SQL NULL parameter.
+fn pgp_null() -> *PgParam {
+    let p = heap_alloc(16) as *PgParam
+    p.is_null = 1
+    p.val = bytes_new()
+    p
+}
+
+// Parse: 'P' | int32 | statement-cstr | query-cstr | int16 nparamtypes (0 = infer).
+fn pgp_parse(sql: string) -> *Bytes {
+    let body = bytes_new()
+    bytes_push(body, 0)                             // unnamed statement
+    pg_put_cstr(body, sql)
+    pg_put_u16be(body, 0)                           // zero parameter type OIDs: the server infers
+    pg_frame(80, body)
+}
+
+// Bind: 'B' | int32 | portal-cstr | statement-cstr | int16 nformats (0=text) | int16 nparams |
+//       per param (int32 length, -1 = NULL, then bytes) | int16 nresultformats (0=text).
+fn pgp_bind(params: Vec<*PgParam>) -> *Bytes {
+    let n = vec_len<*PgParam>(params)
+    let body = bytes_new()
+    bytes_push(body, 0)                             // unnamed portal
+    bytes_push(body, 0)                             // unnamed statement
+    pg_put_u16be(body, 0)                           // all parameters in the text format
+    pg_put_u16be(body, n)
+    let mut k = 0
+    for k < n {
+        let p = vec_get<*PgParam>(params, k)
+        if p.is_null == 1 {
+            pg_put_u32be(body, 0xffffffff)          // SQL NULL: length -1, no bytes follow
+        } else {
+            pg_put_u32be(body, bytes_len(p.val))
+            bytes_append(body, p.val)
+        }
+        k = k + 1
+    }
+    pg_put_u16be(body, 0)                           // all result columns in the text format
+    pg_frame(66, body)
+}
+
+// Describe: 'D' | int32 | 'P' | portal-cstr (the portal, so the row metadata reflects the
+// bound parameters). Returns the RowDescription, or NoData for a statement with no result.
+fn pgp_describe() -> *Bytes {
+    let body = bytes_new()
+    bytes_push(body, 80)                            // 'P' = portal
+    bytes_push(body, 0)                             // unnamed portal
+    pg_frame(68, body)
+}
+
+// Execute: 'E' | int32 | portal-cstr | int32 max-rows (0 = unlimited).
+fn pgp_execute() -> *Bytes {
+    let body = bytes_new()
+    bytes_push(body, 0)                             // unnamed portal
+    pg_put_u32be(body, 0)
+    pg_frame(69, body)
+}
+
+// Sync: 'S' | int32 4. Ends the batch and makes the backend leave its error state, so the
+// connection is usable again after an ErrorResponse.
+fn pgp_sync() -> *Bytes {
+    pg_frame(83, bytes_new())
+}
+
+// The whole batch: Parse + Bind [+ Describe] + Execute + Sync. `describe` != 0 asks for the
+// RowDescription (a query that returns rows); 0 skips it (a command that only completes).
+fn pgp_batch(sql: string, params: Vec<*PgParam>, describe: i64) -> *Bytes {
+    let batch = pgp_parse(sql)
+    bytes_append(batch, pgp_bind(params))
+    if describe != 0 { bytes_append(batch, pgp_describe()) }
+    bytes_append(batch, pgp_execute())
+    bytes_append(batch, pgp_sync())
+    batch
+}

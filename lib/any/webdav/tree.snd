@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// lib/any/webdav/tree.snd: the in-memory file tree of the WebDAV server, held in a global.
+// The global starts as the null handle until `dav_init_file_tree` makes the buffer, and a null
+// handle is written with `ptr_from_int(0)`: the one raw form this file needs (RFC-0025).
+
+unsafe
+
+include "x86_64/linux/bytes.snd"
+
+// NUL-separated entries: name, three size digits, one is-collection digit, NUL.
+pub let mut dav_file_tree: *Bytes = ptr_from_int(0)
+
+// Initialize an empty file tree. Call once at startup.
+pub fn dav_init_file_tree() {
+    dav_file_tree = bytes_new()
+}

@@ -1,0 +1,130 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// lib/any/encoding/hex.snd: base16 (RFC 4648 section 8), lowercase on output.
+//
+// Every buffer is the caller's and comes with its capacity; nothing is allocated. Encoding
+// writes two lowercase digits per byte, high nibble first. Decoding takes an even number of
+// digits; `hex_decode` accepts either case, `hex_decode_lower` only 0-9a-f (for a field whose
+// canonical form is lowercase, where "AB" and "ab" must not both be accepted as the same value).
+//
+// Public API (stable):
+//   hex_digit_lower(v)                 the lowercase digit of nibble v & 15
+//   hex_value(c)                       0..15 for 0-9 a-f A-F, -1 otherwise
+//   hex_value_lower(c)                 0..15 for 0-9 a-f, -1 otherwise
+//   hex_is_lower(p, n)                 1 when n >= 0 and every byte of p[0..n) is 0-9a-f
+//   hex_encode(src, n, out)            2n, or HEX_ERR_LENGTH / HEX_ERR_SPACE
+//   hex_decode(src, n, out)            n/2, or HEX_ERR_LENGTH / HEX_ERR_SPACE / HEX_ERR_DIGIT
+//   hex_decode_lower(src, n, out)      as hex_decode, uppercase is HEX_ERR_DIGIT
+// src and out are u8[] slices: a count n past src.len is HEX_ERR_LENGTH, and the capacity of
+// out is out.len.
+// Contracts the compiler proves: hex_value* return -1..15, hex_digit_lower '0'..'f', hex_encode
+// never below HEX_ERR_SPACE and the decoders never below HEX_ERR_DIGIT. A refused encode writes
+// nothing; a refused decode may have written the bytes before the first bad digit, which the
+// caller must not read.
+
+let HEX_ERR_LENGTH = -1    // n is negative, or (decoding) odd
+let HEX_ERR_SPACE = -2     // cap cannot hold the result
+let HEX_ERR_DIGIT = -3     // a byte that is not a hex digit (of the accepted case)
+
+pub fn hex_digit_lower(v: i64) -> (r: i64) ensures { r >= '0'; r <= 'f' } effects [] {
+    let d = v & 15
+    if d < 10 { '0' + d } else { 'a' + d - 10 }
+}
+
+pub fn hex_value_lower(c: i64) -> (r: i64) ensures { r >= -1; r <= 15 } effects [] {
+    if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else { -1 }
+}
+
+pub fn hex_value(c: i64) -> (r: i64) ensures { r >= -1; r <= 15 } effects [] {
+    if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { hex_value_lower(c) }
+}
+
+// 1 when byte i of s is not a lowercase hex digit, or lies past the end of s; else 0.
+priv fn hex_bad_at(s: u8[], i: i64) -> i64 {
+    if i < 0 { return 1 }
+    if i >= s.len { return 1 }
+    if hex_value_lower(s[i]) < 0 { return 1 }
+    0
+}
+
+// The number of bytes of s[0..n) that are not a lowercase hex digit (or lie past its end).
+priv fn hex_count_not_lower(s: u8[], n: i64) -> i64 {
+    let mut bad = 0
+    let mut i = 0
+    for i < n {
+        bad = bad + hex_bad_at(s, i)
+        i = i + 1
+    }
+    bad
+}
+
+pub fn hex_is_lower(s: u8[], n: i64) -> (r: i64) ensures { r >= 0; r <= 1 } effects [] {
+    if n < 0 { 0 } else if hex_count_not_lower(s, n) == 0 { 1 } else { 0 }
+}
+
+// The byte at i of s, 0 outside it (the caller has checked the count; this keeps the read proven).
+priv fn hex_byte_at(s: u8[], i: i64) -> i64 {
+    if i < 0 { return 0 }
+    if i >= s.len { return 0 }
+    s[i]
+}
+
+// Stores v at out[i] when it is in range (the caller has checked the capacity; this keeps each
+// write proven). Returns 1 when stored, 0 otherwise.
+priv fn hex_put(out: u8[], i: i64, v: i64) -> i64 {
+    if i < 0 { return 0 }
+    if i >= out.len { return 0 }
+    out[i] = v
+    1
+}
+
+// The 2n digits of n source bytes at out; the caller has checked that they fit.
+priv fn hex_encode_bytes(src: u8[], n: i64, out: u8[]) {
+    for i in 0..n {
+        let b = hex_byte_at(src, i)
+        hex_put(out, 2 * i, hex_digit_lower(b >> 4))
+        hex_put(out, 2 * i + 1, hex_digit_lower(b))
+    }
+}
+
+pub fn hex_encode(src: u8[], n: i64, out: u8[]) -> (r: i64) ensures { r >= -2 } {
+    if n < 0 { HEX_ERR_LENGTH } else if n > src.len { HEX_ERR_LENGTH } else if n + n > out.len { HEX_ERR_SPACE } else {
+        hex_encode_bytes(src, n, out)
+        n + n
+    }
+}
+
+// The m bytes of 2m digits at out: 1, or 0 at the first byte that is not a digit (lower == 1
+// refuses uppercase ones). The caller has checked the lengths.
+priv fn hex_decode_bytes(src: u8[], m: i64, out: u8[], lower: i64) -> i64 {
+    for i in 0..m {
+        let mut hi = hex_value_lower(hex_byte_at(src, 2 * i))
+        let mut lo = hex_value_lower(hex_byte_at(src, 2 * i + 1))
+        if lower == 0 {
+            hi = hex_value(hex_byte_at(src, 2 * i))
+            lo = hex_value(hex_byte_at(src, 2 * i + 1))
+        }
+        if hi < 0 || lo < 0 { return 0 }
+        hex_put(out, i, hi * 16 + lo)
+    }
+    1
+}
+
+// Shared by both decoders.
+priv fn hex_decode_impl(src: u8[], n: i64, out: u8[], lower: i64) -> i64 {
+    let m = n >> 1
+    if n < 0 || n > src.len { HEX_ERR_LENGTH }
+    else if m + m != n { HEX_ERR_LENGTH }
+    else if m > out.len { HEX_ERR_SPACE }
+    else if hex_decode_bytes(src, m, out, lower) == 1 { m }
+    else { HEX_ERR_DIGIT }
+}
+
+pub fn hex_decode(src: u8[], n: i64, out: u8[]) -> i64 {
+    hex_decode_impl(src, n, out, 0)
+}
+
+pub fn hex_decode_lower(src: u8[], n: i64, out: u8[]) -> i64 {
+    hex_decode_impl(src, n, out, 1)
+}

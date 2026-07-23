@@ -1,0 +1,283 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// lib/any/webdav/server.snd: WebDAV server handler on top of http-server.snd.
+// In-memory file tree supporting OPTIONS, PROPFIND, GET, PUT, MKCOL, DELETE.
+//
+// Usage: in your accept loop:
+//   include "x86_64/linux/http-server.snd"
+//   include "any/webdav/server.snd"
+//   ...
+//     let reqn = read_buf(afd, reqbuf, 8192)
+//     if reqn > 0 { dav_handle(afd, bytes_from_prefix(reqbuf, reqn)) }
+//     http_finish(afd)
+
+include "x86_64/linux/io.snd"
+include "x86_64/linux/http-server.snd"
+include "any/webdav/xml.snd"
+include "any/text.snd"
+include "any/webdav/tree.snd"
+
+// ── In-memory file tree ─────────────────────────────────────────────────
+
+// dav_file_tree (any/webdav/tree.snd): bytes holding NUL-separated entries.
+// Format: name[0]\x00size1\x00size2\x00size3\x00is_col\x00...\x00
+
+// Add an entry to the virtual file tree.
+pub fn dav_add_entry(name: Bytes, size: i64, is_col: i64) {
+    let mut i = 0
+    let n = bytes_len(name)
+    for i < n invariant { i <= n } {
+        bytes_push(dav_file_tree, bytes_get(name, i))
+        i = i + 1
+    }
+    bytes_push(dav_file_tree, 0)
+    let s100 = size / 100
+    let s10 = (size % 100) / 10
+    let s1 = size % 10
+    bytes_push(dav_file_tree, 48 + (s100 % 10))
+    bytes_push(dav_file_tree, 48 + (s10 % 10))
+    bytes_push(dav_file_tree, 48 + (s1 % 10))
+    let ic = if is_col != 0 { 1 } else { 0 }
+    bytes_push(dav_file_tree, 48 + ic)
+    bytes_push(dav_file_tree, 0)
+}
+
+// Read one entry from dav_file_tree at `off` position.
+// Writes displayname to `out` (first bytes, up to NUL) and returns the next offset.
+// Returns -1 if no more entries.
+fn dav_read_entry(off: i64, out: *Bytes) -> i64 {
+    let n = bytes_len(dav_file_tree)
+    if off >= n { return -1 }
+    // Read name until NUL
+    let mut cur = off
+    for {
+        if cur >= n { return -1 }
+        let c = bytes_get(dav_file_tree, cur)
+        if c == 0 { break }  // found NUL, stop reading name
+        bytes_push(out, c)
+        cur = cur + 1
+    }
+    // cur now points at NUL after name
+    cur = cur + 1  // skip NUL
+
+    // Read 3-digit size (if available)
+    let mut i = 0
+    for i < 3 {
+        if cur + i >= n { break }
+        let c = bytes_get(dav_file_tree, cur + i)
+        if c < 48 || c > 57 { break }
+        i = i + 1
+    }
+    cur = cur + i  // skip size digits
+
+    // Read is_col (one digit, then NUL)
+    if cur >= n { return -1 }
+    if bytes_get(dav_file_tree, cur) != 0 {
+        cur = cur + 1  // skip is_col digit
+    }
+    if cur >= n { return -1 }
+    if bytes_get(dav_file_tree, cur) != 0 { return -1 }  // expected NUL
+    cur = cur + 1  // skip NUL
+    cur
+}
+
+// ── HTTP helpers ─────────────────────────────────────────────────────────
+
+// Send a bodyless HTTP status.
+fn server_send_status(afd: i64, status: string) {
+    let body = bytes_new()
+    let resp = http_response(status, body)
+    write_buf(afd, bytes_data(resp), bytes_len(resp))
+}
+
+// ── Method matching helper ───────────────────────────────────────────────
+
+// Check if method buffer starts with the given text prefix.
+fn method_starts_with(buf: Bytes, prefix: string) -> i64 {
+    let pre: u8[] = text_view(prefix)
+    let buf_n = bytes_len(buf)
+    let pre_n = pre.len
+    if buf_n < pre_n { return 0 }
+    let mut i = 0
+    for i < pre_n invariant { i <= pre_n } {
+        if bytes_get(buf, i) != pre[i] { return 0 }
+        i = i + 1
+    }
+    1
+}
+
+// ── OPTIONS handler ─────────────────────────────────────────────────────
+
+// Send OPTIONS response with DAV: 1,2.
+
+// ── PROPFIND handler ────────────────────────────────────────────────────
+
+// Build a 207 Multistatus response body for all entries.
+fn server_build_multistatus(entries_buf: *Bytes) {
+    let mut off = 0
+    let n = bytes_len(dav_file_tree)
+    for {
+        if off >= n { break }
+        let mut dn_buf: u8[256]
+        let mut dn_i = 0
+        for dn_i < 256 invariant { dn_i <= 256 } {
+            if off + dn_i >= n { break }
+            let c = bytes_get(dav_file_tree, off + dn_i)
+            if c == 0 { break }
+            dn_buf[dn_i] = c
+            dn_i = dn_i + 1
+        }
+        if dn_i == 0 { break }
+
+        // Skip past the NUL that terminates the name (off + dn_i points AT the NUL).
+        let skip = off + dn_i + 1
+        // Read size (3 chars)
+        let sz_i = skip
+        let mut sz_len = 0
+        for {
+            if sz_i + sz_len >= n { break }
+            let d = bytes_get(dav_file_tree, sz_i + sz_len)
+            if d < 48 || d > 57 { break }
+            sz_len = sz_len + 1
+            if sz_len >= 3 { break }
+        }
+
+        // Read is_col (1 char)
+        let is_col_off = sz_i + sz_len
+        let is_coll = if is_col_off < n && bytes_get(dav_file_tree, is_col_off) == 49 { 1 } else { 0 }
+
+        let next_off = is_col_off + 2  // skip is_col + NUL
+        if next_off > n { break }
+        off = next_off
+
+        // Build the href and the display name as byte buffers.
+        let dn_bytes = bytes_new()
+        let mut ci = 0
+        for ci < dn_i && ci < 256 {
+            bytes_push(dn_bytes, dn_buf[ci])
+            ci = ci + 1
+        }
+        let href_buf = bytes_new()
+        bytes_push(href_buf, 47)  // "/"
+        bytes_append(href_buf, dn_bytes)
+
+        // Parse size from file tree
+        let mut size_val = 0
+        let mut si = 0
+        for si < sz_len {
+            size_val = size_val * 10 + (bytes_get(dav_file_tree, sz_i + si) - 48)
+            si = si + 1
+        }
+
+        xml_propfind_response(entries_buf, href_buf, dn_bytes, size_val, is_coll)
+    }
+}
+
+// Handle PROPFIND: build and send 207 Multi-Status.
+fn server_propfind(afd: i64) {
+    let entries = bytes_new()
+    server_build_multistatus(entries)
+    // Wrap entries in multistatus
+    let wrapper = bytes_new()
+    bytes_push(wrapper, 60); bytes_push(wrapper, 63)
+    let __lit2: string = "xml version=\"1.0\" encoding=\"utf-8\""
+    bytes_append_cstr(wrapper, __lit2)
+    bytes_push(wrapper, 32); bytes_push(wrapper, 62); bytes_push(wrapper, 10)
+    let __lit3: string = "multistatus"
+    bytes_push(wrapper, 60); bytes_append_cstr(wrapper, __lit3)
+    bytes_push(wrapper, 32)
+    let __lit4: string = "xmlns=\"DAV:\""
+    bytes_append_cstr(wrapper, __lit4)
+    bytes_push(wrapper, 62); bytes_push(wrapper, 10)
+    if bytes_len(entries) > 0 {
+        bytes_append(wrapper, entries)
+    }
+    bytes_push(wrapper, 60); bytes_push(wrapper, 47)
+    let __lit5: string = "multistatus"
+    bytes_append_cstr(wrapper, __lit5)
+    bytes_push(wrapper, 62)
+    let body = wrapper
+    let __s0_236: string = "207 Multi-Status"
+    let resp = http_response(__s0_236, body)
+    write_buf(afd, bytes_data(resp), bytes_len(resp))
+}
+
+// ── MKCOL handler ───────────────────────────────────────────────────────
+
+// Handle MKCOL: create a collection. Returns 1 if handled, 0 otherwise.
+// Sends 201 Created on success.
+
+// ── GET/PUT handler ─────────────────────────────────────────────────────
+
+// Handle GET or PUT. Returns 1 if handled.
+fn server_get_put(afd: i64, is_put: i64) {
+    if is_put != 0 {
+        // PUT, accept any content, respond with 201
+        // In a real server, we'd read the body from the socket
+        // For this stub: read what we can and discard
+        for {
+            let rn = 0 // would be read_buf(afd, ..., ...) in real impl
+            if rn <= 0 { break }
+        }
+        let __lit7: string = "201 Created"
+        server_send_status(afd, __lit7)
+    } else {
+        // GET, check if there's content to serve
+        // For now, return 404 (no real file serving)
+        let __lit8: string = "404 Not Found"
+        server_send_status(afd, __lit8)
+    }
+}
+
+// ── DELETE handler ──────────────────────────────────────────────────────
+
+// Handle DELETE: remove entry from tree. Stub: always returns 204.
+
+// ── MAIN: Handle a WebDAV request ───────────────────────────────────────
+
+pub fn dav_handle(afd: i64, req: Bytes) {
+    let method_buf = bytes_new()
+    bytes_append(method_buf, http_method(req))
+
+    // Match method
+    let __lit11: string = "OPTIONS"
+    let __lit12: string = "PROPFIND"
+    let __lit13: string = "MKCOL"
+    let __lit14: string = "DELETE"
+    let __lit15: string = "PUT"
+    let __lit17: string = "GET"
+    if method_starts_with(method_buf, __lit11) {
+        let server_options = fn(afd: i64) {
+            let h = bytes_new()
+            let __lit0: string = "HTTP/1.1 200 OK\r\nDAV: 1,2\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
+            bytes_append_cstr(h, __lit0)
+            write_buf(afd, bytes_data(h), bytes_len(h))
+        }
+        server_options(afd)
+    } else if method_starts_with(method_buf, __lit12) {
+        server_propfind(afd)
+    } else if method_starts_with(method_buf, __lit13) {
+        let server_mkcol = fn(afd: i64) {
+            let __lit6: string = "201 Created"
+            server_send_status(afd, __lit6)
+        }
+        server_mkcol(afd)
+    } else if method_starts_with(method_buf, __lit14) {
+        let server_delete = fn(afd: i64) {
+            let __lit9: string = "204 No Content"
+            server_send_status(afd, __lit9)
+        }
+        server_delete(afd)
+    } else if method_starts_with(method_buf, __lit15) {
+        // The body is not stored: the stub accepts it and answers 201.
+        let __lit16: string = "201 Created"
+        server_send_status(afd, __lit16)
+    } else if method_starts_with(method_buf, __lit17) {
+        let __lit18: string = "404 Not Found"
+        server_send_status(afd, __lit18)
+    } else {
+        let __lit19: string = "501 Not Implemented"
+        server_send_status(afd, __lit19)
+    }
+}

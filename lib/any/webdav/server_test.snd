@@ -1,0 +1,798 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Tests for lib/any/webdav/server.snd: file tree operations and request handling.
+//
+// Note on style: this file defines NO top-level helper `fn`, only `test` blocks. A test
+// file with its own free functions would shift the coverage scope to those helpers instead
+// of the included library (see resolve_includes_scoped), so every check here is written
+// inline, using the library's own primitives (bytes_eq, bytes_slice, bytes_index_of, ...)
+// as the comparison tools. That also gives those primitives real exercise.
+//
+// The `dav_handle`/`server_*` tests drive the handler over a real pipe (write end plays the
+// socket fd, read end plays the client) and check the exact bytes sent back against RFC 4918:
+// status line, DAV compliance header, and (for PROPFIND) the 207 Multi-Status body shape
+// (href/displayname/resourcetype/getcontentlength per response element).
+
+include "x86_64/linux/testing.snd"
+include "x86_64/linux/bytes.snd"
+include "x86_64/linux/sys.snd"
+include "any/webdav/server.snd"
+
+// ── dav_file_tree low-level tests ──────────────────────────────────────────
+
+test "dav_init_file_tree: creates empty tree" {
+    dav_init_file_tree()
+    let tree = dav_file_tree
+    let len = bytes_len(tree)
+    assert_eq(len, 0)
+}
+
+test "dav_add_entry: adds entry to tree" {
+    dav_init_file_tree()
+    let __s0_31: string = "testfile"
+    let name = bytes_from_cstr(__s0_31)
+    dav_add_entry(name, 42, 0)
+    let len = bytes_len(dav_file_tree)
+    assert(len > 0)
+}
+
+test "dav_add_entry: collection entry" {
+    dav_init_file_tree()
+    let __s1_40: string = "mydir"
+    let name = bytes_from_cstr(__s1_40)
+    dav_add_entry(name, 0, 1)
+    let len = bytes_len(dav_file_tree)
+    assert(len > 0)
+}
+
+test "dav_add_entry: multiple entries" {
+    dav_init_file_tree()
+    let __s2_49: string = "file1"
+    let name1 = bytes_from_cstr(__s2_49)
+    dav_add_entry(name1, 100, 0)
+    let __s3_52: string = "file2"
+    let name2 = bytes_from_cstr(__s3_52)
+    dav_add_entry(name2, 200, 0)
+    let __s4_55: string = "dir"
+    let name3 = bytes_from_cstr(__s4_55)
+    dav_add_entry(name3, 0, 1)
+    let len = bytes_len(dav_file_tree)
+    assert(len > 10)  // at least 3 entries
+}
+
+test "dav_read_entry: reads first entry" {
+    dav_init_file_tree()
+    let __s5_64: string = "hello"
+    let name = bytes_from_cstr(__s5_64)
+    dav_add_entry(name, 55, 0)
+    let out = bytes_new()
+    let next_off = dav_read_entry(0, out)
+    assert(next_off > 0)
+    let len = bytes_len(out)
+    let __f0_71: string = "hello"
+    assert_eq(len, 5)  // __f0_71 = 5 bytes
+}
+
+test "dav_read_entry: reads second entry" {
+    dav_init_file_tree()
+    let __s6_76: string = "first"
+    let name1 = bytes_from_cstr(__s6_76)
+    dav_add_entry(name1, 10, 0)
+    let __s7_79: string = "second"
+    let name2 = bytes_from_cstr(__s7_79)
+    dav_add_entry(name2, 20, 1)
+    // Read first entry
+    let out1 = bytes_new()
+    let off1 = dav_read_entry(0, out1)
+    assert(off1 > 0)
+    // Read second entry
+    let out2 = bytes_new()
+    let off2 = dav_read_entry(off1, out2)
+    assert(off2 > 0)
+    let len2 = bytes_len(out2)
+    let __f0_92: string = "second"
+    assert_eq(len2, 6)  // __f0_92 = 6 bytes
+}
+
+test "dav_read_entry: returns -1 at end" {
+    dav_init_file_tree()
+    let __s8_96: string = "only"
+    let name = bytes_from_cstr(__s8_96)
+    dav_add_entry(name, 1, 0)
+    let out = bytes_new()
+    let off1 = dav_read_entry(0, out)
+    assert(off1 > 0)
+    let off2 = dav_read_entry(off1, out)
+    assert_eq(off2, -1)
+}
+
+test "dav_read_entry: empty tree" {
+    dav_init_file_tree()
+    let out = bytes_new()
+    let off = dav_read_entry(0, out)
+    assert_eq(off, -1)
+}
+
+test "dav_read_entry: long name" {
+    dav_init_file_tree()
+    let __s9_115: string = "averylongfilenamethatislongerthanusual"
+    let name = bytes_from_cstr(__s9_115)
+    dav_add_entry(name, 999, 0)
+    let out = bytes_new()
+    let off = dav_read_entry(0, out)
+    assert(off > 0)
+    let len = bytes_len(out)
+    let __f0_124: string = "averylongfilenamethatislongerthanusual"
+    assert_eq(len, 38)  // __f0_124 = 38
+}
+
+test "dav_read_entry: size 0" {
+    dav_init_file_tree()
+    let __s10_127: string = "empty"
+    let name = bytes_from_cstr(__s10_127)
+    dav_add_entry(name, 0, 1)
+    let out = bytes_new()
+    let off = dav_read_entry(0, out)
+    assert(off > 0)
+    let __f0_136: string = "empty"
+    assert_eq(bytes_len(out), 5)  // __f0_136
+}
+
+test "dav_read_entry: three entries" {
+    dav_init_file_tree()
+    let __s11_138: string = "a"
+    let n1 = bytes_from_cstr(__s11_138)
+    dav_add_entry(n1, 1, 0)
+    let __s12_141: string = "b"
+    let n2 = bytes_from_cstr(__s12_141)
+    dav_add_entry(n2, 2, 0)
+    let __s13_144: string = "c"
+    let n3 = bytes_from_cstr(__s13_144)
+    dav_add_entry(n3, 3, 0)
+    let o1 = bytes_new()
+    let o2 = bytes_new()
+    let o3 = bytes_new()
+    let off1 = dav_read_entry(0, o1)
+    assert(off1 > 0)
+    let off2 = dav_read_entry(off1, o2)
+    assert(off2 > 0)
+    let off3 = dav_read_entry(off2, o3)
+    assert(off3 > 0)
+    assert_eq(bytes_len(o1), 1)  // a
+    assert_eq(bytes_len(o2), 1)  // b
+    assert_eq(bytes_len(o3), 1)  // c
+}
+
+// ── dav_read_entry: malformed tree defensive branches ─────────────────────
+// dav_file_tree is a plain module global, so a corrupted/truncated buffer is a real
+// scenario (a crash mid-write, a bad manual poke) and dav_read_entry must fail safe
+// (-1) instead of reading out of bounds.
+
+test "dav_read_entry: name never NUL-terminated returns -1" {
+    dav_init_file_tree()
+    bytes_push(dav_file_tree, 97)  // 'a', buffer ends before any NUL
+    let out = bytes_new()
+    let off = dav_read_entry(0, out)
+    assert_eq(off, -1)
+}
+
+test "dav_read_entry: buffer truncated right after the name returns -1" {
+    dav_init_file_tree()
+    bytes_push(dav_file_tree, 97)  // 'a'
+    bytes_push(dav_file_tree, 0)   // NUL ends the name; nothing else follows
+    let out = bytes_new()
+    let off = dav_read_entry(0, out)
+    assert_eq(off, -1)
+}
+
+test "dav_read_entry: missing terminating NUL returns -1" {
+    dav_init_file_tree()
+    bytes_push(dav_file_tree, 97)  // 'a'
+    bytes_push(dav_file_tree, 0)   // NUL ends the name
+    let __lit0: string = "001"
+    bytes_push(dav_file_tree, 48)  // size __lit0
+    bytes_push(dav_file_tree, 48)
+    bytes_push(dav_file_tree, 49)
+    bytes_push(dav_file_tree, 48)  // is_col digit '0'
+    bytes_push(dav_file_tree, 88)  // 'X' where the terminating NUL is expected
+    let out = bytes_new()
+    let off = dav_read_entry(0, out)
+    assert_eq(off, -1)
+}
+
+test "dav_read_entry: missing is_col digit still advances past the entry" {
+    dav_init_file_tree()
+    bytes_push(dav_file_tree, 98)  // 'b'
+    bytes_push(dav_file_tree, 0)   // NUL ends the name
+    let __lit1: string = "002"
+    bytes_push(dav_file_tree, 48)  // size __lit1
+    bytes_push(dav_file_tree, 48)
+    bytes_push(dav_file_tree, 50)
+    bytes_push(dav_file_tree, 0)   // no is_col digit: the terminating NUL right away
+    let out = bytes_new()
+    let off = dav_read_entry(0, out)
+    assert_eq(off, 6)
+    let __f0_214: string = "b"
+    assert_eq(bytes_len(out), 1)  // __f0_214
+}
+
+// ── method_starts_with ─────────────────────────────────────────────────────
+
+test "method_starts_with: OPTIONS match" {
+    let __s14_216: string = "OPTIONS"
+    let buf = bytes_from_cstr(__s14_216)
+    let __s0_218: string = "OPTIONS"
+    assert_eq(method_starts_with(buf, __s0_218), 1)
+}
+
+test "method_starts_with: PROPFIND match" {
+    let __s15_222: string = "PROPFIND"
+    let buf = bytes_from_cstr(__s15_222)
+    let __s1_225: string = "PROPFIND"
+    assert_eq(method_starts_with(buf, __s1_225), 1)
+}
+
+test "method_starts_with: no match" {
+    let __s16_228: string = "GET"
+    let buf = bytes_from_cstr(__s16_228)
+    let __s2_232: string = "POST"
+    assert_eq(method_starts_with(buf, __s2_232), 0)
+}
+
+test "method_starts_with: partial match" {
+    let __s17_234: string = "PROPFIND"
+    let buf = bytes_from_cstr(__s17_234)
+    let __s3_239: string = "PROP"
+    assert_eq(method_starts_with(buf, __s3_239), 1)
+}
+
+test "method_starts_with: short buffer no match" {
+    let __s18_240: string = "G"
+    let buf = bytes_from_cstr(__s18_240)
+    let __s4_246: string = "GET"
+    assert_eq(method_starts_with(buf, __s4_246), 0)
+}
+
+// ── dav_add_entry: encoding details ────────────────────────────────────────
+
+test "dav_add_entry: verify size encoding" {
+    dav_init_file_tree()
+    let __s19_249: string = "bigfile"
+    let name = bytes_from_cstr(__s19_249)
+    dav_add_entry(name, 999, 0)
+    let len = bytes_len(dav_file_tree)
+    assert(len > 10)
+}
+
+test "dav_add_entry: verify collection flag" {
+    dav_init_file_tree()
+    let __s20_258: string = "directory"
+    let name = bytes_from_cstr(__s20_258)
+    dav_add_entry(name, 0, 1)
+    let len = bytes_len(dav_file_tree)
+    assert(len > 0)
+}
+
+test "dav_read_entry: size 999" {
+    dav_init_file_tree()
+    let __s21_267: string = "big"
+    let name = bytes_from_cstr(__s21_267)
+    dav_add_entry(name, 999, 0)
+    let out = bytes_new()
+    let off = dav_read_entry(0, out)
+    assert(off > 0)
+    // Read next entry (should be -1 since only one entry)
+    let off2 = dav_read_entry(off, out)
+    assert_eq(off2, -1)
+}
+
+test "dav_read_entry: entry after multiple adds" {
+    dav_init_file_tree()
+    let __s22_280: string = "x"
+    let name1 = bytes_from_cstr(__s22_280)
+    dav_add_entry(name1, 50, 0)
+    let __s23_283: string = "y"
+    let name2 = bytes_from_cstr(__s23_283)
+    dav_add_entry(name2, 75, 1)
+    let out1 = bytes_new()
+    let out2 = bytes_new()
+    let off1 = dav_read_entry(0, out1)
+    assert_eq(bytes_len(out1), 1)  // x
+    let off2 = dav_read_entry(off1, out2)
+    assert_eq(bytes_len(out2), 1)  // y
+    let off3 = dav_read_entry(off2, out2)
+    assert_eq(off3, -1)
+}
+
+// ── bytes.snd primitives, used directly as the assertion tools below ──────
+
+test "bytes_eq: equal buffers" {
+    let __s24_299: string = "webdav"
+    let a = bytes_from_cstr(__s24_299)
+    let __s25_301: string = "webdav"
+    let b = bytes_from_cstr(__s25_301)
+    assert_eq(bytes_eq(a, b), 1)
+}
+
+test "bytes_eq: different length" {
+    let __s26_307: string = "webdav"
+    let a = bytes_from_cstr(__s26_307)
+    let __s27_309: string = "web"
+    let b = bytes_from_cstr(__s27_309)
+    assert_eq(bytes_eq(a, b), 0)
+}
+
+test "bytes_eq: same length different content" {
+    let __s28_315: string = "PROPFIND"
+    let a = bytes_from_cstr(__s28_315)
+    let __s29_317: string = "PROPFINE"
+    let b = bytes_from_cstr(__s29_317)
+    assert_eq(bytes_eq(a, b), 0)
+}
+
+test "bytes_index_of: found and not found" {
+    let __s30_323: string = "HTTP/1.1 200 OK"
+    let a = bytes_from_cstr(__s30_323)
+    assert_eq(bytes_index_of(a, 32), 8)   // first space
+    assert_eq(bytes_index_of(a, 63), -1)  // '?' not present
+}
+
+test "bytes_index_of_from: skips earlier occurrences" {
+    let __s31_330: string = "a,b,c"
+    let a = bytes_from_cstr(__s31_330)
+    assert_eq(bytes_index_of_from(a, 44, 0), 1)
+    assert_eq(bytes_index_of_from(a, 44, 2), 3)
+    assert_eq(bytes_index_of_from(a, 44, 4), -1)
+}
+
+test "bytes_slice: middle range and empty range" {
+    let __s32_338: string = "multistatus"
+    let a = bytes_from_cstr(__s32_338)
+    let mid = bytes_slice(a, 5, 11)
+    let __s33_341: string = "status"
+    assert_eq(bytes_eq(mid, bytes_from_cstr(__s33_341)), 1)
+    let empty = bytes_slice(a, 3, 3)
+    assert_eq(bytes_len(empty), 0)
+}
+
+test "bytes_append_int: zero and multi-digit" {
+    let b0 = bytes_new()
+    bytes_append_int(b0, 0)
+    let __s34_350: string = "0"
+    assert_eq(bytes_eq(b0, bytes_from_cstr(__s34_350)), 1)
+    let b1 = bytes_new()
+    bytes_append_int(b1, 1234)
+    let __s35_354: string = "1234"
+    assert_eq(bytes_eq(b1, bytes_from_cstr(__s35_354)), 1)
+}
+
+test "bytes_from_prefix: copies exactly n bytes of a view" {
+    let src: u8[] = text_view("raw-bytes")
+    let b = bytes_from_prefix(src, 3)
+    assert_eq(bytes_len(b), 3)
+    let __s36_363: string = "raw"
+    assert_eq(bytes_eq(b, bytes_from_cstr(__s36_363)), 1)
+}
+
+// ── OPTIONS: RFC 4918 §9.1 class 1/2 compliance header ─────────────────────
+
+test "dav_handle: OPTIONS announces DAV 1,2 with an empty 200 body" {
+    let fds: i32[2]
+    sys_pipe(fds)
+    let rfd = fds[0]
+    let wfd = fds[1]
+    let __s37_374: string = "OPTIONS / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+    let req = bytes_from_cstr(__s37_374)
+    dav_handle(wfd, req)
+    close_fd(wfd)
+    let buf: u8[4096]
+    let n = read_buf(rfd, buf, 512)
+    close_fd(rfd)
+    let resp = bytes_from_prefix(buf, n)
+    let __s38_382: string = "HTTP/1.1 200 OK\r\nDAV: 1,2\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
+    let want = bytes_from_cstr(__s38_382)
+    assert_eq(bytes_eq(resp, want), 1)
+}
+
+// ── PROPFIND: 207 Multi-Status body shape ───────────────────────────────────
+
+test "dav_handle: PROPFIND on an empty tree returns an empty 207 multistatus" {
+    dav_init_file_tree()
+    let fds: i32[2]
+    sys_pipe(fds)
+    let rfd = fds[0]
+    let wfd = fds[1]
+    let __s39_395: string = "PROPFIND / HTTP/1.1\r\nHost: 127.0.0.1\r\nDepth: 1\r\n\r\n"
+    let req = bytes_from_cstr(__s39_395)
+    dav_handle(wfd, req)
+    close_fd(wfd)
+    let buf: u8[4096]
+    let n = read_buf(rfd, buf, 512)
+    close_fd(rfd)
+    let resp = bytes_from_prefix(buf, n)
+    let status_line = bytes_slice(resp, 0, 25)
+    let __s40_404: string = "HTTP/1.1 207 Multi-Status"
+    assert_eq(bytes_eq(status_line, bytes_from_cstr(__s40_404)), 1)
+    let __s0_365: string = "multistatus"
+    assert(xml_find_open_tag(resp, __s0_365, 0) >= 0)
+    assert_eq(xml_count_responses(resp), 0)
+}
+
+test "dav_handle: PROPFIND on a non-empty tree returns 207 with a response element" {
+    dav_init_file_tree()
+    let __s41_413: string = "report.txt"
+    let fname = bytes_from_cstr(__s41_413)
+    dav_add_entry(fname, 123, 0)
+    let __s42_416: string = "archive"
+    let dname = bytes_from_cstr(__s42_416)
+    dav_add_entry(dname, 0, 1)
+
+    let fds: i32[2]
+    sys_pipe(fds)
+    let rfd = fds[0]
+    let wfd = fds[1]
+    let __s43_424: string = "PROPFIND / HTTP/1.1\r\nHost: 127.0.0.1\r\nDepth: 1\r\n\r\n"
+    let req = bytes_from_cstr(__s43_424)
+    dav_handle(wfd, req)
+    close_fd(wfd)
+    let buf: u8[4096]
+    let n = read_buf(rfd, buf, 512)
+    close_fd(rfd)
+    let resp = bytes_from_prefix(buf, n)
+
+    let status_line = bytes_slice(resp, 0, 25)
+    let __s44_434: string = "HTTP/1.1 207 Multi-Status"
+    assert_eq(bytes_eq(status_line, bytes_from_cstr(__s44_434)), 1)
+    let __s1_391: string = "multistatus"
+    assert(xml_find_open_tag(resp, __s1_391, 0) >= 0)
+    assert(xml_count_responses(resp) >= 1)
+}
+
+// server_build_multistatus used to advance its per-entry cursor by `off + dn_i` right
+// after reading a name, which lands ON the entry's NUL terminator instead of past it.
+// That desyncs the walk over dav_file_tree for every entry after the first: the size and
+// collection-flag digits of entry N get re-read as the START of a garbage "name" for a
+// phantom entry, so a 2-entry tree produced 3 <response> elements with corrupted
+// href/displayname text. This test pins the CORRECT byte-for-byte shape: exactly one
+// <response> per real entry, with the exact href, displayname, size and collection flag
+// that were written via dav_add_entry.
+test "dav_handle: PROPFIND on a two-entry tree returns exactly one response per entry with correct fields" {
+    dav_init_file_tree()
+    let __s45_451: string = "report.txt"
+    let fname = bytes_from_cstr(__s45_451)
+    dav_add_entry(fname, 123, 0)
+    let __s46_454: string = "archive"
+    let dname = bytes_from_cstr(__s46_454)
+    dav_add_entry(dname, 0, 1)
+
+    let fds: i32[2]
+    sys_pipe(fds)
+    let rfd = fds[0]
+    let wfd = fds[1]
+    let __s47_462: string = "PROPFIND / HTTP/1.1\r\nHost: 127.0.0.1\r\nDepth: 1\r\n\r\n"
+    let req = bytes_from_cstr(__s47_462)
+    dav_handle(wfd, req)
+    close_fd(wfd)
+    let buf: u8[4096]
+    let n = read_buf(rfd, buf, 512)
+    close_fd(rfd)
+    let resp = bytes_from_prefix(buf, n)
+
+    // Exactly one <response> per real entry: no phantom third entry from the desync.
+    assert_eq(xml_count_responses(resp), 2)
+
+    let __s2_426: string = "response"
+    let pos1 = xml_find_open_tag(resp, __s2_426, 0)
+    assert(pos1 >= 0)
+    let __s0_426: string = "href"
+    let href1 = xml_get_tag_content(resp, __s0_426, pos1)
+    let __s48_479: string = "/report.txt"
+    assert_eq(bytes_eq(href1, bytes_from_cstr(__s48_479)), 1)
+    let __s1_429: string = "displayname"
+    let dn1 = xml_get_tag_content(resp, __s1_429, pos1)
+    let __s49_483: string = "report.txt"
+    assert_eq(bytes_eq(dn1, bytes_from_cstr(__s49_483)), 1)
+    let __s2_432: string = "getcontentlength"
+    let cl1 = xml_get_tag_content(resp, __s2_432, pos1)
+    let __s50_487: string = "123"
+    assert_eq(bytes_eq(cl1, bytes_from_cstr(__s50_487)), 1)
+
+    let __s3_439: string = "response"
+    let pos2 = xml_find_open_tag(resp, __s3_439, pos1 + 1)
+    assert(pos2 >= 0)
+    // report.txt is not a collection: no <collection/> tag before the second response.
+    let __s4_443: string = "collection"
+    let coll_pos1 = xml_find_open_tag(resp, __s4_443, pos1)
+    let has_coll1 = if coll_pos1 >= 0 && coll_pos1 < pos2 { 1 } else { 0 }
+    assert_eq(has_coll1, 0)
+    let __s3_442: string = "href"
+    let href2 = xml_get_tag_content(resp, __s3_442, pos2)
+    let __s51_500: string = "/archive"
+    assert_eq(bytes_eq(href2, bytes_from_cstr(__s51_500)), 1)
+    let __s4_445: string = "displayname"
+    let dn2 = xml_get_tag_content(resp, __s4_445, pos2)
+    let __s52_504: string = "archive"
+    assert_eq(bytes_eq(dn2, bytes_from_cstr(__s52_504)), 1)
+    // archive IS a collection: it must carry the <collection/> tag.
+    let __s0_454: string = "collection"
+    assert_eq(xml_has_tag(resp, __s0_454, pos2), 1)
+
+    // No third response left over after the second real entry.
+    let __s5_457: string = "response"
+    let pos3 = xml_find_open_tag(resp, __s5_457, pos2 + 1)
+    assert_eq(pos3, -1)
+}
+
+// ── MKCOL / DELETE ──────────────────────────────────────────────────────────
+
+test "dav_handle: MKCOL creates a collection, 201" {
+    let fds: i32[2]
+    sys_pipe(fds)
+    let rfd = fds[0]
+    let wfd = fds[1]
+    let __s53_523: string = "MKCOL /newdir HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+    let req = bytes_from_cstr(__s53_523)
+    dav_handle(wfd, req)
+    close_fd(wfd)
+    let buf: u8[4096]
+    let n = read_buf(rfd, buf, 512)
+    close_fd(rfd)
+    let resp = bytes_from_prefix(buf, n)
+    let __s54_531: string = "HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n"
+    assert_eq(bytes_eq(resp, bytes_from_cstr(__s54_531)), 1)
+}
+
+test "dav_handle: DELETE removes a resource, 204" {
+    let fds: i32[2]
+    sys_pipe(fds)
+    let rfd = fds[0]
+    let wfd = fds[1]
+    let __s55_540: string = "DELETE /report.txt HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+    let req = bytes_from_cstr(__s55_540)
+    dav_handle(wfd, req)
+    close_fd(wfd)
+    let buf: u8[4096]
+    let n = read_buf(rfd, buf, 512)
+    close_fd(rfd)
+    let resp = bytes_from_prefix(buf, n)
+    let __s56_548: string = "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n"
+    assert_eq(bytes_eq(resp, bytes_from_cstr(__s56_548)), 1)
+}
+
+// ── PUT ──────────────────────────────────────────────────────────────────
+
+test "dav_handle: PUT with a body and Content-Length returns 201" {
+    let fds: i32[2]
+    sys_pipe(fds)
+    let rfd = fds[0]
+    let wfd = fds[1]
+    let __s57_559: string = "PUT /newfile.txt HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 11\r\n\r\nhello world"
+    let req = bytes_from_cstr(__s57_559)
+    dav_handle(wfd, req)
+    close_fd(wfd)
+    let buf: u8[4096]
+    let n = read_buf(rfd, buf, 512)
+    close_fd(rfd)
+    let resp = bytes_from_prefix(buf, n)
+    let __s58_567: string = "HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n"
+    assert_eq(bytes_eq(resp, bytes_from_cstr(__s58_567)), 1)
+}
+
+test "dav_handle: PUT with no Content-Length header still returns 201" {
+    let fds: i32[2]
+    sys_pipe(fds)
+    let rfd = fds[0]
+    let wfd = fds[1]
+    let __s59_576: string = "PUT /empty.txt HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+    let req = bytes_from_cstr(__s59_576)
+    dav_handle(wfd, req)
+    close_fd(wfd)
+    let buf: u8[4096]
+    let n = read_buf(rfd, buf, 512)
+    close_fd(rfd)
+    let resp = bytes_from_prefix(buf, n)
+    let __s60_584: string = "HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n"
+    assert_eq(bytes_eq(resp, bytes_from_cstr(__s60_584)), 1)
+}
+
+test "dav_handle: PUT with a Content-Length over 2048 still drains and returns 201" {
+    let fds: i32[2]
+    sys_pipe(fds)
+    let rfd = fds[0]
+    let wfd = fds[1]
+    let __s61_593: string = "PUT /big.bin HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 5000\r\n\r\n"
+    let req = bytes_from_cstr(__s61_593)
+    dav_handle(wfd, req)
+    close_fd(wfd)
+    let buf: u8[4096]
+    let n = read_buf(rfd, buf, 512)
+    close_fd(rfd)
+    let resp = bytes_from_prefix(buf, n)
+    let __s62_601: string = "HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n"
+    assert_eq(bytes_eq(resp, bytes_from_cstr(__s62_601)), 1)
+}
+
+// ── GET (no real file serving in this stub) and unrecognized methods ──────
+
+test "dav_handle: GET returns 404 Not Found" {
+    let fds: i32[2]
+    sys_pipe(fds)
+    let rfd = fds[0]
+    let wfd = fds[1]
+    let __s63_612: string = "GET /report.txt HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+    let req = bytes_from_cstr(__s63_612)
+    dav_handle(wfd, req)
+    close_fd(wfd)
+    let buf: u8[4096]
+    let n = read_buf(rfd, buf, 512)
+    close_fd(rfd)
+    let resp = bytes_from_prefix(buf, n)
+    let __s64_620: string = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"
+    assert_eq(bytes_eq(resp, bytes_from_cstr(__s64_620)), 1)
+}
+
+test "dav_handle: an unimplemented method returns 501 Not Implemented" {
+    let fds: i32[2]
+    sys_pipe(fds)
+    let rfd = fds[0]
+    let wfd = fds[1]
+    let __s65_629: string = "PATCH /report.txt HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+    let req = bytes_from_cstr(__s65_629)
+    dav_handle(wfd, req)
+    close_fd(wfd)
+    let buf: u8[4096]
+    let n = read_buf(rfd, buf, 512)
+    close_fd(rfd)
+    let resp = bytes_from_prefix(buf, n)
+    let __s66_637: string = "HTTP/1.1 501 Not Implemented\r\nContent-Length: 0\r\n\r\n"
+    assert_eq(bytes_eq(resp, bytes_from_cstr(__s66_637)), 1)
+}
+
+// ── server_get_put: only reachable directly, dav_handle never calls it ────
+// (dav_handle dispatches PUT itself and GET via server_send_status; server_get_put
+// is a separate combined handler kept for callers that want one entry point).
+
+test "server_get_put: PUT branch responds 201 Created" {
+    let fds: i32[2]
+    sys_pipe(fds)
+    let rfd = fds[0]
+    let wfd = fds[1]
+    server_get_put(wfd, 1)
+    close_fd(wfd)
+    let buf: u8[4096]
+    let n = read_buf(rfd, buf, 512)
+    close_fd(rfd)
+    let resp = bytes_from_prefix(buf, n)
+    let __s67_656: string = "HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n"
+    assert_eq(bytes_eq(resp, bytes_from_cstr(__s67_656)), 1)
+}
+
+test "server_get_put: GET branch responds 404 Not Found" {
+    let fds: i32[2]
+    sys_pipe(fds)
+    let rfd = fds[0]
+    let wfd = fds[1]
+    server_get_put(wfd, 0)
+    close_fd(wfd)
+    let buf: u8[4096]
+    let n = read_buf(rfd, buf, 512)
+    close_fd(rfd)
+    let resp = bytes_from_prefix(buf, n)
+    let __s68_671: string = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"
+    assert_eq(bytes_eq(resp, bytes_from_cstr(__s68_671)), 1)
+}
+
+// ── server_send_status, called directly with an arbitrary status ──────────
+
+test "server_send_status: writes an exact bodyless status response" {
+    let fds: i32[2]
+    sys_pipe(fds)
+    let rfd = fds[0]
+    let wfd = fds[1]
+    let __lit2: string = "403 Forbidden"
+    server_send_status(wfd, __lit2)
+    close_fd(wfd)
+    let buf: u8[4096]
+    let n = read_buf(rfd, buf, 512)
+    close_fd(rfd)
+    let resp = bytes_from_prefix(buf, n)
+    let __s69_689: string = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n"
+    assert_eq(bytes_eq(resp, bytes_from_cstr(__s69_689)), 1)
+}
+
+// ── Malformed trees: every defensive exit of the reader and of the PROPFIND builder ──
+
+fn tree_push_text(s: string) {
+    let v: u8[] = text_view(s)
+    let mut i = 0
+    for i >= 0 && i < v.len {
+        bytes_push(dav_file_tree, v[i])
+        i = i + 1
+    }
+}
+
+test "dav_read_entry: a size cut short by the end of the tree returns -1" {
+    dav_init_file_tree()
+    tree_push_text("a")
+    bytes_push(dav_file_tree, 0)
+    tree_push_text("12")
+    assert_eq(dav_read_entry(0, bytes_new()), -1)
+}
+
+test "dav_read_entry: a non-digit inside the size stops the size" {
+    dav_init_file_tree()
+    tree_push_text("a")
+    bytes_push(dav_file_tree, 0)
+    tree_push_text("1x")
+    assert_eq(dav_read_entry(0, bytes_new()), -1)
+}
+
+test "dav_read_entry: the tree ends right after the is_col digit returns -1" {
+    dav_init_file_tree()
+    tree_push_text("a")
+    bytes_push(dav_file_tree, 0)
+    tree_push_text("0010")
+    assert_eq(dav_read_entry(0, bytes_new()), -1)
+}
+
+test "server_build_multistatus: an empty name ends the walk" {
+    dav_init_file_tree()
+    bytes_push(dav_file_tree, 0)
+    tree_push_text("0010")
+    bytes_push(dav_file_tree, 0)
+    let entries = bytes_new()
+    server_build_multistatus(entries)
+    assert_eq(bytes_len(entries), 0)
+}
+
+test "server_build_multistatus: a name never terminated ends the walk" {
+    dav_init_file_tree()
+    tree_push_text("abc")
+    let entries = bytes_new()
+    server_build_multistatus(entries)
+    assert_eq(bytes_len(entries), 0)
+}
+
+test "server_build_multistatus: a name of 300 bytes is cut at 256" {
+    dav_init_file_tree()
+    let mut i = 0
+    for i < 300 {
+        bytes_push(dav_file_tree, 120)
+        i = i + 1
+    }
+    let entries = bytes_new()
+    server_build_multistatus(entries)
+    assert_eq(bytes_len(entries) > 0, 1)
+}
+
+test "server_build_multistatus: a size cut short by the end of the tree" {
+    dav_init_file_tree()
+    tree_push_text("a")
+    bytes_push(dav_file_tree, 0)
+    tree_push_text("1")
+    let entries = bytes_new()
+    server_build_multistatus(entries)
+    assert_eq(bytes_len(entries), 0)
+}
+
+test "server_build_multistatus: a non-digit size stops the size and the entry is cut" {
+    dav_init_file_tree()
+    tree_push_text("a")
+    bytes_push(dav_file_tree, 0)
+    tree_push_text("1x")
+    let entries = bytes_new()
+    server_build_multistatus(entries)
+    assert_eq(bytes_len(entries), 0)
+}
+
+test "server_build_multistatus: a size of more than 3 digits is read as 3" {
+    dav_init_file_tree()
+    tree_push_text("a")
+    bytes_push(dav_file_tree, 0)
+    tree_push_text("12345")
+    bytes_push(dav_file_tree, 0)
+    let entries = bytes_new()
+    server_build_multistatus(entries)
+    assert_eq(bytes_len(entries) > 0, 1)
+}

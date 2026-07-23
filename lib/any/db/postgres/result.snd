@@ -1,0 +1,115 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// lib/any/db/postgres/result.snd: assembling a query result from backend messages.
+//
+// This is the socket-free core of the client: `pg_result_absorb` folds one already-read
+// backend message (RowDescription, DataRow, CommandComplete, ErrorResponse, ReadyForQuery)
+// into a result value, and the `pgx_*` accessors read it out. The socket adapter
+// (client.snd) only has to read framed messages and feed them here, which keeps this
+// logic unit-testable without a network.
+//
+// The cells are kept row-major in `cells`; a SQL NULL is an empty entry whose slot in `nulls`
+// is 1, which is how a NULL stays apart from an empty string.
+
+include "any/db/postgres/wire.snd"
+include "x86_64/linux/heap.snd"
+include "x86_64/linux/vec.snd"
+
+pub struct PgResult {
+    ok: i64,                    // 1 = ok, 0 = the server sent an ErrorResponse
+    ncols: i64,                 // column count from RowDescription
+    cmd: *Bytes,                // CommandComplete tag (empty if none yet)
+    err: *Bytes,                // ErrorResponse message (empty if none)
+    sqlstate: *Bytes,           // ErrorResponse SQLSTATE, e.g. "23505" (empty if none)
+    cells: *Vec<*Bytes>,
+    nulls: *Vec<i64>
+}
+
+// A fresh, empty result (ok until an ErrorResponse arrives).
+fn pg_result_new() -> *PgResult {
+    let r = heap_alloc(56) as *PgResult
+    r.ok = 1
+    r.ncols = 0
+    r.cmd = bytes_new()
+    r.err = bytes_new()
+    r.sqlstate = bytes_new()
+    r.cells = vec_new<*Bytes>()
+    r.nulls = vec_new<i64>()
+    r
+}
+
+// Folds one framed backend message into `r`. Returns 1 if the message ends the query
+// cycle (ReadyForQuery), so the caller stops reading; 0 otherwise.
+fn pg_result_absorb(r: *PgResult, msg: Bytes) -> i64 {
+    let t = pg_msg_type(msg)
+    if t == 84 {                                    // 'T' RowDescription
+        r.ncols = pg_rowdesc_ncols(msg)
+    }
+    if t == 68 {                                    // 'D' DataRow
+        let n = pg_datarow_nfields(msg)
+        let mut i = 0
+        for i < n {
+            vec_push<*Bytes>(r.cells, pg_datarow_field(msg, i))
+            if pg_datarow_field_len(msg, i) < 0 {
+                vec_push<i64>(r.nulls, 1)           // SQL NULL
+            } else {
+                vec_push<i64>(r.nulls, 0)
+            }
+            i = i + 1
+        }
+    }
+    if t == 67 {                                    // 'C' CommandComplete
+        r.cmd = pg_cmdcomplete_tag(msg)
+    }
+    if t == 69 {                                    // 'E' ErrorResponse
+        r.ok = 0
+        r.err = pg_error_field(msg, 77)             // 'M' human-readable message
+        r.sqlstate = pg_error_field(msg, 67)        // 'C' SQLSTATE
+    }
+    if t == 90 { return 1 }                         // 'Z' ReadyForQuery ends the cycle
+    0
+}
+
+// --- pgx result accessors ---
+
+fn pgx_res_ok(r: PgResult) -> i64 { r.ok }
+fn pgx_ncols(r: PgResult) -> i64 { r.ncols }
+
+// Row count = cells / columns (0 when there was no RowDescription, e.g. an INSERT).
+fn pgx_nrows(r: PgResult) -> i64 {
+    if r.ncols <= 0 { return 0 }
+    vec_len<*Bytes>(r.cells) / r.ncols
+}
+
+fn pgx_res_cmd(r: PgResult) -> *Bytes { r.cmd }                // CommandComplete tag (or empty)
+fn pgx_res_error(r: PgResult) -> *Bytes { r.err }              // ErrorResponse message (or empty)
+
+// The SQLSTATE of the last ErrorResponse (e.g. "23505"), empty when the statement succeeded.
+// Read it instead of matching the message text to decide what to do about a failure.
+fn pgx_res_sqlstate(r: PgResult) -> *Bytes { r.sqlstate }
+
+// The cell number of (row, col), or -1 outside the result.
+fn pg_cell_index(r: PgResult, row: i64, col: i64) -> i64 {
+    if r.ncols <= 0 { return -1 }
+    if col < 0 || col >= r.ncols { return -1 }
+    let idx = row * r.ncols + col
+    if idx < 0 { return -1 }
+    if idx >= vec_len<*Bytes>(r.cells) { return -1 }
+    idx
+}
+
+// The value at (row, col); empty for a SQL NULL or an out-of-range cell.
+fn pgx_val(r: PgResult, row: i64, col: i64) -> *Bytes {
+    let idx = pg_cell_index(r, row, col)
+    if idx < 0 { return bytes_new() }
+    vec_get<*Bytes>(r.cells, idx)
+}
+
+// 1 when the cell at (row, col) is a SQL NULL or lies outside the result, 0 for a value
+// (an empty string is a value).
+fn pgx_is_null(r: PgResult, row: i64, col: i64) -> i64 {
+    let idx = pg_cell_index(r, row, col)
+    if idx < 0 { return 1 }
+    vec_get<i64>(r.nulls, idx)
+}

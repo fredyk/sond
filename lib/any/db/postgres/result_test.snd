@@ -1,0 +1,107 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Test of db/postgres/result.snd: assembling a query result from backend messages,
+// driven with hand-built messages (no socket). Covers the row/column model, SQL NULL,
+// the command tag, the ReadyForQuery end signal, and the ErrorResponse path.
+
+include "any/db/postgres/result.snd"
+include "x86_64/linux/testing.snd"
+
+// A RowDescription 'T' message announcing `n` columns (only the count matters to the result).
+fn rt_rowdesc(n: i64) -> *Bytes {
+    let p = bytes_new()
+    pg_put_u16be(p, n)
+    pg_frame(84, p)
+}
+
+// A DataRow 'D' with two fields; a negative length encodes SQL NULL.
+fn rt_datarow2(a: string, alen: i64, b: string, blen: i64) -> *Bytes {
+    let p = bytes_new()
+    pg_put_u16be(p, 2)
+    if alen < 0 {
+        pg_put_u32be(p, 0xffffffff)
+    } else {
+        pg_put_u32be(p, alen)
+        bytes_append_str(p, a)
+    }
+    if blen < 0 {
+        pg_put_u32be(p, 0xffffffff)
+    } else {
+        pg_put_u32be(p, blen)
+        bytes_append_str(p, b)
+    }
+    pg_frame(68, p)
+}
+
+fn rt_ready() -> *Bytes {
+    let p = bytes_new()
+    bytes_push(p, 73)                               // 'I' (idle)
+    pg_frame(90, p)
+}
+
+test "pg result: rows, columns, NULL, tag and end signal" {
+    let cc = bytes_new()
+    pg_put_cstr(cc, "SELECT 2")
+
+    let r = pg_result_new()
+    assert_eq(pg_result_absorb(r, rt_rowdesc(2)), 0)
+    assert_eq(pg_result_absorb(r, rt_datarow2("1", 1, "alice", 5)), 0)
+    assert_eq(pg_result_absorb(r, rt_datarow2("2", 1, "", -1)), 0)
+    assert_eq(pg_result_absorb(r, pg_frame(67, cc)), 0)
+    assert_eq(pg_result_absorb(r, rt_ready()), 1)   // ReadyForQuery ends the cycle
+
+    assert_eq(pgx_res_ok(r), 1)
+    assert_eq(pgx_ncols(r), 2)
+    assert_eq(pgx_nrows(r), 2)
+    assert(bytes_eq(pgx_val(r, 0, 0), bytes_from_str("1")))
+    assert(bytes_eq(pgx_val(r, 0, 1), bytes_from_str("alice")))
+    assert(bytes_eq(pgx_val(r, 1, 0), bytes_from_str("2")))
+    assert_eq(pgx_is_null(r, 0, 0), 0)
+    assert_eq(pgx_is_null(r, 1, 1), 1)              // SQL NULL
+    assert_eq(bytes_len(pgx_val(r, 1, 1)), 0)
+    assert(bytes_eq(pgx_res_cmd(r), bytes_from_str("SELECT 2")))
+    assert_eq(bytes_len(pgx_res_error(r)), 0)
+    assert_eq(bytes_len(pgx_res_sqlstate(r)), 0)
+}
+
+test "pg result: an empty string is a value, not a NULL" {
+    let r = pg_result_new()
+    pg_result_absorb(r, rt_rowdesc(2))
+    pg_result_absorb(r, rt_datarow2("", 0, "x", 1))
+    assert_eq(pgx_is_null(r, 0, 0), 0)
+    assert_eq(bytes_len(pgx_val(r, 0, 0)), 0)
+}
+
+test "pg result: out-of-range cells read as NULL" {
+    let r = pg_result_new()
+    pg_result_absorb(r, rt_rowdesc(2))
+    pg_result_absorb(r, rt_datarow2("1", 1, "a", 1))
+    assert_eq(pgx_is_null(r, 5, 0), 1)              // row too high
+    assert_eq(pgx_is_null(r, -1, 0), 1)             // negative row
+    assert_eq(pgx_is_null(r, 0, 2), 1)              // column too high
+    assert_eq(pgx_is_null(r, 0, -1), 1)             // negative column
+    assert_eq(bytes_len(pgx_val(r, 5, 0)), 0)
+}
+
+test "pg result: an ErrorResponse marks the result failed and captures message and SQLSTATE" {
+    let p = bytes_new()
+    bytes_push(p, 67)                               // 'C'
+    pg_put_cstr(p, "23505")
+    bytes_push(p, 77)                               // 'M'
+    pg_put_cstr(p, "boom")
+    bytes_push(p, 0)                                // fields terminator
+
+    let r = pg_result_new()
+    pg_result_absorb(r, pg_frame(69, p))
+    assert_eq(pgx_res_ok(r), 0)
+    assert(bytes_eq(pgx_res_error(r), bytes_from_str("boom")))
+    assert(bytes_eq(pgx_res_sqlstate(r), bytes_from_str("23505")))
+}
+
+test "pg result: an empty result reads as zero rows and NULL cells" {
+    let r = pg_result_new()
+    assert_eq(pgx_nrows(r), 0)                      // ncols 0 -> no rows
+    assert_eq(pgx_is_null(r, 0, 0), 1)
+    assert_eq(bytes_len(pgx_val(r, 0, 0)), 0)
+}

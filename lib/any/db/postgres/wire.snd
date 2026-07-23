@@ -1,0 +1,213 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// lib/any/db/postgres/wire.snd: the PostgreSQL frontend/backend wire protocol v3
+// message layer (the byte encoding, no sockets). All integers are network byte order
+// (big-endian). The socket-facing client (client.snd) frames I/O with these helpers.
+//
+// Every message is a `*Bytes`. Frontend messages built here: StartupMessage (no type byte,
+// carries the protocol version 3.0 and the user/database parameters), Query ('Q'), and the two
+// SASL messages ('p'). Backend messages are `type(1) | length(int32, includes itself) |
+// payload`; the readers take a whole framed message and an offset, and answer 0 (or an empty
+// value) outside the message instead of failing, so a short or hostile message cannot
+// read past its end.
+
+include "x86_64/linux/bytes.snd"
+
+let PG_PROTO_V3 = 196608        // 0x00030000, protocol major 3 minor 0
+
+// Appends `v` as a 4-byte big-endian integer.
+fn pg_put_u32be(b: *Bytes, v: i64) {
+    bytes_push(b, (v >> 24) & 0xff)
+    bytes_push(b, (v >> 16) & 0xff)
+    bytes_push(b, (v >> 8) & 0xff)
+    bytes_push(b, v & 0xff)
+}
+
+// Appends `v` as a 2-byte big-endian integer.
+fn pg_put_u16be(b: *Bytes, v: i64) {
+    bytes_push(b, (v >> 8) & 0xff)
+    bytes_push(b, v & 0xff)
+}
+
+// Reads the 4-byte big-endian integer at `at`.
+fn pg_get_u32be(b: Bytes, at: i64) -> i64 {
+    (bytes_get(b, at) << 24) | (bytes_get(b, at + 1) << 16) | (bytes_get(b, at + 2) << 8) | bytes_get(b, at + 3)
+}
+
+// Reads the 2-byte big-endian integer at `at`.
+fn pg_get_u16be(b: Bytes, at: i64) -> i64 {
+    (bytes_get(b, at) << 8) | bytes_get(b, at + 1)
+}
+
+// Reads a SIGNED 4-byte big-endian integer (a DataRow field length uses -1 for NULL).
+fn pg_get_i32be(b: Bytes, at: i64) -> i64 {
+    let v = pg_get_u32be(b, at)
+    if v >= 2147483648 { v - 4294967296 } else { v }
+}
+
+// Frames `body` as a message: the type byte `kind` (none when 0), then the int32 length, which
+// counts itself and the body but not the type byte.
+fn pg_frame(kind: i64, body: Bytes) -> *Bytes {
+    let out = bytes_new()
+    if kind != 0 { bytes_push(out, kind) }
+    pg_put_u32be(out, bytes_len(body) + 4)
+    bytes_append(out, body)
+    out
+}
+
+// Appends `s` and its terminating NUL.
+fn pg_put_cstr(b: *Bytes, s: string) {
+    bytes_append_str(b, s)
+    bytes_push(b, 0)
+}
+
+// A StartupMessage for `user`/`db`. Layout:
+//   int32 length | int32 196608 | "user\0"<user>"\0" "database\0"<db>"\0" "\0"
+fn pg_startup(user: string, db: string) -> *Bytes {
+    let body = bytes_new()
+    pg_put_u32be(body, PG_PROTO_V3)
+    pg_put_cstr(body, "user")
+    pg_put_cstr(body, user)
+    pg_put_cstr(body, "database")
+    pg_put_cstr(body, db)
+    bytes_push(body, 0)                              // empty key terminates the parameter list
+    pg_frame(0, body)
+}
+
+// A Simple Query ('Q') for `sql`. Layout: 'Q' | int32 length | <sql>"\0"
+fn pg_query(sql: string) -> *Bytes {
+    let body = bytes_new()
+    pg_put_cstr(body, sql)
+    pg_frame(81, body)
+}
+
+// A SASLInitialResponse ('p') carrying the SASL `mech` name and the initial response `resp`
+// (the client-first-message). Layout:
+//   'p' | int32 length | mechanism-cstr | int32 initial-response-length | initial-response
+fn pg_sasl_initial(mech: string, resp: Bytes) -> *Bytes {
+    let body = bytes_new()
+    pg_put_cstr(body, mech)
+    pg_put_u32be(body, bytes_len(resp))
+    bytes_append(body, resp)
+    pg_frame(112, body)
+}
+
+// A SASLResponse ('p') carrying the client-final message `data`. Layout: 'p' | int32 length | data
+fn pg_sasl_response(data: Bytes) -> *Bytes {
+    pg_frame(112, data)
+}
+
+// A PasswordMessage ('p') carrying the cleartext password and its NUL.
+fn pg_password(pass: string) -> *Bytes {
+    let body = bytes_new()
+    pg_put_cstr(body, pass)
+    pg_frame(112, body)
+}
+
+// The Terminate message ('X').
+fn pg_terminate() -> *Bytes {
+    pg_frame(88, bytes_new())
+}
+
+// For an Authentication ('R') SASLContinue/SASLFinal message, whose payload is the int32 auth
+// code followed by the SASL bytes (server-first / server-final): those bytes. They sit past
+// type(1) + length(4) + code(4) and end where the declared length ends.
+fn pg_sasl_data(msg: Bytes) -> *Bytes {
+    bytes_slice(msg, 9, 1 + pg_msg_len(msg))
+}
+
+// The type byte of a backend message (e.g. 'R','T','D','C','Z','E').
+fn pg_msg_type(msg: Bytes) -> i64 { bytes_get(msg, 0) }
+
+// The declared length of a backend message: the int32 after the type byte. It counts itself,
+// so the payload is (length - 4) bytes and the next message starts at 1+length.
+fn pg_msg_len(msg: Bytes) -> i64 { pg_get_u32be(msg, 1) }
+
+// Authentication ('R'): the int32 auth code in the payload. 0=OK, 3=cleartext,
+// 5=MD5 (+4 salt bytes follow), 10=SASL, 11=SASL-continue, 12=SASL-final.
+fn pg_auth_type(msg: Bytes) -> i64 { pg_get_u32be(msg, 5) }
+
+// The index of the NUL that ends the string starting at `at`, or the message length when it is
+// never terminated.
+fn pg_cstr_end(msg: Bytes, at: i64) -> i64 {
+    let n = bytes_len(msg)
+    let mut p = at
+    for p >= 0 && p < n && bytes_get(msg, p) != 0 { p = p + 1 }
+    p
+}
+
+// The NUL-terminated string starting at `at`, without its NUL.
+fn pg_cstr_at(msg: Bytes, at: i64) -> *Bytes {
+    bytes_slice(msg, at, pg_cstr_end(msg, at))
+}
+
+// RowDescription ('T'): the int16 field count.
+fn pg_rowdesc_ncols(msg: Bytes) -> i64 { pg_get_u16be(msg, 5) }
+
+// RowDescription: the `col`-th field name. Each field is a name cstr followed by an 18-byte
+// fixed tail (OIDs, sizes).
+fn pg_rowdesc_name(msg: Bytes, col: i64) -> *Bytes {
+    let mut p = 7                                   // past type, length, int16 count
+    let mut k = 0
+    for k < col {
+        p = pg_cstr_end(msg, p) + 1 + 18            // skip the name, its NUL, the fixed tail
+        k = k + 1
+    }
+    pg_cstr_at(msg, p)
+}
+
+// DataRow ('D'): the int16 field count.
+fn pg_datarow_nfields(msg: Bytes) -> i64 { pg_get_u16be(msg, 5) }
+
+// DataRow: the offset of the `idx`-th field's int32 length header.
+fn pg_datarow_field_at(msg: Bytes, idx: i64) -> i64 {
+    let mut p = 7                                   // past type, length, int16 count
+    let mut k = 0
+    for k < idx {
+        let flen = pg_get_i32be(msg, p)
+        p = p + 4
+        if flen > 0 { p = p + flen }
+        k = k + 1
+    }
+    p
+}
+
+// DataRow: the `idx`-th field's declared length, or -1 for SQL NULL.
+fn pg_datarow_field_len(msg: Bytes, idx: i64) -> i64 {
+    pg_get_i32be(msg, pg_datarow_field_at(msg, idx))
+}
+
+// DataRow: the `idx`-th field's value (empty for SQL NULL; ask pg_datarow_field_len to tell the
+// two apart).
+fn pg_datarow_field(msg: Bytes, idx: i64) -> *Bytes {
+    let at = pg_datarow_field_at(msg, idx)
+    let flen = pg_get_i32be(msg, at)
+    if flen < 0 { return bytes_new() }
+    bytes_slice(msg, at + 4, at + 4 + flen)
+}
+
+// CommandComplete ('C'): the command tag ("SELECT 1", etc.).
+fn pg_cmdcomplete_tag(msg: Bytes) -> *Bytes { pg_cstr_at(msg, 5) }
+
+// ErrorResponse ('E'): the offset of the value of the field whose type byte is `code` (e.g. 'M'
+// message, 'C' SQLSTATE, 'S' severity), or -1 if absent. Fields are `byte type, cstr value`
+// pairs, ended by a 0 type byte.
+fn pg_error_field_at(msg: Bytes, code: i64) -> i64 {
+    let n = bytes_len(msg)
+    let mut p = 5
+    for p < n && bytes_get(msg, p) != 0 {
+        let t = bytes_get(msg, p)
+        p = p + 1
+        if t == code { return p }
+        p = pg_cstr_end(msg, p) + 1                 // skip this field's value
+    }
+    -1
+}
+
+// ErrorResponse: the value of the `code` field, empty when the field is absent.
+fn pg_error_field(msg: Bytes, code: i64) -> *Bytes {
+    let at = pg_error_field_at(msg, code)
+    if at < 0 { return bytes_new() }
+    pg_cstr_at(msg, at)
+}

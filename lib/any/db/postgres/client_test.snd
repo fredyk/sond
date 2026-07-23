@@ -1,0 +1,634 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Integration test of db/postgres/client.snd over a real 127.0.0.1 loopback socket. The
+// PARENT is the client under test (so its coverage is counted); a forked CHILD plays a
+// scripted PostgreSQL server. The listening socket is bound before the fork so the client can
+// connect into the backlog without racing the child's accept.
+//
+// The scripts: 0..9 speak plain TCP, 20..27 speak TLS 1.3 through the loopback test server of
+// any/tls/testserver.snd and carry the PostgreSQL messages inside it. A script is chosen by
+// number so one forking helper serves them all.
+
+include "any/db/postgres/client.snd"
+include "any/tls/testserver.snd"
+include "x86_64/linux/testing.snd"
+include "x86_64/linux/sys.snd"
+include "x86_64/linux/os.snd"
+
+struct Srv { port: i64, pid: i64, sfd: i64 }
+
+// How the TLS scripts answer: the certificate they present, and whether the server takes
+// the PostgreSQL SSLRequest first.
+let mut srv_certlen = 0
+let mut srv_split = 0                // where the TLS scripts cut their reply in two records, 0 for one
+
+// --- messages the scripted server sends ---
+
+fn srv_write(fd: i64, m: Bytes) {
+    write_buf(fd, bytes_data(m), bytes_len(m))
+}
+
+fn srv_auth(code: i64) -> *Bytes {
+    let p = bytes_new()
+    pg_put_u32be(p, code)
+    pg_frame(82, p)
+}
+
+fn srv_ready() -> *Bytes {
+    let p = bytes_new()
+    bytes_push(p, 73)                               // 'I' (idle)
+    pg_frame(90, p)
+}
+
+fn srv_cmd(tag: string) -> *Bytes {
+    let p = bytes_new()
+    pg_put_cstr(p, tag)
+    pg_frame(67, p)
+}
+
+// A RowDescription 'T' naming the columns, each with the 18-byte fixed field tail.
+fn srv_rowdesc(c0: string, c1: string) -> *Bytes {
+    let p = bytes_new()
+    if text_len(c1) == 0 { pg_put_u16be(p, 1) } else { pg_put_u16be(p, 2) }
+    pg_put_cstr(p, c0)
+    for i in 0..18 { bytes_push(p, 0) }
+    if text_len(c1) > 0 {
+        pg_put_cstr(p, c1)
+        for i in 0..18 { bytes_push(p, 0) }
+    }
+    pg_frame(84, p)
+}
+
+// A DataRow 'D' with two fields (or one, when `blen` is -2); a length of -1 is SQL NULL.
+fn srv_datarow(a: string, alen: i64, b: string, blen: i64) -> *Bytes {
+    let p = bytes_new()
+    if blen == -2 { pg_put_u16be(p, 1) } else { pg_put_u16be(p, 2) }
+    pg_put_u32be(p, alen)
+    bytes_append_str(p, a)
+    if blen != -2 {
+        pg_put_u32be(p, blen)
+        if blen > 0 { bytes_append_str(p, b) }
+    }
+    pg_frame(68, p)
+}
+
+fn srv_error(state: string, msg: string) -> *Bytes {
+    let p = bytes_new()
+    bytes_push(p, 67)                               // 'C' SQLSTATE
+    pg_put_cstr(p, state)
+    bytes_push(p, 77)                               // 'M' message
+    pg_put_cstr(p, msg)
+    bytes_push(p, 0)                                // end of the field list
+    pg_frame(69, p)
+}
+
+fn srv_sasl_offer() -> *Bytes {
+    let p = bytes_new()
+    pg_put_u32be(p, 10)                             // AuthenticationSASL
+    pg_put_cstr(p, "SCRAM-SHA-256")
+    bytes_push(p, 0)                                // empty name ends the list
+    pg_frame(82, p)
+}
+
+// AuthenticationSASLContinue/Final ('R' | int32 len | int32 code | data).
+fn srv_sasl_data(code: i64, data: Bytes) -> *Bytes {
+    let p = bytes_new()
+    pg_put_u32be(p, code)
+    bytes_append(p, data)
+    pg_frame(82, p)
+}
+
+// --- what the scripted server reads ---
+
+fn srv_read_n(fd: i64, out: *Bytes, n: i64) {
+    let chunk: u8[512]
+    let mut got = 0
+    for got < n {
+        let mut want = n - got
+        if want > 512 { want = 512 }
+        let r = read_buf(fd, chunk, want)
+        if r <= 0 { return }
+        bytes_append(out, bytes_from_prefix(chunk, r))
+        got = got + r
+    }
+}
+
+// Reads and discards a StartupMessage (length-prefixed, no type byte).
+fn srv_read_startup(fd: i64) {
+    let b = bytes_new()
+    srv_read_n(fd, b, 4)
+    srv_read_n(fd, b, pg_get_u32be(b, 0) - 4)
+}
+
+// Reads one typed frontend message (PasswordMessage, Query, ...); empty when the client is gone.
+fn srv_read_msg(fd: i64) -> *Bytes {
+    let b = bytes_new()
+    srv_read_n(fd, b, 5)
+    srv_read_n(fd, b, pg_msg_len(b) - 4)
+    b
+}
+
+// Reads frontend messages up to and including Sync ('S'): a whole extended-query batch.
+fn srv_read_batch(fd: i64) {
+    for {
+        let m = srv_read_msg(fd)
+        if pg_msg_type(m) == 83 || bytes_len(m) == 0 { break }
+    }
+}
+
+// --- scripted SCRAM-SHA-256 server: offers SASL, then verifies the client proof and answers
+// with a correct ServerSignature, so the happy path exercises the real crypto both ways. The
+// other `mode`s spoil one step: 1 a WRONG ServerSignature (the proof is not verified), 2 an
+// AuthenticationOk where the server-first belongs, 3 an AuthenticationOk where the server-final
+// belongs, 4 a server-final without the "v=" signature. Returns 1 when it went as scripted. ---
+
+fn srv_scram(fd: i64, mode: i64) -> i64 {
+    srv_write(fd, srv_sasl_offer())
+
+    // SASLInitialResponse: mechanism cstr, then int32 initial-response length, then the
+    // client-first-message "n,,n=<user>,r=<client nonce>".
+    let m = srv_read_msg(fd)
+    let q = pg_cstr_end(m, 5) + 1
+    let irlen = pg_get_u32be(m, q)
+    let cfbare = bytes_slice(m, q + 4 + 3, q + 4 + irlen)       // skip the GS2 header "n,,"
+    let cfb = bytes_data(cfbare)
+    let cnonce: u8[128]
+    let cnoncelen = scram_attr(cfb, cfb.len, 114, cnonce)       // r=
+    if mode == 2 { srv_write(fd, srv_auth(0)); return 0 }
+
+    // salt is the fixed byte pattern 1..16; iteration count 4096.
+    let salt: u8[16]
+    for i in 0..16 { salt[i] = i + 1 }
+    let saltb64: u8[32]
+    let saltb64len = b64_encode(salt, 16, saltb64)
+    let snonce = bytes_from_str("SscramServerNonce01")
+
+    // server-first = "r=<client+server nonce>,s=<salt b64>,i=4096"
+    let sf = bytes_from_str("r=")
+    bytes_append(sf, bytes_from_prefix(cnonce, cnoncelen))
+    bytes_append(sf, snonce)
+    bytes_append_str(sf, ",s=")
+    bytes_append(sf, bytes_from_prefix(saltb64, saltb64len))
+    bytes_append_str(sf, ",i=4096")
+    srv_write(fd, srv_sasl_data(11, sf))            // AuthenticationSASLContinue
+
+    // SASLResponse: the client-final "c=biws,r=<full nonce>,p=<proof b64>"
+    let m2 = srv_read_msg(fd)
+    if mode == 3 { srv_write(fd, srv_auth(0)); return 0 }
+    if mode == 4 { srv_write(fd, srv_sasl_data(12, bytes_from_str("x=1"))); return 0 }
+    let cf = bytes_data(bytes_slice(m2, 5, 1 + pg_msg_len(m2)))
+    let proofb64: u8[64]
+    let pb64len = scram_attr(cf, cf.len, 112, proofb64)         // p=
+    let proof: u8[48]
+    b64_decode(proofb64, pb64len, proof)
+
+    // client-final-without-proof, then AuthMessage, then the expected ClientProof.
+    let cfwop = bytes_from_str("c=biws,r=")
+    bytes_append(cfwop, bytes_from_prefix(cnonce, cnoncelen))
+    bytes_append(cfwop, snonce)
+    let auth: u8[1024]
+    let mut a = scram_app(auth, 0, cfb, cfb.len)
+    scram_put(auth, a, 44)
+    a = scram_app(auth, a + 1, bytes_data(sf), bytes_len(sf))
+    scram_put(auth, a, 44)
+    a = scram_app(auth, a + 1, bytes_data(cfwop), bytes_len(cfwop))
+    let authlen = if a > 1024 { 1024 } else { a }
+
+    let pw: u8[] = text_view("pencil")
+    let salted: u8[32]
+    scram_salted_password(pw, pw.len, salt, 16, 4096, salted)
+    let ckey: u8[32]
+    scram_client_key(salted, ckey)
+    let skey: u8[32]
+    scram_stored_key(ckey, skey)
+    let csig: u8[32]
+    scram_client_signature(skey, auth, authlen, csig)
+    let expected: u8[32]
+    scram_client_proof(ckey, csig, expected)
+    let mut verified = 1
+    for i in 0..32 {
+        if expected[i] != proof[i] { verified = 0 }
+    }
+
+    // answer with the ServerSignature (the right one, or 32 zero bytes), then Ok and ReadyForQuery.
+    let serverkey: u8[32]
+    scram_server_key(salted, serverkey)
+    let ssig: u8[32]
+    scram_server_signature(serverkey, auth, authlen, ssig)
+    if mode == 1 {
+        for i in 0..32 { ssig[i] = 0 }
+        verified = 1
+    }
+    let vb64: u8[64]
+    let vb64len = b64_encode(ssig, 32, vb64)
+    let vb = bytes_from_str("v=")
+    bytes_append(vb, bytes_from_prefix(vb64, vb64len))
+    srv_write(fd, srv_sasl_data(12, vb))            // AuthenticationSASLFinal
+    srv_write(fd, srv_auth(0))                      // AuthenticationOk
+    srv_write(fd, srv_ready())
+    verified
+}
+
+// --- the TLS scripts: PostgreSQL inside TLS 1.3 ---
+
+// Everything a trust-auth session says in one go: AuthenticationOk and ReadyForQuery, then the
+// answer to one query, RowDescription(n) + DataRow(1) + CommandComplete + ReadyForQuery.
+fn srv_canned() -> *Bytes {
+    let all = srv_auth(0)
+    bytes_append(all, srv_ready())
+    bytes_append(all, srv_rowdesc("n", ""))
+    bytes_append(all, srv_datarow("1", 1, "", -2))
+    bytes_append(all, srv_cmd("SELECT 1"))
+    bytes_append(all, srv_ready())
+    all
+}
+
+// The server side of a PostgreSQL session over TLS. `sslreq` = 1: the SSLRequest comes first and
+// is answered 'S' (or 'N' when `refuse` = 1, and the script ends there). `reply` is what it
+// says once the client Finished is in; an empty one hangs up straight after the handshake.
+fn srv_tls(afd: i64, sslreq: i64, refuse: i64, reply: Bytes) {
+    if sslreq == 1 {
+        srv_read_n(afd, bytes_new(), 8)             // SSLRequest (length 8 + code)
+        let ans: u8[1]
+        if refuse == 1 { ans[0] = 78 } else { ans[0] = 83 }       // 'N' / 'S'
+        write_buf(afd, ans, 1)
+        if refuse == 1 { return }
+    }
+    tlssrv_serve_http_suite(afd, srv_certlen, bytes_data(reply), bytes_len(reply), srv_split, 0x1303)
+}
+
+// Runs script `script` on the accepted socket `afd`; returns the exit code of the child.
+fn srv_run(script: i64, afd: i64) -> i64 {
+    if script >= 20 {
+        if script == 20 { srv_tls(afd, 0, 0, srv_canned()) }              // direct TLS
+        if script == 21 { srv_tls(afd, 1, 0, srv_canned()) }              // SSLRequest, then TLS
+        if script == 22 { srv_tls(afd, 1, 1, bytes_new()) }               // SSLRequest refused
+        if script == 23 { srv_tls(afd, 0, 0, bytes_new()) }               // TLS, then hang up
+        if script == 24 { srv_read_n(afd, bytes_new(), 8) }               // SSLRequest, then hang up
+        if script == 25 { srv_tls(afd, 0, 0, srv_canned()) }              // direct TLS, reply cut inside a message
+        return 0
+    }
+    if script == 3 { srv_read_startup(afd); srv_write(afd, srv_auth(5)); return 0 }       // MD5: unsupported
+    if script == 5 { srv_read_startup(afd); return 0 }                                    // hang up at once
+    if script == 6 {
+        srv_read_startup(afd)
+        srv_write(afd, srv_error("3D000", "database \"db\" does not exist"))
+        return 0
+    }
+    srv_read_startup(afd)
+    if script == 0 { return 1 - srv_scram(afd, 0) }
+    if script == 2 { srv_scram(afd, 1); return 0 }
+    if script >= 14 && script <= 16 { srv_scram(afd, script - 12); return 0 }
+    if script == 1 { srv_write(afd, srv_sasl_offer()); return 0 }                         // SASL, then hang up
+    srv_write(afd, srv_auth(3))                     // AuthenticationCleartextPassword
+    srv_read_msg(afd)                               // PasswordMessage
+    srv_write(afd, srv_auth(0))
+    srv_write(afd, srv_ready())
+    if script == 7 {                                // a Simple Query with rows
+        srv_read_msg(afd)
+        srv_write(afd, srv_rowdesc("id", "name"))
+        srv_write(afd, srv_datarow("7", 1, "bob", 3))
+        srv_write(afd, srv_datarow("8", 1, "", -1))       // second column is NULL
+        srv_write(afd, srv_cmd("SELECT 2"))
+        srv_write(afd, srv_ready())
+        return 0
+    }
+    if script >= 11 && script <= 13 {               // a Simple Query answered with an outsized or cut message
+        srv_read_msg(afd)
+        srv_write(afd, srv_rowdesc("v", ""))
+        if script == 13 {
+            let head = bytes_new()
+            bytes_push(head, 68)                    // 'D', claiming 96 more bytes that never come
+            pg_put_u32be(head, 100)
+            srv_write(afd, head)
+            return 0
+        }
+        let big = bytes_new()
+        let n = if script == 11 { 5000 } else { 70000 }
+        for i in 0..n { bytes_push(big, 97) }
+        let p = bytes_new()
+        pg_put_u16be(p, 1)
+        pg_put_u32be(p, n)
+        bytes_append(p, big)
+        srv_write(afd, pg_frame(68, p))
+        srv_write(afd, srv_cmd("SELECT 1"))
+        srv_write(afd, srv_ready())
+        return 0
+    }
+    srv_read_batch(afd)                             // an extended-query batch
+    if script == 8 {                                // answered with one row
+        srv_write(afd, pg_frame(49, bytes_new()))   // ParseComplete
+        srv_write(afd, pg_frame(50, bytes_new()))   // BindComplete
+        srv_write(afd, srv_rowdesc("v", ""))
+        srv_write(afd, srv_datarow("hello", 5, "", -2))
+        srv_write(afd, srv_cmd("SELECT 1"))
+        srv_write(afd, srv_ready())
+    }
+    if script == 9 {                                // answered with a unique violation
+        srv_write(afd, srv_error("23505", "duplicate key value violates unique constraint"))
+        srv_write(afd, srv_ready())
+    }
+    0                                               // script 10: hang up with no reply
+}
+
+// Listens on a free loopback port and forks a child that runs `script` on the first connection.
+fn srv_start(script: i64) -> *Srv {
+    let lport: i64[1]
+    let lfd = listen_loopback(0, 4, lport)
+    assert(lfd >= 0)
+    let pid = sys_fork()
+    if pid == 0 {
+        let afd = accept_within(lfd, 10000)
+        let code = srv_run(script, afd)
+        close_fd(afd)
+        os_exit(code)
+    }
+    let s = heap_alloc(24) as *Srv
+    s.port = lport[0]
+    s.pid = pid
+    s.sfd = lfd
+    s
+}
+
+// Waits for the child; its exit code.
+fn srv_finish(s: Srv) -> i64 {
+    close_fd(s.sfd)
+    let st: i64[1]
+    sys_wait4(s.pid, st, 0)
+    (st[0] >> 8) & 255
+}
+
+// A connection to script `script` with the standard credentials.
+fn srv_connect(s: Srv, pass: string) -> *PgConn {
+    pgx_connect("127.0.0.1", s.port, "user", pass, "db")
+}
+
+// --- plain TCP ---
+
+test "pg client: SCRAM-SHA-256 authentication over loopback" {
+    let s = srv_start(0)
+    let conn = srv_connect(s, "pencil")
+    assert_eq(pgx_ok(conn), 1)                      // authenticated via SCRAM
+    pgx_close(conn)
+    assert_eq(srv_finish(s), 0)                     // the server verified the client proof
+}
+
+// The server asks for SASL but hangs up before the server-first message: the client's SCRAM
+// exchange must fail the connection, not hang or proceed unauthenticated.
+test "pg client: SASL offered then hung up fails the connection" {
+    let s = srv_start(1)
+    assert_eq(pgx_ok(srv_connect(s, "pencil")), 0)
+    srv_finish(s)
+}
+
+// The server completes the exchange but returns a WRONG ServerSignature: the client must not
+// trust it, because the server has not proven it holds the stored key.
+test "pg client: a bad SCRAM ServerSignature fails the connection" {
+    let s = srv_start(2)
+    assert_eq(pgx_ok(srv_connect(s, "pencil")), 0)
+    srv_finish(s)
+}
+
+// A server that offers an unsupported auth method (MD5): the client must fail the connection
+// cleanly rather than proceed unauthenticated.
+test "pg client: an unsupported auth method fails the connection" {
+    let s = srv_start(3)
+    assert_eq(pgx_ok(srv_connect(s, "secret")), 0)
+    srv_finish(s)
+}
+
+// A server that hangs up mid-startup must surface as a failed connect, not a hang.
+test "pg client: a server that hangs up during startup fails cleanly" {
+    let s = srv_start(5)
+    assert_eq(pgx_ok(srv_connect(s, "secret")), 0)
+    srv_finish(s)
+}
+
+// An ErrorResponse during startup (e.g. bad database) fails the connection.
+test "pg client: an ErrorResponse during startup fails the connection" {
+    let s = srv_start(6)
+    assert_eq(pgx_ok(srv_connect(s, "secret")), 0)
+    srv_finish(s)
+}
+
+// A refused connection (nothing listening) is a connection that is not ok, no crash.
+test "pg client: a refused connection is not ok" {
+    assert_eq(pgx_ok(pgx_connect("127.0.0.1", unused_loopback_port(), "u", "", "db")), 0)
+}
+
+test "pg client: connect (cleartext), query, and read rows over loopback" {
+    let s = srv_start(7)
+    let conn = srv_connect(s, "secret")
+    assert_eq(pgx_ok(conn), 1)
+    let r = pgx_query(conn, "SELECT id,name FROM t")
+    assert_eq(pgx_res_ok(r), 1)
+    assert_eq(pgx_ncols(r), 2)
+    assert_eq(pgx_nrows(r), 2)
+    assert(bytes_eq(pgx_val(r, 0, 0), bytes_from_str("7")))
+    assert(bytes_eq(pgx_val(r, 0, 1), bytes_from_str("bob")))
+    assert(bytes_eq(pgx_val(r, 1, 0), bytes_from_str("8")))
+    assert_eq(pgx_is_null(r, 1, 1), 1)              // SQL NULL
+    assert(bytes_eq(pgx_res_cmd(r), bytes_from_str("SELECT 2")))
+    pgx_close(conn)
+    assert_eq(srv_finish(s), 0)
+}
+
+test "pg client: a message longer than one read arrives whole" {
+    let s = srv_start(11)
+    let conn = srv_connect(s, "secret")
+    let r = pgx_query(conn, "SELECT v FROM t")
+    assert_eq(bytes_len(pgx_val(r, 0, 0)), 5000)
+    pgx_close(conn)
+    srv_finish(s)
+}
+
+test "pg client: a message above the read cap ends the result instead of being buffered" {
+    let s = srv_start(12)
+    let conn = srv_connect(s, "secret")
+    let r = pgx_query(conn, "SELECT v FROM t")
+    assert_eq(pgx_ncols(r), 1)
+    assert_eq(pgx_nrows(r), 0)
+    pgx_close(conn)
+    srv_finish(s)
+}
+
+test "pg client: a message cut short by a hang-up ends the result" {
+    let s = srv_start(13)
+    let conn = srv_connect(s, "secret")
+    let r = pgx_query(conn, "SELECT v FROM t")
+    assert_eq(pgx_nrows(r), 0)
+    pgx_close(conn)
+    srv_finish(s)
+}
+
+// A SCRAM exchange the server spoils at each step: the connection must not authenticate.
+test "pg client: a spoiled SCRAM exchange fails the connection at every step" {
+    let a = srv_start(14)
+    assert_eq(pgx_ok(srv_connect(a, "pencil")), 0)  // AuthenticationOk where the server-first belongs
+    srv_finish(a)
+    let b = srv_start(15)
+    assert_eq(pgx_ok(srv_connect(b, "pencil")), 0)  // AuthenticationOk where the server-final belongs
+    srv_finish(b)
+    let c = srv_start(16)
+    assert_eq(pgx_ok(srv_connect(c, "pencil")), 0)  // a server-final without the signature
+    srv_finish(c)
+}
+
+test "pg client: a host that cannot give random bytes does not start SCRAM" {
+    let s = srv_start(5)
+    let conn = srv_connect(s, "pencil")             // a failed connection: nothing is sent on it
+    let rnd: u8[18]
+    assert_eq(pg_scram_exchange(conn, "user", "pencil", rnd, 0), 0)
+    srv_finish(s)
+}
+
+// --- the extended query protocol ---
+
+fn ct_params() -> *Vec<*PgParam> {
+    let ps = vec_new<*PgParam>()
+    vec_push<*PgParam>(ps, pgp_text(bytes_from_str("hello")))
+    vec_push<*PgParam>(ps, pgp_null())              // a NULL parameter in the batch
+    ps
+}
+
+test "pg client: query params returns rows over loopback" {
+    let s = srv_start(8)
+    let conn = srv_connect(s, "secret")
+    assert_eq(pgx_ok(conn), 1)
+    let r = pgx_query_params(conn, "SELECT v FROM t WHERE v = $1", ct_params())
+    assert_eq(pgx_res_ok(r), 1)
+    assert_eq(pgx_ncols(r), 1)
+    assert_eq(pgx_nrows(r), 1)
+    assert(bytes_eq(pgx_val(r, 0, 0), bytes_from_str("hello")))
+    assert(bytes_eq(pgx_res_cmd(r), bytes_from_str("SELECT 1")))
+    assert_eq(bytes_len(pgx_res_sqlstate(r)), 0)    // no error: no SQLSTATE
+    pgx_close(conn)
+    srv_finish(s)
+}
+
+test "pg client: exec params reports the SQLSTATE of an ErrorResponse" {
+    let s = srv_start(9)
+    let conn = srv_connect(s, "secret")
+    assert_eq(pgx_ok(conn), 1)
+    let r = pgx_exec_params(conn, "INSERT INTO t (v) VALUES ($1)", ct_params())
+    assert_eq(pgx_res_ok(r), 0)
+    assert(bytes_eq(pgx_res_sqlstate(r), bytes_from_str("23505")))
+    assert(bytes_eq(pgx_res_error(r), bytes_from_str("duplicate key value violates unique constraint")))
+    pgx_close(conn)
+    srv_finish(s)
+}
+
+test "pg client: a server that hangs up during the batch reads as an empty result" {
+    let s = srv_start(10)
+    let conn = srv_connect(s, "secret")
+    assert_eq(pgx_ok(conn), 1)
+    let r = pgx_query_params(conn, "SELECT v FROM t WHERE v = $1", ct_params())
+    assert_eq(pgx_nrows(r), 0)                      // the read loop stopped on EOF
+    assert_eq(bytes_len(pgx_res_sqlstate(r)), 0)
+    pgx_close(conn)
+    srv_finish(s)
+}
+
+// --- over TLS ---
+
+// Starts TLS script `script` (loading the certificate first, in the parent, so the child
+// inherits it) and returns the server with the trust store for it in `roots[0]`.
+fn ct_tls_start(script: i64, group: i64) -> *Srv {
+    srv_certlen = tlssrv_setup()
+    tlssrv_group = group
+    let s = srv_start(script)
+    tlssrv_group = 0x001d
+    s
+}
+
+fn ct_roots() -> *DerList {
+    let roots = x509_list_new()
+    x509_list_add(roots, tlssrv_cert(), srv_certlen)
+    roots
+}
+
+fn ct_direct(s: Srv, sni: string) -> *PgConn {
+    pgx_connect_direct("127.0.0.1", s.port, "user", "pw", "db", sni, ct_roots(), 1, "20270101000000")
+}
+
+fn ct_ssl(s: Srv, sni: string) -> *PgConn {
+    pgx_connect_ssl("127.0.0.1", s.port, "user", "pw", "db", sni, ct_roots(), 1, "20270101000000")
+}
+
+test "pg client: direct-TLS connect (trust auth) and query over loopback" {
+    let s = ct_tls_start(20, TLS_GROUP_X25519MLKEM768)
+    let conn = ct_direct(s, "sond.test")
+    assert_eq(pgx_ok(conn), 1)                      // authenticated inside TLS
+    let r = pgx_query(conn, "SELECT 1")
+    assert_eq(pgx_res_ok(r), 1)
+    assert_eq(pgx_nrows(r), 1)
+    assert(bytes_eq(pgx_val(r, 0, 0), bytes_from_str("1")))
+    pgx_close(conn)
+    srv_finish(s)
+}
+
+test "pg client: SSLRequest-negotiated TLS connect authenticates" {
+    let s = ct_tls_start(21, TLS_GROUP_X25519MLKEM768)
+    let conn = ct_ssl(s, "sond.test")
+    assert_eq(pgx_ok(conn), 1)
+    let r = pgx_query(conn, "SELECT 1")
+    assert(bytes_eq(pgx_val(r, 0, 0), bytes_from_str("1")))
+    pgx_close(conn)
+    srv_finish(s)
+}
+
+test "pg client: SSLRequest refused (server answers 'N') fails the connection" {
+    let s = ct_tls_start(22, TLS_GROUP_X25519MLKEM768)
+    assert_eq(pgx_ok(ct_ssl(s, "sond.test")), 0)
+    srv_finish(s)
+}
+
+test "pg client: direct TLS answered with x25519 instead of X25519MLKEM768 fails the connection" {
+    let s = ct_tls_start(20, TLS_GROUP_X25519)
+    assert_eq(pgx_ok(ct_direct(s, "sond.test")), 0)
+    srv_finish(s)
+}
+
+test "pg client: SSLRequest TLS answered with x25519 instead of X25519MLKEM768 fails the connection" {
+    let s = ct_tls_start(21, TLS_GROUP_X25519)
+    assert_eq(pgx_ok(ct_ssl(s, "sond.test")), 0)
+    srv_finish(s)
+}
+
+test "pg client: direct-TLS with a mismatched host is rejected" {
+    let s = ct_tls_start(20, TLS_GROUP_X25519MLKEM768)
+    assert_eq(pgx_ok(ct_direct(s, "other.test")), 0)
+    srv_finish(s)
+}
+
+test "pg client: a TLS server that hangs up after the handshake fails the connection" {
+    let s = ct_tls_start(23, TLS_GROUP_X25519MLKEM768)
+    assert_eq(pgx_ok(ct_direct(s, "sond.test")), 0)
+    srv_finish(s)
+}
+
+test "pg client: SSLRequest with no reply (server hangs up) fails the connection" {
+    let s = ct_tls_start(24, TLS_GROUP_X25519MLKEM768)
+    assert_eq(pgx_ok(ct_ssl(s, "sond.test")), 0)
+    srv_finish(s)
+}
+
+test "pg client: a message that spans two TLS records is read whole" {
+    srv_split = 3                                   // inside the 5-byte header of the first message
+    let s = ct_tls_start(25, TLS_GROUP_X25519MLKEM768)
+    srv_split = 0
+    let conn = ct_direct(s, "sond.test")
+    assert_eq(pgx_ok(conn), 1)
+    let r = pgx_query(conn, "SELECT 1")
+    assert(bytes_eq(pgx_val(r, 0, 0), bytes_from_str("1")))
+    pgx_close(conn)
+    srv_finish(s)
+}
+
+test "pg client: refused TLS connections are not ok" {
+    srv_certlen = tlssrv_setup()
+    let port = unused_loopback_port()
+    assert_eq(pgx_ok(pgx_connect_ssl("127.0.0.1", port, "u", "pw", "db", "sond.test", ct_roots(), 1, "20270101000000")), 0)
+    assert_eq(pgx_ok(pgx_connect_direct("127.0.0.1", port, "u", "pw", "db", "sond.test", ct_roots(), 1, "20270101000000")), 0)
+}

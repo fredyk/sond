@@ -1,0 +1,155 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// lib/any/db/redis/resp.snd: RESP2 (REdis Serialization Protocol) encoder and parser.
+//
+// Encoding builds a `*Bytes`. Parsing turns one value out of a `*Bytes` into a `*Reply`
+// and moves the caller's cursor past it, so no state lives in the module.
+//
+//   +  simple string  (+OK\r\n)
+//   -  error          (-ERR unknown command\r\n)
+//   :  integer        (:1000\r\n)
+//   $  bulk string    ($5\r\nhello\r\n), $-1 = nil
+//   *  array          (*2\r\n$3\r\nfoo\r\n$3\r\nbar\r\n), *-1 = nil array
+
+include "x86_64/linux/bytes.snd"
+include "x86_64/linux/vec.snd"
+
+// One parsed value. `kind` is the type byte ('+' 43, '-' 45, ':' 58, '$' 36, '*' 42), 0 when the
+// input ends before the value does (read more and parse again) and -1 when it is not RESP.
+//   + and -   `text` is the line
+//   :         `num` is the integer
+//   $         `text` is the content; `num` is -1 for nil
+//   *         `items` are the elements; `num` is the count, -1 for nil
+pub struct Reply { kind: i64, num: i64, text: *Bytes, items: *Vec<*Reply> }
+
+pub fn reply_new(kind: i64, num: i64, text: *Bytes) -> *Reply {
+    let r: *Reply = heap_alloc(32) as *Reply
+    r.kind = kind
+    r.num = num
+    r.text = text
+    r.items = vec_new<*Reply>()
+    r
+}
+
+// ── ENCODING ────────────────────────────────────────────────────────────
+
+fn enc_line(b: *Bytes, prefix: i64, n: i64) {
+    bytes_push(b, prefix)
+    bytes_append_int(b, n)
+    bytes_push(b, 13)
+    bytes_push(b, 10)
+}
+
+// Append `s` to `b` as a bulk string:  $<len>\r\n<bytes>\r\n
+pub fn enc_bulk(b: *Bytes, s: Bytes) {
+    enc_line(b, 36, bytes_len(s))
+    bytes_append(b, s)
+    bytes_push(b, 13)
+    bytes_push(b, 10)
+}
+
+// An integer:  :N\r\n
+pub fn enc_int(n: i64) -> *Bytes {
+    let b = bytes_new()
+    enc_line(b, 58, n)
+    b
+}
+
+// A nil bulk string:  $-1\r\n
+pub fn enc_nil() -> *Bytes {
+    bytes_from_str("$-1\r\n")
+}
+
+// A nil array:  *-1\r\n
+pub fn enc_array_nil() -> *Bytes {
+    bytes_from_str("*-1\r\n")
+}
+
+// A command: an array of bulk strings, one per argument.
+pub fn resp_encode_command(args: Vec<*Bytes>) -> *Bytes {
+    let b = bytes_new()
+    let n = vec_len(args)
+    enc_line(b, 42, n)
+    let mut i = 0
+    for i >= 0 && i < n {
+        enc_bulk(b, vec_get(args, i))
+        i = i + 1
+    }
+    b
+}
+
+// ── PARSING ─────────────────────────────────────────────────────────────
+
+// The signed decimal in `line`; it stops at the first character that is not a digit.
+fn resp_num(line: Bytes) -> i64 {
+    let n = bytes_len(line)
+    let mut i = 0
+    let mut negative = 0
+    if bytes_get(line, 0) == 45 {
+        negative = 1
+        i = 1
+    }
+    let mut val = 0
+    for i >= 0 && i < n {
+        let c = bytes_get(line, i)
+        if c < 48 || c > 57 { break }
+        val = val * 10 + (c - 48)
+        i = i + 1
+    }
+    if negative == 1 { 0 - val } else { val }
+}
+
+fn resp_parse_at(data: *Bytes, at: i64[1], depth: i64) -> *Reply {
+    let start = at[0]
+    // Index of the CR of the first CRLF at or after `from`, or -1.
+    let resp_find_crlf = fn(data: *Bytes, from: i64) -> i64 {
+        let n = bytes_len(data)
+        let mut i = from
+        for i >= 0 && i + 1 < n {
+            if bytes_get(data, i) == 13 && bytes_get(data, i + 1) == 10 { return i }
+            i = i + 1
+        }
+        -1
+    }
+    let eol = resp_find_crlf(data, start + 1)
+    if start >= bytes_len(data) || eol < 0 {
+        return reply_new(0, 0, bytes_new())
+    }
+    let kind = bytes_get(data, start)
+    let line = bytes_slice(data, start + 1, eol)
+    at[0] = eol + 2
+    if kind == 43 || kind == 45 {
+        return reply_new(kind, 0, line)
+    }
+    if kind == 58 {
+        return reply_new(58, resp_num(line), bytes_new())
+    }
+    let n = resp_num(line)
+    if kind == 36 {
+        if n < 0 { return reply_new(36, 0 - 1, bytes_new()) }
+        let from = at[0]
+        if from + n + 2 > bytes_len(data) { return reply_new(0, 0, bytes_new()) }
+        at[0] = from + n + 2
+        return reply_new(36, n, bytes_slice(data, from, from + n))
+    }
+    if kind == 42 {
+        if n < 0 { return reply_new(42, 0 - 1, bytes_new()) }
+        if depth >= 16 { return reply_new(0 - 1, 0, bytes_new()) }
+        let r = reply_new(42, n, bytes_new())
+        let mut i = 0
+        for i < n {
+            let item = resp_parse_at(data, at, depth + 1)
+            if item.kind <= 0 { return item }
+            vec_push(r.items, item)
+            i = i + 1
+        }
+        return r
+    }
+    reply_new(0 - 1, 0, bytes_new())
+}
+
+// Parse the value that starts at `at[0]` of `data`, and leave `at[0]` just past it.
+pub fn resp_parse(data: *Bytes, at: i64[1]) -> *Reply {
+    resp_parse_at(data, at, 0)
+}

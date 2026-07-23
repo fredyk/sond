@@ -1,0 +1,1025 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Tests for lib/any/db/redis/client.snd. Every command runs against a one-shot server that
+// forks, accepts a connection, hands back what the client sent and answers with a canned reply.
+
+include "x86_64/linux/testing.snd"
+include "x86_64/linux/sys.snd"
+include "x86_64/linux/os.snd"
+include "any/db/redis/client.snd"
+
+struct Mock { port: i64, pid: i64, rfd: i64 }
+
+// Start a server that answers the first request with `first`, then (after a pause) `second`
+// when it is not empty, and closes the connection.
+fn mock_start2(first: string, second: string) -> *Mock {
+    let lport: i64[1]
+    let lfd = listen_loopback(0, 1, lport)
+    assert(lfd >= 0)
+    let cap: i32[2]
+    sys_pipe(cap)
+    let pid = sys_fork()
+    if pid == 0 {
+        let conn = accept_within(lfd, 10000)
+        let req: u8[4096]
+        let n = read_buf(conn, req, 4096)
+        if n > 0 { write_buf(cap[1], req, n) }
+        close_fd(cap[1])
+        let a: u8[] = text_view(first)
+        write_buf(conn, a, a.len)
+        if text_len(second) > 0 {
+            sys_sleep_ms(150)
+            let b: u8[] = text_view(second)
+            write_buf(conn, b, b.len)
+        }
+        close_fd(conn)
+        close_fd(lfd)
+        os_exit(0)
+    }
+    close_fd(cap[1])
+    close_fd(lfd)
+    let m: *Mock = heap_alloc(24) as *Mock
+    m.port = lport[0]
+    m.pid = pid
+    m.rfd = cap[0]
+    m
+}
+
+fn mock_start(first: string) -> *Mock {
+    mock_start2(first, "")
+}
+
+// Reap the server and return the request it captured.
+fn mock_finish(m: Mock) -> *Bytes {
+    let st: i64[1]
+    sys_wait4(m.pid, st, 0)
+    let buf: u8[4096]
+    let n = read_buf(m.rfd, buf, 4096)
+    close_fd(m.rfd)
+    let out = bytes_new()
+    if n > 0 { bytes_append(out, bytes_from_prefix(buf, n)) }
+    out
+}
+
+// ── Connection and transport ────────────────────────────────────────────
+
+test "redis_connect: -1 against a port nobody listens on" {
+    assert_eq(redis_connect("127.0.0.1", unused_loopback_port()), -1)
+}
+
+test "redis_call: a closed descriptor gives an empty reply" {
+    let r = redis_call(0 - 1, rc_new("PING"))
+    assert_eq(r.kind, 0)
+}
+
+test "redis_call: a server that closes without answering gives an empty reply" {
+    let m = mock_start("")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_ping(fd)
+    redis_close(fd)
+    mock_finish(m)
+    assert_eq(r.kind, 0)
+}
+
+test "redis_call: a reply that arrives in two pieces is read whole" {
+    let m = mock_start2("$5\r\nhel", "lo\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_get(fd, "key")
+    redis_close(fd)
+    mock_finish(m)
+    assert_eq(r.kind, 36)
+    assert_eq(bytes_eq(r.text, bytes_from_str("hello")), 1)
+}
+
+test "redis_call: an array reply carries its elements" {
+    let m = mock_start("*2\r\n$3\r\nfoo\r\n:42\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_keys(fd, "*")
+    redis_close(fd)
+    mock_finish(m)
+    assert_eq(r.kind, 42)
+    assert_eq(vec_len(r.items), 2)
+    assert_eq(bytes_eq(vec_get(r.items, 0).text, bytes_from_str("foo")), 1)
+    assert_eq(vec_get(r.items, 1).num, 42)
+}
+
+test "rc_i: a negative number keeps its sign" {
+    let c = rc_new("LRANGE")
+    rc_i(c, 0 - 1)
+    assert_eq(bytes_eq(resp_encode_command(c), bytes_from_str("*2\r\n$6\r\nLRANGE\r\n$2\r\n-1\r\n")), 1)
+}
+
+// ── Every command ───────────────────────────────────────────────────────
+
+test "redis_ping sends PING" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_ping(fd)
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*1\r\n$4\r\nPING\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_get sends GET" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_get(fd, "key")
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*2\r\n$3\r\nGET\r\n$3\r\nkey\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_set sends SET" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_set(fd, "key", "val")
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*3\r\n$3\r\nSET\r\n$3\r\nkey\r\n$3\r\nval\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_setex sends SET" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_setex(fd, "key", "val", 7)
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*5\r\n$3\r\nSET\r\n$3\r\nkey\r\n$3\r\nval\r\n$2\r\nEX\r\n$1\r\n7\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_setex2 sends SETEX" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_setex2(fd, "key", 7, "val")
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*4\r\n$5\r\nSETEX\r\n$3\r\nkey\r\n$1\r\n7\r\n$3\r\nval\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_getset sends GETSET" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_getset(fd, "key", "val")
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*3\r\n$6\r\nGETSET\r\n$3\r\nkey\r\n$3\r\nval\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_append sends APPEND" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_append(fd, "key", "val")
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*3\r\n$6\r\nAPPEND\r\n$3\r\nkey\r\n$3\r\nval\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_strlen sends STRLEN" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_strlen(fd, "key")
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*2\r\n$6\r\nSTRLEN\r\n$3\r\nkey\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_incr sends INCR" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_incr(fd, "key")
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*2\r\n$4\r\nINCR\r\n$3\r\nkey\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_incrby sends INCRBY" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_incrby(fd, "key", 7)
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*3\r\n$6\r\nINCRBY\r\n$3\r\nkey\r\n$1\r\n7\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_decr sends DECR" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_decr(fd, "key")
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*2\r\n$4\r\nDECR\r\n$3\r\nkey\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_decrby sends DECRBY" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_decrby(fd, "key", 7)
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*3\r\n$6\r\nDECRBY\r\n$3\r\nkey\r\n$1\r\n7\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_del sends DEL" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let keys = vec_new<*Bytes>()
+    vec_push(keys, bytes_from_str("a"))
+    vec_push(keys, bytes_from_str("bc"))
+    let r = redis_del(fd, keys)
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*3\r\n$3\r\nDEL\r\n$1\r\na\r\n$2\r\nbc\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_exists sends EXISTS" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_exists(fd, "key")
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*2\r\n$6\r\nEXISTS\r\n$3\r\nkey\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_ttl sends TTL" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_ttl(fd, "key")
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*2\r\n$3\r\nTTL\r\n$3\r\nkey\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_expire sends EXPIRE" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_expire(fd, "key", 7)
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*3\r\n$6\r\nEXPIRE\r\n$3\r\nkey\r\n$1\r\n7\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_type sends TYPE" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_type(fd, "key")
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*2\r\n$4\r\nTYPE\r\n$3\r\nkey\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_rename sends RENAME" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_rename(fd, "key", "newkey")
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*3\r\n$6\r\nRENAME\r\n$3\r\nkey\r\n$6\r\nnewkey\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_keys sends KEYS" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_keys(fd, "pattern")
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*2\r\n$4\r\nKEYS\r\n$7\r\npattern\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_flushdb sends FLUSHDB" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_flushdb(fd)
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*1\r\n$7\r\nFLUSHDB\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_dbsize sends DBSIZE" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_dbsize(fd)
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*1\r\n$6\r\nDBSIZE\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_select sends SELECT" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_select(fd, 7)
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*2\r\n$6\r\nSELECT\r\n$1\r\n7\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_echo sends ECHO" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_echo(fd, "msg")
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*2\r\n$4\r\nECHO\r\n$3\r\nmsg\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_ping_msg sends PING" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_ping_msg(fd, "msg")
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*2\r\n$4\r\nPING\r\n$3\r\nmsg\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_lpush sends LPUSH" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_lpush(fd, "key", "val")
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*3\r\n$5\r\nLPUSH\r\n$3\r\nkey\r\n$3\r\nval\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_rpush sends RPUSH" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_rpush(fd, "key", "val")
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*3\r\n$5\r\nRPUSH\r\n$3\r\nkey\r\n$3\r\nval\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_lpop sends LPOP" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_lpop(fd, "key")
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*2\r\n$4\r\nLPOP\r\n$3\r\nkey\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_rpop sends RPOP" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_rpop(fd, "key")
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*2\r\n$4\r\nRPOP\r\n$3\r\nkey\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_llen sends LLEN" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_llen(fd, "key")
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*2\r\n$4\r\nLLEN\r\n$3\r\nkey\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_lrange sends LRANGE" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_lrange(fd, "key", 7, 8)
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*4\r\n$6\r\nLRANGE\r\n$3\r\nkey\r\n$1\r\n7\r\n$1\r\n8\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_lindex sends LINDEX" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_lindex(fd, "key", 7)
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*3\r\n$6\r\nLINDEX\r\n$3\r\nkey\r\n$1\r\n7\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_lset sends LSET" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_lset(fd, "key", 7, "val")
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*4\r\n$4\r\nLSET\r\n$3\r\nkey\r\n$1\r\n7\r\n$3\r\nval\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_ltrim sends LTRIM" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_ltrim(fd, "key", 7, 8)
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*4\r\n$5\r\nLTRIM\r\n$3\r\nkey\r\n$1\r\n7\r\n$1\r\n8\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_lrem sends LREM" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_lrem(fd, "key", 7, "val")
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*4\r\n$4\r\nLREM\r\n$3\r\nkey\r\n$1\r\n7\r\n$3\r\nval\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_hset sends HSET" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_hset(fd, "key", "field", "val")
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*4\r\n$4\r\nHSET\r\n$3\r\nkey\r\n$5\r\nfield\r\n$3\r\nval\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_hget sends HGET" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_hget(fd, "key", "field")
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*3\r\n$4\r\nHGET\r\n$3\r\nkey\r\n$5\r\nfield\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_hdel sends HDEL" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let fields = vec_new<*Bytes>()
+    vec_push(fields, bytes_from_str("a"))
+    vec_push(fields, bytes_from_str("bc"))
+    let r = redis_hdel(fd, "key", fields)
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*4\r\n$4\r\nHDEL\r\n$3\r\nkey\r\n$1\r\na\r\n$2\r\nbc\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_hgetall sends HGETALL" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_hgetall(fd, "key")
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*2\r\n$7\r\nHGETALL\r\n$3\r\nkey\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_hlen sends HLEN" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_hlen(fd, "key")
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*2\r\n$4\r\nHLEN\r\n$3\r\nkey\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_hkeys sends HKEYS" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_hkeys(fd, "key")
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*2\r\n$5\r\nHKEYS\r\n$3\r\nkey\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_hvals sends HVALS" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_hvals(fd, "key")
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*2\r\n$5\r\nHVALS\r\n$3\r\nkey\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_hexists sends HEXISTS" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_hexists(fd, "key", "field")
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*3\r\n$7\r\nHEXISTS\r\n$3\r\nkey\r\n$5\r\nfield\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_hincrby sends HINCRBY" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_hincrby(fd, "key", "field", 7)
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*4\r\n$7\r\nHINCRBY\r\n$3\r\nkey\r\n$5\r\nfield\r\n$1\r\n7\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_sadd sends SADD" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_sadd(fd, "key", "member")
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*3\r\n$4\r\nSADD\r\n$3\r\nkey\r\n$6\r\nmember\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_srem sends SREM" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_srem(fd, "key", "member")
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*3\r\n$4\r\nSREM\r\n$3\r\nkey\r\n$6\r\nmember\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_smembers sends SMEMBERS" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_smembers(fd, "key")
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*2\r\n$8\r\nSMEMBERS\r\n$3\r\nkey\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_sismember sends SISMEMBER" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_sismember(fd, "key", "member")
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*3\r\n$9\r\nSISMEMBER\r\n$3\r\nkey\r\n$6\r\nmember\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_scard sends SCARD" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_scard(fd, "key")
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*2\r\n$5\r\nSCARD\r\n$3\r\nkey\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_spop sends SPOP" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_spop(fd, "key")
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*2\r\n$4\r\nSPOP\r\n$3\r\nkey\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_srandmember sends SRANDMEMBER" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_srandmember(fd, "key", 7)
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*3\r\n$11\r\nSRANDMEMBER\r\n$3\r\nkey\r\n$1\r\n7\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_sdiff sends SDIFF" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let keys = vec_new<*Bytes>()
+    vec_push(keys, bytes_from_str("a"))
+    vec_push(keys, bytes_from_str("bc"))
+    let r = redis_sdiff(fd, keys)
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*3\r\n$5\r\nSDIFF\r\n$1\r\na\r\n$2\r\nbc\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_sinter sends SINTER" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let keys = vec_new<*Bytes>()
+    vec_push(keys, bytes_from_str("a"))
+    vec_push(keys, bytes_from_str("bc"))
+    let r = redis_sinter(fd, keys)
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*3\r\n$6\r\nSINTER\r\n$1\r\na\r\n$2\r\nbc\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_sunion sends SUNION" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let keys = vec_new<*Bytes>()
+    vec_push(keys, bytes_from_str("a"))
+    vec_push(keys, bytes_from_str("bc"))
+    let r = redis_sunion(fd, keys)
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*3\r\n$6\r\nSUNION\r\n$1\r\na\r\n$2\r\nbc\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_zadd sends ZADD" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_zadd(fd, "key", 7, "member")
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*4\r\n$4\r\nZADD\r\n$3\r\nkey\r\n$1\r\n7\r\n$6\r\nmember\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_zrange sends ZRANGE" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_zrange(fd, "key", 7, 8)
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*4\r\n$6\r\nZRANGE\r\n$3\r\nkey\r\n$1\r\n7\r\n$1\r\n8\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_zscore sends ZSCORE" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_zscore(fd, "key", "member")
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*3\r\n$6\r\nZSCORE\r\n$3\r\nkey\r\n$6\r\nmember\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_zcard sends ZCARD" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_zcard(fd, "key")
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*2\r\n$5\r\nZCARD\r\n$3\r\nkey\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_zrem sends ZREM" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_zrem(fd, "key", "member")
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*3\r\n$4\r\nZREM\r\n$3\r\nkey\r\n$6\r\nmember\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_zrank sends ZRANK" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_zrank(fd, "key", "member")
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*3\r\n$5\r\nZRANK\r\n$3\r\nkey\r\n$6\r\nmember\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_zrevrank sends ZREVRANK" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_zrevrank(fd, "key", "member")
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*3\r\n$8\r\nZREVRANK\r\n$3\r\nkey\r\n$6\r\nmember\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_zincrby sends ZINCRBY" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_zincrby(fd, "key", 7, "member")
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*4\r\n$7\r\nZINCRBY\r\n$3\r\nkey\r\n$1\r\n7\r\n$6\r\nmember\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_zcount sends ZCOUNT" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_zcount(fd, "key", 7, 8)
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*4\r\n$6\r\nZCOUNT\r\n$3\r\nkey\r\n$1\r\n7\r\n$1\r\n8\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_zlexcount sends ZLEXCOUNT" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_zlexcount(fd, "key", "min", "max")
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*4\r\n$9\r\nZLEXCOUNT\r\n$3\r\nkey\r\n$3\r\nmin\r\n$3\r\nmax\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_zremrangebyrank sends ZREMRANGEBYRANK" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_zremrangebyrank(fd, "key", 7, 8)
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*4\r\n$15\r\nZREMRANGEBYRANK\r\n$3\r\nkey\r\n$1\r\n7\r\n$1\r\n8\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_zremrangebyscore sends ZREMRANGEBYSCORE" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_zremrangebyscore(fd, "key", 7, 8)
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*4\r\n$16\r\nZREMRANGEBYSCORE\r\n$3\r\nkey\r\n$1\r\n7\r\n$1\r\n8\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_zremrangebylex sends ZREMRANGEBYLEX" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_zremrangebylex(fd, "key", "min", "max")
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*4\r\n$14\r\nZREMRANGEBYLEX\r\n$3\r\nkey\r\n$3\r\nmin\r\n$3\r\nmax\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_zrangebyscore sends ZRANGEBYSCORE" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_zrangebyscore(fd, "key", 7, 8)
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*4\r\n$13\r\nZRANGEBYSCORE\r\n$3\r\nkey\r\n$1\r\n7\r\n$1\r\n8\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_zrangebylex sends ZRANGEBYLEX" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_zrangebylex(fd, "key", "min", "max")
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*4\r\n$11\r\nZRANGEBYLEX\r\n$3\r\nkey\r\n$3\r\nmin\r\n$3\r\nmax\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_zinterstore sends ZINTERSTORE" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let keys = vec_new<*Bytes>()
+    vec_push(keys, bytes_from_str("a"))
+    vec_push(keys, bytes_from_str("bc"))
+    let r = redis_zinterstore(fd, "dst", keys)
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*5\r\n$11\r\nZINTERSTORE\r\n$3\r\ndst\r\n$1\r\n2\r\n$1\r\na\r\n$2\r\nbc\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_zunionstore sends ZUNIONSTORE" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let keys = vec_new<*Bytes>()
+    vec_push(keys, bytes_from_str("a"))
+    vec_push(keys, bytes_from_str("bc"))
+    let r = redis_zunionstore(fd, "dst", keys)
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*5\r\n$11\r\nZUNIONSTORE\r\n$3\r\ndst\r\n$1\r\n2\r\n$1\r\na\r\n$2\r\nbc\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_zmscore sends ZMSCORE" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let members = vec_new<*Bytes>()
+    vec_push(members, bytes_from_str("a"))
+    vec_push(members, bytes_from_str("bc"))
+    let r = redis_zmscore(fd, "key", members)
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*4\r\n$7\r\nZMSCORE\r\n$3\r\nkey\r\n$1\r\na\r\n$2\r\nbc\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_info sends INFO" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_info(fd)
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*1\r\n$4\r\nINFO\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_config_get sends CONFIG GET" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_config_get(fd, "param")
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*3\r\n$6\r\nCONFIG\r\n$3\r\nGET\r\n$5\r\nparam\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_save sends SAVE" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_save(fd)
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*1\r\n$4\r\nSAVE\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_bgsave sends BGSAVE" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_bgsave(fd)
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*1\r\n$6\r\nBGSAVE\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_lastsave sends LASTSAVE" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_lastsave(fd)
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*1\r\n$8\r\nLASTSAVE\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_shutdown sends SHUTDOWN" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_shutdown(fd)
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*1\r\n$8\r\nSHUTDOWN\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_debug_object sends DEBUG OBJECT" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_debug_object(fd, "key")
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*3\r\n$5\r\nDEBUG\r\n$6\r\nOBJECT\r\n$3\r\nkey\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_monitor sends MONITOR" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_monitor(fd)
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*1\r\n$7\r\nMONITOR\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_client_list sends CLIENT LIST" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_client_list(fd)
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*2\r\n$6\r\nCLIENT\r\n$4\r\nLIST\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_client_kill sends CLIENT KILL" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_client_kill(fd, "id")
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*4\r\n$6\r\nCLIENT\r\n$4\r\nKILL\r\n$2\r\nID\r\n$2\r\nid\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_auth sends AUTH" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_auth(fd, "password")
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*2\r\n$4\r\nAUTH\r\n$8\r\npassword\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_quit sends QUIT" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_quit(fd)
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*1\r\n$4\r\nQUIT\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_time sends TIME" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_time(fd)
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*1\r\n$4\r\nTIME\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_uptime sends UPTIME" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_uptime(fd)
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*1\r\n$6\r\nUPTIME\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_slaveof sends SLAVEOF" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_slaveof(fd, "host", 7)
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*3\r\n$7\r\nSLAVEOF\r\n$4\r\nhost\r\n$1\r\n7\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_wait sends WAIT" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_wait(fd, 7, 8)
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*3\r\n$4\r\nWAIT\r\n$1\r\n7\r\n$1\r\n8\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_multi sends MULTI" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_multi(fd)
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*1\r\n$5\r\nMULTI\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_exec sends EXEC" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_exec(fd)
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*1\r\n$4\r\nEXEC\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_discard sends DISCARD" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_discard(fd)
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*1\r\n$7\r\nDISCARD\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_watch sends WATCH" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let keys = vec_new<*Bytes>()
+    vec_push(keys, bytes_from_str("a"))
+    vec_push(keys, bytes_from_str("bc"))
+    let r = redis_watch(fd, keys)
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*3\r\n$5\r\nWATCH\r\n$1\r\na\r\n$2\r\nbc\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_unwatch sends UNWATCH" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_unwatch(fd)
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*1\r\n$7\r\nUNWATCH\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_subscribe sends SUBSCRIBE" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let channels = vec_new<*Bytes>()
+    vec_push(channels, bytes_from_str("a"))
+    vec_push(channels, bytes_from_str("bc"))
+    let r = redis_subscribe(fd, channels)
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*3\r\n$9\r\nSUBSCRIBE\r\n$1\r\na\r\n$2\r\nbc\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_unsubscribe sends UNSUBSCRIBE" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let channels = vec_new<*Bytes>()
+    vec_push(channels, bytes_from_str("a"))
+    vec_push(channels, bytes_from_str("bc"))
+    let r = redis_unsubscribe(fd, channels)
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*3\r\n$11\r\nUNSUBSCRIBE\r\n$1\r\na\r\n$2\r\nbc\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_psubscribe sends PSUBSCRIBE" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let patterns = vec_new<*Bytes>()
+    vec_push(patterns, bytes_from_str("a"))
+    vec_push(patterns, bytes_from_str("bc"))
+    let r = redis_psubscribe(fd, patterns)
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*3\r\n$10\r\nPSUBSCRIBE\r\n$1\r\na\r\n$2\r\nbc\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_punsubscribe sends PUNSUBSCRIBE" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let patterns = vec_new<*Bytes>()
+    vec_push(patterns, bytes_from_str("a"))
+    vec_push(patterns, bytes_from_str("bc"))
+    let r = redis_punsubscribe(fd, patterns)
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*3\r\n$12\r\nPUNSUBSCRIBE\r\n$1\r\na\r\n$2\r\nbc\r\n")), 1)
+    assert_eq(r.kind, 43)
+}
+
+test "redis_publish sends PUBLISH" {
+    let m = mock_start("+OK\r\n")
+    let fd = redis_connect("127.0.0.1", m.port)
+    let r = redis_publish(fd, "channel", "message")
+    redis_close(fd)
+    assert_eq(bytes_eq(mock_finish(m), bytes_from_str("*3\r\n$7\r\nPUBLISH\r\n$7\r\nchannel\r\n$7\r\nmessage\r\n")), 1)
+    assert_eq(r.kind, 43)
+}

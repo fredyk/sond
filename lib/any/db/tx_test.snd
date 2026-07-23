@@ -1,0 +1,142 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Tests for lib/any/db/tx.snd: the retry rules and the outcome, and one transaction run against a
+// fake driver that counts what it is asked to do.
+
+include "any/db/tx.snd"
+include "x86_64/linux/testing.snd"
+
+let mut begun = 0
+let mut committed = 0
+let mut rolled_back = 0
+let mut commit_failures = 0
+let mut slept = 0
+let mut savepoints = 0
+let mut locked = 0
+let mut statements = 0
+
+impl Tx for host {
+    fn tx_begin(conn: i64, isolation: i64) -> i64 {
+        begun = begun + 1
+        conn
+    }
+    fn tx_commit(tx: i64) -> i64 {
+        if commit_failures > 0 {
+            commit_failures = commit_failures - 1
+            return TX_SERIALIZATION_FAILURE
+        }
+        committed = committed + 1
+        0
+    }
+    fn tx_rollback(tx: i64) -> i64 {
+        rolled_back = rolled_back + 1
+        0
+    }
+    fn tx_savepoint(tx: i64, name: string) -> i64 {
+        savepoints = savepoints + 1
+        0
+    }
+    fn tx_release(tx: i64, name: string) -> i64 {
+        savepoints = savepoints + 10
+        0
+    }
+    fn tx_rollback_to(tx: i64, name: string) -> i64 {
+        savepoints = savepoints + 100
+        0
+    }
+    fn tx_lock_row(tx: i64, sql: string, key: i64, mode: i64) -> i64 {
+        locked = locked + 1
+        key * 10 + mode
+    }
+    fn tx_exec(tx: i64, sql: string, args: i64[]) -> i64 {
+        statements = statements + 1
+        0
+    }
+    fn tx_query(tx: i64, sql: string, args: i64[], out: i64[]) -> i64 {
+        statements = statements + 1
+        0
+    }
+    fn tx_sleep_ms(ms: i64) -> i64 {
+        slept = slept + ms
+        0
+    }
+}
+
+use Tx
+
+fn tag_of(o: TxOutcome) -> i64 {
+    match o {
+        Committed => 0,
+        RolledBack(c) => 100 + c,
+        Exhausted => 2,
+        Failed(c) => 300 + c,
+    }
+}
+
+fn retried(code: i64) -> i64 {
+    if tx_retryable(code) { 1 } else { 0 }
+}
+
+fn pay(conn: i64, refuse: i64) -> TxOutcome {
+    transaction tx in conn {
+        if refuse > 0 { rollback refuse }
+    }
+}
+
+test "tx: a serialization failure and a deadlock are retried, other errors are not" {
+    assert_eq(retried(TX_SERIALIZATION_FAILURE), 1)
+    assert_eq(retried(TX_DEADLOCK), 1)
+    assert_eq(retried(42), 0)
+    assert_eq(retried(0), 0)
+}
+
+test "tx: the wait doubles from 1 ms and stops at 100 ms" {
+    assert_eq(tx_backoff_ms(1), 1)
+    assert_eq(tx_backoff_ms(2), 2)
+    assert_eq(tx_backoff_ms(4), 8)
+    assert_eq(tx_backoff_ms(7), 64)
+    assert_eq(tx_backoff_ms(8), 100)
+    assert_eq(tx_backoff_ms(30), 100)
+}
+
+test "tx: the outcome follows the order of the variants" {
+    assert_eq(tag_of(tx_outcome(0, 0)), 0)
+    assert_eq(tag_of(tx_outcome(1, 7)), 107)
+    assert_eq(tag_of(tx_outcome(2, 0)), 2)
+    assert_eq(tag_of(tx_outcome(3, 9)), 309)
+}
+
+test "tx: a transaction commits, or rolls back with its code" {
+    assert_eq(tag_of(pay(5, 0)), 0)
+    assert_eq(committed, 1)
+    assert_eq(tag_of(pay(5, 4)), 104)
+    assert_eq(rolled_back, 1)
+    assert_eq(begun, 2)
+}
+
+fn stock(conn: i64, undo: i64) -> TxOutcome {
+    transaction tx in conn retry 2 {
+        let row = for update tx_row(tx, "select qty from stock where id = $1", 4) nowait
+        if row != 41 { rollback 9 }
+        let mut args: i64[1]
+        let mut out: i64[1]
+        args[0] = row
+        tx_exec(tx, "update stock set qty = qty - 1 where id = $1", args)
+        tx_query(tx, "select qty from stock where id = $1", args, out)
+        savepoint points {
+            if undo > 0 { rollback to points }
+        }
+    }
+}
+
+test "tx: a lost race is retried after a wait, and the driver sees locks, statements and savepoints" {
+    commit_failures = 2
+    assert_eq(tag_of(stock(5, 0)), 0)
+    assert_eq(slept, 3)
+    assert_eq(locked, 3)
+    assert_eq(statements, 6)
+    assert_eq(savepoints, 33)
+    assert_eq(tag_of(stock(5, 1)), 0)
+    assert_eq(savepoints, 144)
+}

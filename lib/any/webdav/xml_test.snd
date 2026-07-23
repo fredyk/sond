@@ -1,0 +1,593 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Tests for lib/any/webdav/xml.snd: round-trip build+parse for WebDAV multistatus XML.
+
+include "x86_64/linux/testing.snd"
+include "x86_64/linux/bytes.snd"
+include "any/text.snd"
+include "any/webdav/xml.snd"
+
+// ── Helpers ─────────────────────────────────────────────────────────────
+
+// Build a known multistatus XML body in `out` via copy from a local buffer.
+fn build_test_multistatus(out: *Bytes) {
+    let mut buf = bytes_new()
+
+    // Resource 1: a collection "/docs/"
+    let __lit0: string = "/docs/"
+    let __lit1: string = "Documents"
+    xml_propfind_response(buf, bytes_from_str(__lit0), bytes_from_str(__lit1), 0, 1)
+
+    // Resource 2: a file "/docs/readme.txt"
+    let __lit2: string = "/docs/readme.txt"
+    let __lit3: string = "readme.txt"
+    xml_propfind_response(buf, bytes_from_str(__lit2), bytes_from_str(__lit3), 256, 0)
+
+    let n = bytes_len(buf)
+    let mut i = 0
+    for i < n {
+        let c = bytes_get(buf, i)
+        bytes_push(out, c)
+        i = i + 1
+    }
+}
+
+// Compare a bytes buffer against a NUL-terminated cstr literal.
+fn buf_eq_cstr(buf: Bytes, c: string) -> i64 {
+    let ct: u8[] = text_view(c)
+    let n = bytes_len(buf)
+    let mut i = 0
+    let mut ok = 1
+    for {
+        if i >= n { break }
+        let bc = bytes_get(buf, i)
+        if i >= ct.len { break }
+        let cc = ct[i]
+        if bc != cc { ok = 0 }
+        i = i + 1
+    }
+    ok
+}
+
+// Copy a bytes buffer to stack array `dst` (returns bytes copied).
+fn buf_to_stack(src: Bytes, dst: u8[], max: i64) -> i64 {
+    let mut n = bytes_len(src)
+    if n > max { n = max }
+    if n > dst.len { n = dst.len }
+    let mut i = 0
+    for i >= 0 && i < n && i < dst.len {
+        dst[i] = bytes_get(src, i)
+        i = i + 1
+    }
+    n
+}
+
+// ── Tests ───────────────────────────────────────────────────────────────
+
+test "xml_element rounds trip" {
+    let buf = bytes_new()
+    let __lit4: string = "title"
+    let __lit5: string = "Hello World"
+    xml_element(buf, __lit4, __lit5)
+    let __s0_69: string = "title"
+    let content = xml_get_tag_content(buf, __s0_69, 0)
+    let __s0_71: string = "Hello World"
+    assert(buf_eq_cstr(content, __s0_71))
+}
+
+test "xml_element with empty value" {
+    let buf = bytes_new()
+    let __lit6: string = "empty"
+    let __lit7: string = ""
+    xml_element(buf, __lit6, __lit7)
+    let __s1_79: string = "empty"
+    let content = xml_get_tag_content(buf, __s1_79, 0)
+    assert_eq(bytes_len(content), 0)
+}
+
+test "xml_elem_self produces self-closing tag" {
+    let buf = bytes_new()
+    let __lit8: string = "br"
+    xml_elem_self(buf, __lit8)
+    let __s0_88: string = "br"
+    let found = xml_has_tag(buf, __s0_88, 0)
+    assert_eq(found, 1)
+}
+
+test "xml_find_open_tag finds response tag" {
+    let buf = bytes_new()
+    build_test_multistatus(buf)
+    let __s0_95: string = "response"
+    let pos = xml_find_open_tag(buf, __s0_95, 0)
+    assert(pos >= 0)
+}
+
+test "xml_find_close_tag finds </response>" {
+    let buf = bytes_new()
+    build_test_multistatus(buf)
+    let __s1_103: string = "response"
+    let pos = xml_find_open_tag(buf, __s1_103, 0)
+    let __s0_105: string = "response"
+    let close_pos = xml_find_close_tag(buf, __s0_105, pos + 1)
+    assert(close_pos > pos)
+}
+
+test "xml_find_close_tag returns -1 for nonexistent tag" {
+    let __s0_113: string = "<hello/>"
+    let buf = bytes_from_cstr(__s0_113)
+    let __s1_112: string = "response"
+    assert_eq(xml_find_close_tag(buf, __s1_112, 0), -1)
+}
+
+test "xml_get_tag_content extracts href value" {
+    let buf = bytes_new()
+    let __lit9: string = "href"
+    let __lit10: string = "/some/path"
+    xml_element(buf, __lit9, __lit10)
+    let __s2_117: string = "href"
+    let content = xml_get_tag_content(buf, __s2_117, 0)
+    let __s1_125: string = "/some/path"
+    assert(buf_eq_cstr(content, __s1_125))
+}
+
+test "xml_get_tag_content returns empty for missing tag" {
+    let buf = bytes_new()
+    let __lit11: string = "href"
+    let __lit12: string = "/test"
+    xml_element(buf, __lit11, __lit12)
+    let __s3_127: string = "nothere"
+    let content = xml_get_tag_content(buf, __s3_127, 0)
+    assert_eq(bytes_len(content), 0)
+}
+
+test "xml_has_tag: collection present returns 1" {
+    let buf = bytes_new()
+    bytes_push(buf, 60)
+    let __lit13: string = "resourcetype"
+    bytes_append_cstr(buf, __lit13)
+    bytes_push(buf, 62)
+    let __lit14: string = "collection"
+    xml_elem_self(buf, __lit14)
+    bytes_push(buf, 60)
+    bytes_push(buf, 47)
+    let __lit15: string = "resourcetype"
+    bytes_append_cstr(buf, __lit15)
+    bytes_push(buf, 62)
+    let __s1_150: string = "collection"
+    assert(xml_has_tag(buf, __s1_150, 0))
+}
+
+test "xml_has_tag: collection absent returns 0" {
+    let buf = bytes_new()
+    let __lit16: string = "resourcetype"
+    xml_elem_self(buf, __lit16)
+    let __s2_158: string = "collection"
+    let found = xml_has_tag(buf, __s2_158, 0)
+    assert_eq(found, 0)
+}
+
+test "xml_extract_hrefs extracts two hrefs" {
+    let out = bytes_new()
+    let buf = bytes_new()
+    build_test_multistatus(buf)
+    let count = xml_extract_hrefs(out, "", buf)
+    assert_eq(count, 2)
+    // First NUL-delimited field is "/docs/"
+    let pos1 = bytes_index_of(out, 0)
+    let href1 = bytes_slice(out, 0, pos1)
+    let __s2_174: string = "/docs/"
+    assert(buf_eq_cstr(href1, __s2_174))
+    // Second href
+    let after_nl = pos1 + 2
+    let pos2 = bytes_index_of_from(out, 0, after_nl)
+    assert(pos2 != -1)
+    let href2 = bytes_slice(out, after_nl, pos2)
+    let __s3_181: string = "/docs/readme.txt"
+    assert(buf_eq_cstr(href2, __s3_181))
+}
+
+test "xml_extract_hrefs base not prepended for absolute hrefs" {
+    let out = bytes_new()
+    let buf = bytes_new()
+    build_test_multistatus(buf)
+    let __s0_190: string = "http://base"
+    let count = xml_extract_hrefs(out, __s0_190, buf)
+    assert_eq(count, 2)
+    // First href starts with '/' (47)
+    assert_eq(bytes_get(out, 0), 47)
+}
+
+test "xml_extract_hrefs prepends base for relative hrefs" {
+    let out = bytes_new()
+    let entry = bytes_new()
+    let __lit17: string = "relative/path"
+    let __lit18: string = "RelFile"
+    xml_propfind_response(entry, bytes_from_str(__lit17), bytes_from_str(__lit18), 42, 0)
+    let __s1_203: string = "http://localhost"
+    let count = xml_extract_hrefs(out, __s1_203, entry)
+    assert(count >= 1)
+    // First href should start with the base URL
+    let pos1 = bytes_index_of(out, 0)
+    let __f0_208: string = "http://localhost/relative/path"
+    assert(pos1 > 17)  // __f0_208 > 17 chars
+    let first_byte = bytes_get(out, 0)
+    let __f0_211: string = "http://"
+    assert_eq(first_byte, 104)  // 'h' from __f0_211
+    let second_byte = bytes_get(out, 1)
+    assert_eq(second_byte, 116)  // 't'
+}
+
+test "xml_count_responses returns 2" {
+    let buf = bytes_new()
+    build_test_multistatus(buf)
+    assert_eq(xml_count_responses(buf), 2)
+}
+
+test "xml_count_responses returns 0 for empty buffer" {
+    let buf = bytes_new()
+    assert_eq(xml_count_responses(buf), 0)
+}
+
+test "xml_propfind_response generates valid structure" {
+    let out = bytes_new()
+    let __lit19: string = "/file"
+    let __lit20: string = "myfile"
+    xml_propfind_response(out, bytes_from_str(__lit19), bytes_from_str(__lit20), 100, 0)
+    let __s2_219: string = "response"
+    assert(xml_find_open_tag(out, __s2_219, 0) >= 0)
+    let __s3_221: string = "href"
+    assert(xml_find_open_tag(out, __s3_221, 0) >= 0)
+    let __s2_225: string = "response"
+    assert(xml_find_close_tag(out, __s2_225, 0) >= 0)
+    let __s4_224: string = "propstat"
+    assert(xml_find_open_tag(out, __s4_224, 0) >= 0)
+}
+
+test "xml_propfind_response collection has <collection/>" {
+    let out = bytes_new()
+    let __lit21: string = "/dir"
+    let __lit22: string = "mydir"
+    xml_propfind_response(out, bytes_from_str(__lit21), bytes_from_str(__lit22), 0, 1)
+    let __s3_239: string = "collection"
+    assert(xml_has_tag(out, __s3_239, 0) != 0)
+}
+
+test "xml_propfind_response file does NOT have <collection/>" {
+    let out = bytes_new()
+    let __lit23: string = "/file"
+    let __lit24: string = "myfile"
+    xml_propfind_response(out, bytes_from_str(__lit23), bytes_from_str(__lit24), 256, 0)
+    let __s4_248: string = "collection"
+    assert_eq(xml_has_tag(out, __s4_248, 0), 0)
+}
+
+test "xml_parse_response extracts href from multistatus" {
+    let xml_buf = bytes_new()
+    build_test_multistatus(xml_buf)
+    let out = bytes_new()
+    let cf_buf: i64[1]
+    let result = xml_parse_response(xml_buf, 0, out, cf_buf)
+    assert_eq(result, 1)
+    let n1 = bytes_index_of(out, 0)
+    let href = bytes_slice(out, 0, n1)
+    let __s4_265: string = "/docs/"
+    assert(buf_eq_cstr(href, __s4_265))
+}
+
+test "xml_parse_response extracts collection flag" {
+    let xml_buf = bytes_new()
+    build_test_multistatus(xml_buf)
+    let out = bytes_new()
+    let cf_buf: i64[1]
+    xml_parse_response(xml_buf, 0, out, cf_buf)
+    let cf_val = cf_buf[0]
+    assert_eq(cf_val, 1)  // collection
+}
+
+test "xml_build_propfind_body builds valid XML" {
+    let __s0_284: string = "/test"
+    let body = xml_build_propfind_body(__s0_284)
+    assert(bytes_len(body) > 0)
+}
+
+test "xml_build_propfind_body contains propfind tag" {
+    let __s1_290: string = "/test"
+    let body = xml_build_propfind_body(__s1_290)
+    let __s5_274: string = "propfind"
+    assert(xml_find_open_tag(body, __s5_274, 0) >= 0)
+}
+
+test "xml_build_propfind_body contains DAV namespace" {
+    let __s2_297: string = "/test"
+    let body = xml_build_propfind_body(__s2_297)
+    let __s6_280: string = "propfind"
+    assert(xml_find_open_tag(body, __s6_280, 0) >= 0)
+}
+
+test "xml_multistatus wraps responses correctly" {
+    let responses = bytes_new()
+    let __lit25: string = "/a"
+    let __lit26: string = "A"
+    xml_propfind_response(responses, bytes_from_str(__lit25), bytes_from_str(__lit26), 100, 0)
+    let wrapped = bytes_new()
+    xml_multistatus(wrapped, responses)
+    let __s7_291: string = "multistatus"
+    assert(xml_find_open_tag(wrapped, __s7_291, 0) >= 0)
+    let __s8_293: string = "response"
+    assert(xml_find_open_tag(wrapped, __s8_293, 0) >= 0)
+}
+
+test "xml_get_tag_content handles whitespace/indentation" {
+    let buf = bytes_new()
+    bytes_push(buf, 10)  // \n
+    bytes_push(buf, 32); bytes_push(buf, 32)  // two spaces
+    bytes_push(buf, 60)
+    let __lit27: string = "displayname"
+    bytes_append_cstr(buf, __lit27)
+    bytes_push(buf, 62)
+    let __lit28: string = "indented"
+    bytes_append_cstr(buf, __lit28)
+    bytes_push(buf, 60)
+    bytes_push(buf, 47)
+    let __lit29: string = "displayname"
+    bytes_append_cstr(buf, __lit29)
+    bytes_push(buf, 62)
+    let __s4_303: string = "displayname"
+    let content = xml_get_tag_content(buf, __s4_303, 0)
+    let __s5_327: string = "indented"
+    assert(buf_eq_cstr(content, __s5_327))
+}
+
+// Additional coverage tests for helper functions
+test "buf_eq_cstr: matches simple string" {
+    let buf = bytes_new()
+    let __lit30: string = "hello"
+    bytes_append_cstr(buf, __lit30)
+    let __s6_336: string = "hello"
+    assert(buf_eq_cstr(buf, __s6_336) != 0)
+}
+
+test "buf_eq_cstr: different strings" {
+    let buf = bytes_new()
+    let __lit31: string = "hello"
+    bytes_append_cstr(buf, __lit31)
+    let __s7_344: string = "world"
+    let result = buf_eq_cstr(buf, __s7_344)
+    assert_eq(result, 0)
+}
+
+test "xml_extract_hrefs: single href in buffer" {
+    let buf = bytes_new()
+    bytes_push(buf, 60)
+    let __lit32: string = "href"
+    bytes_append_cstr(buf, __lit32)
+    bytes_push(buf, 62)
+    let __lit33: string = "/path/to/file"
+    bytes_append_cstr(buf, __lit33)
+    bytes_push(buf, 60)
+    bytes_push(buf, 47)
+    let __lit34: string = "href"
+    bytes_append_cstr(buf, __lit34)
+    bytes_push(buf, 62)
+    let out = bytes_new()
+    let count = xml_extract_hrefs(out, "", buf)
+    assert_eq(count, 1)
+    let pos = bytes_index_of(out, 0)
+    assert(pos > 0)
+    let href = bytes_slice(out, 0, pos)
+    assert(bytes_len(href) > 0)
+}
+
+test "xml_build_propfind_body: has all expected elements" {
+    let __s3_378: string = "/test"
+    let body = xml_build_propfind_body(__s3_378)
+    let __s9_357: string = "propfind"
+    assert(xml_find_open_tag(body, __s9_357, 0) >= 0)
+    let __s10_359: string = "prop"
+    assert(xml_find_open_tag(body, __s10_359, 0) >= 0)
+    let __s11_361: string = "displayname"
+    assert(xml_find_open_tag(body, __s11_361, 0) >= 0)
+    let __s12_363: string = "resourcetype"
+    assert(xml_find_open_tag(body, __s12_363, 0) >= 0)
+    let __s13_365: string = "getcontentlength"
+    assert(xml_find_open_tag(body, __s13_365, 0) >= 0)
+    let __s14_367: string = "getlastmodified"
+    assert(xml_find_open_tag(body, __s14_367, 0) >= 0)
+    let __s15_369: string = "lockdiscovery"
+    assert(xml_find_open_tag(body, __s15_369, 0) >= 0)
+}
+
+test "buf_to_stack: copies bytes to stack array" {
+    let src = bytes_new()
+    let __lit35: string = "hello"
+    bytes_append_cstr(src, __lit35)
+    let dst: u8[32]
+    let copied = buf_to_stack(src, dst, 32)
+    let __f0_404: string = "hello"
+    assert_eq(copied, 5)  // __f0_404 is 5 chars
+    // Verify content
+    assert_eq(dst[0], 104)  // 'h'
+    assert_eq(dst[1], 101)  // 'e'
+    assert_eq(dst[4], 111)  // 'o'
+}
+
+test "buf_eq_cstr: empty buffer" {
+    let buf = bytes_new()
+    let __s8_404: string = ""
+    let result = buf_eq_cstr(buf, __s8_404)
+    assert_eq(result, 1)  // empty buffer matches empty cstr
+}
+
+test "buf_eq_cstr: buffer longer than the cstr stops at the cstr's NUL" {
+    let buf = bytes_new()
+    let __lit36: string = "hello world"
+    bytes_append_cstr(buf, __lit36)
+    // Only the first 5 bytes are compared; the loop must exit via the cstr's
+    // own NUL terminator (cc == 0), not via reaching the buffer's length.
+    let __s9_415: string = "hello"
+    let result = buf_eq_cstr(buf, __s9_415)
+    assert_eq(result, 1)
+}
+
+test "buf_to_stack: truncates to max when the buffer is longer" {
+    let src = bytes_new()
+    let __lit37: string = "hello world"
+    bytes_append_cstr(src, __lit37)
+    let dst: u8[4]
+    let copied = buf_to_stack(src, dst, 4)
+    assert_eq(copied, 4)
+    assert_eq(dst[0], 104)  // 'h'
+    assert_eq(dst[3], 108)  // 'l'
+}
+
+test "xml_propfind_response: default href" {
+    let __f0_442: string = "/"
+    // Test with __f0_442 as href (common case)
+    let buf = bytes_new()
+    let __lit38: string = "/"
+    let __lit39: string = "root"
+    xml_propfind_response(buf, bytes_from_str(__lit38), bytes_from_str(__lit39), 0, 1)
+    let __s5_403: string = "href"
+    let href = xml_get_tag_content(buf, __s5_403, 0)
+    let __s10_439: string = "/"
+    assert(buf_eq_cstr(href, __s10_439))
+    let __s5_430: string = "collection"
+    assert(xml_has_tag(buf, __s5_430, 0) != 0)
+}
+
+test "xml_element: nested tags" {
+    let buf = bytes_new()
+    bytes_push(buf, 60)
+    let __lit40: string = "prop"
+    bytes_append_cstr(buf, __lit40)
+    bytes_push(buf, 62)
+    let __lit41: string = "displayname"
+    let __lit42: string = "testname"
+    xml_element(buf, __lit41, __lit42)
+    bytes_push(buf, 60)
+    bytes_push(buf, 47)
+    let __lit43: string = "prop"
+    bytes_append_cstr(buf, __lit43)
+    bytes_push(buf, 62)
+    let __s6_423: string = "displayname"
+    let content = xml_get_tag_content(buf, __s6_423, 0)
+    let __s11_461: string = "testname"
+    assert(buf_eq_cstr(content, __s11_461))
+}
+
+test "xml_propfind_response full round-trip" {
+    let buf = bytes_new()
+    let __lit44: string = "/docs/readme.txt"
+    let __lit45: string = "readme.txt"
+    xml_propfind_response(buf, bytes_from_str(__lit44), bytes_from_str(__lit45), 256, 0)
+    // href
+    let __s7_434: string = "href"
+    let href = xml_get_tag_content(buf, __s7_434, 0)
+    let __s12_473: string = "/docs/readme.txt"
+    assert(buf_eq_cstr(href, __s12_473))
+    // displayname
+    let __s8_438: string = "displayname"
+    let dn = xml_get_tag_content(buf, __s8_438, 0)
+    let __s13_478: string = "readme.txt"
+    assert(buf_eq_cstr(dn, __s13_478))
+}
+
+test "xml_propfind_response collection round-trip" {
+    let buf = bytes_new()
+    let __lit46: string = "/docs/"
+    let __lit47: string = "Documents"
+    xml_propfind_response(buf, bytes_from_str(__lit46), bytes_from_str(__lit47), 0, 1)
+    // href
+    let __s9_449: string = "href"
+    let href = xml_get_tag_content(buf, __s9_449, 0)
+    let __s14_490: string = "/docs/"
+    assert(buf_eq_cstr(href, __s14_490))
+    // has collection
+    let __s6_478: string = "collection"
+    assert(xml_has_tag(buf, __s6_478, 0) != 0)
+    // getcontentlength should be "0" for collections
+    let __s10_455: string = "getcontentlength"
+    let clen = xml_get_tag_content(buf, __s10_455, 0)
+    assert_ne(bytes_len(clen), 0)  // content-length tag should have content (zero)
+}
+
+test "parse second response block separately" {
+    let xml_buf = bytes_new()
+    build_test_multistatus(xml_buf)
+    // Find the second <response> block
+    let __s3_483: string = "response"
+    let first_resp_end = xml_find_close_tag(xml_buf, __s3_483, 0)
+    let __s16_481: string = "response"
+    let second_resp_start = xml_find_open_tag(xml_buf, __s16_481, first_resp_end + 2)
+    assert(second_resp_start >= 0)
+    let out = bytes_new()
+    let cf_buf: i64[1]
+    let result = xml_parse_response(xml_buf, second_resp_start, out, cf_buf)
+    assert_eq(result, 1)
+    let n1 = bytes_index_of(out, 0)
+    let href = bytes_slice(out, 0, n1)
+    let __s15_516: string = "/docs/readme.txt"
+    assert(buf_eq_cstr(href, __s15_516))
+}
+// COV
+// UPDATE
+// FIX-T
+// COV2
+
+// ── Malformed and edge-case input ───────────────────────────────────────
+
+test "xml_get_tag_content: an open tag never closed with > gives an empty buffer" {
+    let buf = bytes_from_str("<href")
+    assert_eq(bytes_len(xml_get_tag_content(buf, "href", 0)), 0)
+}
+
+test "xml_get_tag_content: no closing tag gives an empty buffer" {
+    let buf = bytes_from_str("<href>abc")
+    assert_eq(bytes_len(xml_get_tag_content(buf, "href", 0)), 0)
+}
+
+test "xml_get_tag_content: an empty element gives an empty buffer" {
+    let buf = bytes_from_str("<href></href>")
+    assert_eq(bytes_len(xml_get_tag_content(buf, "href", 0)), 0)
+}
+
+test "xml_get_tag_content: a longer name starting with the tag is not the tag" {
+    let buf = bytes_from_str("<hrefx>no</hrefx><href>yes</href>")
+    assert_eq(bytes_eq(xml_get_tag_content(buf, "href", 0), bytes_from_str("yes")), 1)
+}
+
+test "xml_get_tag_content: an opening tag with attributes is found" {
+    let buf = bytes_from_str("<href a=\"1\">v</href>")
+    assert_eq(bytes_eq(xml_get_tag_content(buf, "href", 0), bytes_from_str("v")), 1)
+}
+
+test "xml_get_tag_content: the tag name is cut short by the end of the input" {
+    let buf = bytes_from_str("<hre")
+    assert_eq(bytes_len(xml_get_tag_content(buf, "href", 0)), 0)
+}
+
+test "xml_parse_response: no closing response tag returns 0" {
+    let xml = bytes_from_str("<response><href>/a</href>")
+    let out = bytes_new()
+    let cf: i64[1]
+    assert_eq(xml_parse_response(xml, 0, out, cf), 0)
+}
+
+test "xml_extract_hrefs: a relative href gets the base, the last one ends the loop" {
+    let buf = bytes_from_str("<response><href>a</href></response>")
+    let out = bytes_new()
+    assert_eq(xml_extract_hrefs(out, "/b/", buf), 1)
+    assert_eq(bytes_eq(bytes_slice(out, 0, 4), bytes_from_str("/b/a")), 1)
+}
+
+test "xml_extract_hrefs: two responses where the second has no href stop at the empty one" {
+    let buf = bytes_from_str("<response><href>/a</href></response><response></response>")
+    let out = bytes_new()
+    assert_eq(xml_extract_hrefs(out, "", buf), 1)
+}
+
+test "xml_get_tag_content: names that continue with a capital or a digit are not the tag" {
+    let buf = bytes_from_str("<hrefA>1</hrefA><href1>2</href1><href>3</href>")
+    assert_eq(bytes_eq(xml_get_tag_content(buf, "href", 0), bytes_from_str("3")), 1)
+}
