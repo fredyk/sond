@@ -73,10 +73,12 @@ fn point_scalar_mul(rx, ry, rz, rt, sc, bx, by, bz, bt) {
         let bit_pos = i % 16
         let bit = (sc[limb_idx] >> bit_pos) & 1
 
-        if bit == 1 {
-            point_add(tmpX, tmpY, tmpZ, tmpT, X, Y, Z, T, bx, by, bz, bt)
-            fe_copy(X, tmpX); fe_copy(Y, tmpY); fe_copy(Z, tmpZ); fe_copy(T, tmpT)
-        }
+        // The scalar is secret (the signing nonce, the private key): always add, then keep the
+        // sum with fe_cmov's masked select, so neither timing nor the memory touched depends on
+        // the bit.
+        point_add(tmpX, tmpY, tmpZ, tmpT, X, Y, Z, T, bx, by, bz, bt)
+        fe_cmov(X, tmpX, X, bit); fe_cmov(Y, tmpY, Y, bit)
+        fe_cmov(Z, tmpZ, Z, bit); fe_cmov(T, tmpT, T, bit)
 
         i = i - 1
     }
