@@ -410,12 +410,47 @@ fn hoist_in_expr(e: &mut Expr, hoists: &mut Vec<Stmt>, counter: &mut usize) {
     }
 }
 
-/// struct name -> (field name -> word index)
-type FieldMap = HashMap<String, HashMap<String, i64>>;
+/// struct name -> (field name -> (word index, declared `f64`))
+type FieldMap = HashMap<String, HashMap<String, (i64, bool)>>;
 /// struct name -> field count (its size in words)
 type SizeMap = HashMap<String, i64>;
 /// mangled names (`Type_method`) of every free function, used to spot method calls
 type MethodSet = HashSet<String>;
+
+/// Whether a struct field is declared `f64`. Its word holds IEEE double bits, so it is
+/// read with `peekf64` and written with `pokef64` (the SSE class), never as an integer word.
+fn is_f64_field(ty: &Type) -> bool {
+    matches!(ty, Type::Named(n) if n == "f64")
+}
+
+/// `base + idx * 8`, the address of word `idx` of a struct.
+fn field_addr(base: Expr, idx: i64) -> Expr {
+    Expr::Binary(BinOp::Add, Box::new(base), Box::new(Expr::Int(idx * 8)))
+}
+
+/// `peekf64(addr)`: the read of an `f64` field.
+fn peekf64_call(addr: Expr) -> Expr {
+    Expr::Call(
+        Box::new(Expr::Var("peekf64".to_string())),
+        vec![Arg { name: None, value: addr }],
+    )
+}
+
+/// An assignment to an already lowered `f64` field (`peekf64(addr) = v`) becomes the store
+/// `pokef64(addr, v)`; any other assignment is returned unchanged.
+fn lower_f64_field_store(target: Expr, value: Expr) -> Stmt {
+    if let Expr::Call(callee, args) = &target
+        && matches!(callee.as_ref(), Expr::Var(n) if n == "peekf64")
+        && args.len() == 1
+    {
+        let addr = args[0].value.clone();
+        return Stmt::Expr(Expr::Call(
+            Box::new(Expr::Var("pokef64".to_string())),
+            vec![Arg { name: None, value: addr }, Arg { name: None, value }],
+        ));
+    }
+    Stmt::Assign { target, value }
+}
 
 /// The underlying struct name of a type, whether written as a value (`Point`) or
 /// a pointer (`*Point`). Both lower to the same base-address representation, so
@@ -437,7 +472,7 @@ pub fn desugar_structs(funcs: &mut [Function], structs: &[StructDef]) {
     for s in structs {
         let mut fm = HashMap::new();
         for (i, f) in s.fields.iter().enumerate() {
-            fm.insert(f.name.clone(), i as i64);
+            fm.insert(f.name.clone(), (i as i64, is_f64_field(&f.ty)));
         }
         sizes.insert(s.name.clone(), s.fields.len() as i64);
         fields.insert(s.name.clone(), fm);
@@ -488,7 +523,7 @@ pub fn desugar_contracts(funcs: &mut [Function], structs: &[StructDef]) {
     for s in structs {
         let mut fm = HashMap::new();
         for (i, f) in s.fields.iter().enumerate() {
-            fm.insert(f.name.clone(), i as i64);
+            fm.insert(f.name.clone(), (i as i64, is_f64_field(&f.ty)));
         }
         sizes.insert(s.name.clone(), s.fields.len() as i64);
         fields.insert(s.name.clone(), fm);
@@ -591,20 +626,23 @@ fn desugar_block(
             locals.insert(pname.clone(), sname.clone());
             out.push(stmt);
             for (fname, fval) in lit {
-                let idx = fields[&sname][&fname];
+                let (idx, is_f64) = fields[&sname][&fname];
                 let mut v = *fval;
                 desugar_expr(&mut v, fields, sizes, locals, methods);
-                out.push(Stmt::Assign {
-                    target: Expr::Index(
-                        Box::new(Expr::Var(pname.clone())),
-                        Box::new(Expr::Int(idx)),
-                    ),
-                    value: v,
-                });
+                let target = if is_f64 {
+                    peekf64_call(field_addr(Expr::Var(pname.clone()), idx))
+                } else {
+                    Expr::Index(Box::new(Expr::Var(pname.clone())), Box::new(Expr::Int(idx)))
+                };
+                out.push(lower_f64_field_store(target, v));
             }
         } else {
             desugar_stmt(&mut stmt, fields, sizes, locals, methods);
-            out.push(stmt);
+            if let Stmt::Assign { target, value } = stmt {
+                out.push(lower_f64_field_store(target, value));
+            } else {
+                out.push(stmt);
+            }
         }
     }
     b.stmts = out;
@@ -698,9 +736,13 @@ fn desugar_expr(
             } else {
                 None
             };
-            if let Some(idx) = idx {
+            if let Some((idx, is_f64)) = idx {
                 let b = std::mem::replace(base.as_mut(), Expr::Int(0));
-                *e = Expr::Index(Box::new(b), Box::new(Expr::Int(idx)));
+                *e = if is_f64 {
+                    peekf64_call(field_addr(b, idx))
+                } else {
+                    Expr::Index(Box::new(b), Box::new(Expr::Int(idx)))
+                };
             }
         }
         Expr::Binary(_, l, r) => {

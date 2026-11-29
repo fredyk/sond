@@ -3407,3 +3407,87 @@ fn reads_mutable_f64_global_as_float_not_integer() {
                ra + rb }"; // round(35.0) + round(73.0) = 35 + 73 = 108 (fits an 8-bit exit code)
     assert_eq!(compile_and_run(src), 108);
 }
+
+// ---- f64 struct fields (needed by the Espiralux state machine: its clock is an f64) ----
+
+#[test]
+fn f64_struct_field_written_through_a_pointer_reads_back_from_the_local() {
+    // A struct field declared `f64` holds IEEE double bits. The store must move %xmm0 into
+    // the field (not %rax), and a read must load it as a double, not convert the raw bits
+    // with cvtsi2sd. Here the pointer callee writes, the caller reads its own local.
+    let src = "struct S { a: i64, t: f64 }\n\
+               fn setf(s: *S, x: f64) { s.t = x }\n\
+               fn main() -> i64 {\n\
+               let s: S\n\
+               setf(s, 2.25)\n\
+               s.a = 3\n\
+               let v: f64 = s.t\n\
+               let r = (v * 4.0 + 0.5) as i64\n\
+               r * 10 + s.a }"; // 9 * 10 + 3 = 93
+    assert_eq!(compile_and_run(src), 93);
+}
+
+#[test]
+fn f64_struct_field_arithmetic_through_a_pointer() {
+    // Both fields read through a `*S` parameter and combined in float arithmetic.
+    let src = "struct S { a: i64, t: f64, u: f64 }\n\
+               fn set(s: *S, a: i64, x: f64) { s.a = a  s.t = x  s.u = x * 2.0 }\n\
+               fn sum(s: *S) -> f64 { s.t + s.u }\n\
+               fn main() -> i64 {\n\
+               let s: S\n\
+               set(s, 7, 1.25)\n\
+               let g: f64 = sum(s)\n\
+               ((g * 4.0 + 0.5) as i64) + s.a }"; // 3.75 * 4 = 15, + 7 = 22
+    assert_eq!(compile_and_run(src), 22);
+}
+
+#[test]
+fn f64_struct_field_in_a_struct_literal() {
+    let src = "struct S { a: i64, t: f64 }\n\
+               fn main() -> i64 {\n\
+               let s = S { a: 5, t: 1.5 }\n\
+               let v: f64 = s.t + 1.0\n\
+               ((v * 10.0 + 0.5) as i64) + s.a }"; // 25 + 5 = 30
+    assert_eq!(compile_and_run(src), 30);
+}
+
+#[test]
+fn f64_struct_field_compared_and_updated_in_place() {
+    // `s.t = s.t - 0.5` read-modify-write, then a float comparison on the field itself.
+    let src = "struct S { t: f64, n: i64 }\n\
+               fn main() -> i64 {\n\
+               let s: S\n\
+               s.t = 3.0\n\
+               s.t = s.t - 0.5\n\
+               s.n = 40\n\
+               if s.t == 2.5 { s.n + 2 } else { 0 } }";
+    assert_eq!(compile_and_run(src), 42);
+}
+
+// ---- f64 globals with a decimal initializer (the Espiralux timings are f64 constants) ----
+
+#[test]
+fn f64_global_takes_a_decimal_initializer() {
+    // `let SEG: f64 = 4.5` is a constant: its `.data` word must be the double's bits. A
+    // negative literal folds too. 4.5 / 3.0 = 1.5 and -0.25 * 4 = -1: (1.5 * 10) - (-1) = 16.
+    let src = "let SEG: f64 = 4.5\n\
+               let NEG: f64 = -0.25\n\
+               fn main() -> i64 {\n\
+               let paso: f64 = SEG / 3.0\n\
+               let n: f64 = NEG * 4.0\n\
+               ((paso * 10.0 + 0.5) as i64) - (n as i64) }";
+    assert_eq!(compile_and_run(src), 16);
+}
+
+#[test]
+fn f64_global_with_a_decimal_is_bit_exact() {
+    // 0.1 must be the nearest double to 0.1 (what the literal means everywhere else), not a
+    // truncated or rounded integer: 0.1 + 0.2 != 0.3 in IEEE doubles, as in a local.
+    let src = "let A: f64 = 0.1\n\
+               let B: f64 = 0.2\n\
+               fn main() -> i64 {\n\
+               let s: f64 = A + B\n\
+               let l: f64 = 0.1 + 0.2\n\
+               if s == l && s != 0.3 { 42 } else { 0 } }";
+    assert_eq!(compile_and_run(src), 42);
+}

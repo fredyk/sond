@@ -106,6 +106,19 @@ fn type_name_of(ty: &Type) -> String {
     }
 }
 
+/// The IEEE double bits of a decimal literal, possibly negated (`4.5`, `-0.25`); `None` for
+/// anything else. Parsed as `fexpr` parses a `Decimal`, so a global and a local agree bit
+/// for bit.
+fn decimal_literal_bits(e: &Expr) -> Option<u64> {
+    match e {
+        Expr::Decimal(s) => s.parse::<f64>().ok().map(f64::to_bits),
+        Expr::Unary(UnOp::Neg, inner) => {
+            decimal_literal_bits(inner).map(|b| (-f64::from_bits(b)).to_bits())
+        }
+        _ => None,
+    }
+}
+
 /// Whether a declared type is `f64` (the SSE-class float).
 fn is_float_type(ty: &Type) -> bool {
     matches!(ty, Type::Named(n) if n == "f64")
@@ -1560,6 +1573,17 @@ impl Codegen {
                 self.global_arrays.insert(g.name.clone());
                 self.global_array_data
                     .push((g.name.clone(), words, n as usize));
+                continue;
+            }
+            // An `f64` global with a decimal initializer (`let SEG: f64 = 4.5`, or `-0.25`):
+            // its `.data` word is the literal's IEEE double bits, parsed exactly as a decimal
+            // literal is everywhere else.
+            let kind = g.ty.as_ref().map_or(Ty::I64, kind_of_type);
+            if kind.is_float()
+                && let Some(bits) = decimal_literal_bits(&g.init)
+            {
+                self.global_scalar_types.insert(g.name.clone(), kind);
+                self.global_data.push((g.name.clone(), bits as i64));
                 continue;
             }
             let value = self.const_eval(&g.init).unwrap_or_else(|| {
