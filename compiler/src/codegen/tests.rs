@@ -3491,3 +3491,42 @@ fn f64_global_with_a_decimal_is_bit_exact() {
                if s == l && s != 0.3 { 42 } else { 0 } }";
     assert_eq!(compile_and_run(src), 42);
 }
+
+// --- Binary obfuscation (anti-piracy) codegen-level assertions ---
+
+/// The emitted host-program assembly for `src` under the given obfuscation options.
+fn obf_asm(src: &str, obf: &ObfOptions) -> String {
+    let (funcs, globals, structs) = super::testutil::parse_and_lower(src, "host");
+    emit_program_obf_g(&globals, &structs, &funcs, obf)
+}
+
+#[test]
+fn flatten_emits_an_opaque_predicate_and_dead_code_per_function() {
+    let src = "fn main() -> i64 { 7 }\n";
+    let plain = obf_asm(src, &ObfOptions::default());
+    assert!(
+        !plain.contains("0x0f, 0x0b") && !plain.contains("__sond_opaque"),
+        "a non-flattened build must carry no opaque predicate (byte-identical default build)"
+    );
+
+    let flat = obf_asm(
+        src,
+        &ObfOptions { flatten: true, ..Default::default() },
+    );
+    // The opaque predicate: n*(n+1) is always even, the jz is always taken, the ud2 is dead.
+    assert!(flat.contains("__sond_opaque(%rip)"), "reads the opaque datum");
+    assert!(flat.contains("imulq"), "computes n*(n+1)");
+    assert!(flat.contains(".byte 0x0f, 0x0b"), "plants the ud2 anti-disassembly trap");
+    assert!(flat.contains("__sond_opaque: .quad"), "defines the opaque datum");
+}
+
+#[test]
+fn obfuscation_off_is_byte_identical_to_the_plain_emit() {
+    // The ObfOptions::default() path must reproduce emit_program_g exactly, so an ordinary build
+    // is unchanged.
+    let src = "fn main() -> i64 { print_int(5)\n0 }\n";
+    let (funcs, globals, structs) = super::testutil::parse_and_lower(src, "host");
+    let plain = emit_program_g(&globals, &structs, &funcs);
+    let via_obf = emit_program_obf_g(&globals, &structs, &funcs, &ObfOptions::default());
+    assert_eq!(plain, via_obf, "default ObfOptions must not change a single byte of the emit");
+}

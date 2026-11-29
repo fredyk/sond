@@ -10,8 +10,8 @@
 //! alongside the backend.
 
 use sondc::codegen::{
-    emit_freestanding_g, emit_program_coverage_g, emit_program_debug_g, emit_program_g,
-    emit_shared_g, emit_uefi_g, emit_windows_g,
+    ObfOptions, emit_freestanding_obf_g, emit_program_coverage_g, emit_program_debug_g,
+    emit_program_obf_g, emit_shared_obf_g, emit_uefi_g, emit_windows_g,
 };
 use sondc::lexer::tokenize_located;
 use sondc::parser::Parser;
@@ -68,6 +68,44 @@ fn main() -> ExitCode {
     let pic16 = args.iter().any(|a| a == "--pic16");
     let emit_header = args.iter().any(|a| a == "--emit-header");
     let debug = args.iter().any(|a| a == "--debug");
+
+    // --- Binary obfuscation (anti-piracy; OFF by default, the default build is byte-identical) ---
+    // `--strip` drops the internal/debug symbol table (`.symtab`/`.strtab`) from the artefact. On a
+    // shared object the exported `pub fn` live in the DYNAMIC symbol table (`.dynsym`), which
+    // `--strip-all` keeps, so the C ABI is untouched: only internal/local names disappear. For a
+    // relocatable `--object`, `--strip-all` would also take the globals a linker needs, so there it
+    // drops only the unneeded (local + debug) symbols and keeps the exported ones.
+    // `--obfuscate[=level]` is the umbrella switch (default level 1). Level 1 turns on the cheap,
+    // always-safe transforms (strip + encrypt-strings + rename-internal); level 2 adds control-flow
+    // flattening. Individual `--strip` / `--encrypt-strings` / `--flatten` / `--rename-internal`
+    // flags compose on top, so a build can ask for exactly one.
+    let obf_level: Option<u32> = args.iter().find_map(|a| {
+        if a == "--obfuscate" {
+            Some(1)
+        } else {
+            a.strip_prefix("--obfuscate=").and_then(|v| v.parse().ok())
+        }
+    });
+    let strip = args.iter().any(|a| a == "--strip") || obf_level.is_some();
+    let encrypt_strings = args.iter().any(|a| a == "--encrypt-strings") || obf_level.is_some();
+    let flatten = args.iter().any(|a| a == "--flatten") || obf_level.is_some_and(|l| l >= 2);
+    let rename_internal =
+        args.iter().any(|a| a == "--rename-internal") || obf_level.is_some();
+    // The linker flag that strips a FINAL link (executable / shared object / freestanding): the
+    // dynamic table (and thus every exported `pub fn`) is preserved.
+    let strip_link_args: &[&str] = if strip { &["-Wl,--strip-all"] } else { &[] };
+    // Any obfuscation at all. The build cache is keyed on the source + target only, so an
+    // obfuscated build must never share an entry with the plain one (and a per-build cipher key
+    // makes its output non-reproducible anyway); obfuscated builds skip the cache entirely.
+    let obfuscated = strip || encrypt_strings || flatten || rename_internal;
+    // The codegen-level obfuscation knobs, with a per-build rotating-XOR key for the strings. A
+    // nonzero key so byte 0 is never left in the clear.
+    let obf = ObfOptions {
+        encrypt_strings,
+        flatten,
+        rename_internal,
+        key: obf_key(),
+    };
 
     // Resolve `include "lib.snd"` directives (source-level, deduped) so multi-file
     // programs (a reusable library and the code that uses it) compile as one. `cov_scope`
@@ -151,7 +189,7 @@ fn main() -> ExitCode {
     // for `--entry-info` alone, and `--emit-header` -- whose stdout `tools/install.sh` redirects
     // straight into the header it PUBLISHES -- kept returning the cache line as the header.
     let solo_pregunta = args.iter().any(|a| sondc::QUERIES.contains(&a.as_str()));
-    let cache_path = if is_test_build || pic16 || solo_pregunta {
+    let cache_path = if is_test_build || pic16 || solo_pregunta || obfuscated {
         None
     } else {
         build_cache_path(&src, target_tag)
@@ -379,15 +417,15 @@ fn main() -> ExitCode {
         } else if windows {
             emit_windows_g(&globals, &structs, &funcs, &externs)
         } else if freestanding {
-            emit_freestanding_g(&globals, &structs, &funcs)
+            emit_freestanding_obf_g(&globals, &structs, &funcs, &obf)
         } else if shared || object {
-            emit_shared_g(&globals, &structs, &funcs)
+            emit_shared_obf_g(&globals, &structs, &funcs, &obf)
         } else if coverage {
             emit_program_coverage_g(&globals, &structs, &funcs, cov_scope_arg, &cov_locate)
         } else if debug {
             emit_program_debug_g(&globals, &structs, &funcs)
         } else {
-            emit_program_g(&globals, &structs, &funcs)
+            emit_program_obf_g(&globals, &structs, &funcs, &obf)
         }
     }) {
         Ok(a) => a,
@@ -442,12 +480,14 @@ fn main() -> ExitCode {
         // A console PE, linked by the same mingw toolchain the UEFI target uses. No `--subsystem`
         // flag: console is mingw's default, and it is what a tool that prints wants.
         Command::new("x86_64-w64-mingw32-gcc")
+            .args(strip_link_args)
             .arg(&asm_path)
             .arg("-o")
             .arg(&output)
             .status()
     } else if uefi {
         Command::new("x86_64-w64-mingw32-gcc")
+            .args(strip_link_args)
             .args(["-nostdlib", "-ffreestanding", "-e", "efi_main"])
             .args(["-Wl,--subsystem,10"])
             // The mingw linker defaults to marking the image DYNAMIC_BASE (ASLR)
@@ -481,6 +521,7 @@ fn main() -> ExitCode {
         // internal calls to the other's copy (tests/shared_objects_bind_their_own_calls.rs).
         Command::new("cc")
             .args(["-shared", "-nostdlib", "-Wl,-Bsymbolic"])
+            .args(strip_link_args)
             .arg(&asm_path)
             .arg("-o")
             .arg(&output)
@@ -490,10 +531,20 @@ fn main() -> ExitCode {
         if freestanding {
             cc.args(["-nostdlib", "-static"]);
         }
-        cc.arg(&asm_path).arg("-o").arg(&output).status()
+        cc.args(strip_link_args)
+            .arg(&asm_path)
+            .arg("-o")
+            .arg(&output)
+            .status()
     };
     match status {
         Ok(s) if s.success() => {
+            // A relocatable `--object` is not linked, so the `--strip-all` above never ran on it;
+            // and `--strip-all` would take the global (exported) symbols a linker still needs. Drop
+            // only the unneeded ones (local + debug), keeping the exported `pub fn` for linking.
+            if strip && object {
+                let _ = Command::new("strip").arg("--strip-unneeded").arg(&output).status();
+            }
             let _ = std::fs::remove_file(&asm_path);
             // Populate the cache so the next identical compile is instant.
             if let Some(cp) = &cache_path {
@@ -589,6 +640,25 @@ fn parse_output_flag(args: &[String]) -> Option<String> {
         .position(|a| a == "-o")
         .and_then(|i| args.get(i + 1))
         .cloned()
+}
+
+/// A per-build base byte for the rotating string cipher. Drawn from the OS when it will give it and
+/// from the clock when it will not, so two builds of the same source encrypt differently. Forced
+/// nonzero so the first byte of every literal is actually masked.
+fn obf_key() -> u8 {
+    use std::io::Read;
+    let mut b = [0u8; 1];
+    let raw = if let Ok(mut f) = std::fs::File::open("/dev/urandom")
+        && f.read_exact(&mut b).is_ok()
+    {
+        b[0]
+    } else {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| (d.as_nanos() & 0xff) as u8)
+            .unwrap_or(0x5A)
+    };
+    raw | 1
 }
 
 fn default_output(input: &str) -> String {

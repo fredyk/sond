@@ -244,3 +244,44 @@ sondc prog.snd --uefi -o BOOTX64.EFI  # PE32+ EFI app; entry efi_main
 sondc prog.snd --shared -o libNAME.so # C-ABI .so; pub fn exported (C/Go/Rust/Python)
 ```
 
+## Binary obfuscation (anti-piracy)
+
+Off by default: with none of these flags the build is **byte-for-byte identical** to before. They
+are composable, and `--obfuscate[=level]` is an umbrella (level 1 = `--strip` + `--encrypt-strings`
++ `--rename-internal`; level 2 also adds `--flatten`). Obfuscated builds skip the compile cache.
+
+```
+sondc lib.snd --shared --strip            # drop the internal/debug symbol table
+sondc lib.snd --shared --encrypt-strings  # store string literals encrypted, decrypt at runtime
+sondc lib.snd --shared --rename-internal  # internal symbol names made meaningless
+sondc lib.snd --shared --flatten          # basic control-flow obfuscation (see below)
+sondc lib.snd --shared --obfuscate=2      # all of the above
+```
+
+**Hard invariant (never broken): a shared library's exported `pub fn` keep their names.** Every
+transform touches internals only — the exported C-ABI symbols stay in `.dynsym` by name, so a host
+(C/Go/Rust/Python) still links against them. `tests/obfuscation.rs` builds a `.so` with 57 exported
+`esp_*` functions under full obfuscation and asserts `nm -D` still lists every one.
+
+- **`--strip`** — passes `-Wl,--strip-all` on a final link (executable / `.so` / freestanding),
+  which removes `.symtab`/`.strtab` but keeps `.dynsym`, so exported `pub fn` survive while internal
+  and local names disappear. A relocatable `--object` is `strip --strip-unneeded` instead (keeps the
+  globals a linker still needs).
+- **`--encrypt-strings`** — string literals are stored encrypted in writable `.data` (a per-build
+  rotating XOR, `key + i*step mod 256`) and decrypted in place at runtime by a guarded,
+  register-preserving routine called at every function entry, so a literal is always plaintext
+  before any code reads it. Output is identical; the plaintext never appears in the file. (ELF
+  targets only; UEFI UTF-16 strings are not encrypted.)
+- **`--rename-internal`** — internal (non-exported) function symbols are rewritten to meaningless
+  per-build names, consistently at every reference, by whole-identifier substitution on the finished
+  assembly. Exported `pub fn` (and the C entry / `sond_*` runtime symbols) are never renamed.
+  Internal *data* globals are not renamed (they are removed by `--strip`, and the C ABI never names
+  them).
+- **`--flatten`** — a **basic** control-flow obfuscation, NOT full CFG flattening. It inserts, at
+  each function entry, an **opaque predicate** (`n*(n+1)` is always even, so the guard is always
+  taken) followed by an unreachable `ud2`: a linear-sweep disassembler decodes the `ud2` as the
+  fall-through and derails on the real prologue, hiding the true entry. What it does **not** do:
+  there is no dispatcher, basic blocks are not split or scrambled into a switch, and the real
+  control flow between blocks is unchanged — a data-flow-aware decompiler can still recover the CFG.
+  It is a cheap first layer, not a full flattener.
+
