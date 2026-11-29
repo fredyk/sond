@@ -1,0 +1,81 @@
+//! Binary obfuscation flags (`--strip`, `--encrypt-strings`, `--flatten`,
+//! `--rename-internal`, and the umbrella `--obfuscate`).
+//!
+//! The HARD invariant across every obfuscation combination: a shared library's EXPORTED
+//! `pub fn` symbols survive by name in the dynamic symbol table, so the C ABI still links.
+//! Only internals may be stripped, renamed or hidden.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn tmp(sub: &str) -> PathBuf {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("obf-{sub}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Compile `src` with the given sondc flags; panics with sondc's stderr on failure.
+fn sondc(src: &str, out: &Path, flags: &[&str]) {
+    let snd = out.with_extension("snd");
+    std::fs::write(&snd, src).expect("source writable");
+    let r = Command::new(env!("CARGO_BIN_EXE_sondc"))
+        .args(flags)
+        .arg(&snd)
+        .arg("-o")
+        .arg(out)
+        .output()
+        .expect("sondc runnable");
+    assert!(
+        r.status.success(),
+        "sondc {:?} must build {}: {}",
+        flags,
+        out.display(),
+        String::from_utf8_lossy(&r.stderr)
+    );
+}
+
+/// The static symbol table (`nm`), as a set of names. Empty when stripped.
+fn nm_symbols(bin: &Path) -> String {
+    let r = Command::new("nm").arg(bin).output().expect("nm runnable");
+    // `nm` exits non-zero with "no symbols" once stripped; that is an empty table, not an error.
+    String::from_utf8_lossy(&r.stdout).into_owned()
+}
+
+/// The dynamic symbol table (`nm -D`), what a C linker binds against.
+fn nm_dynamic(bin: &Path) -> String {
+    let r = Command::new("nm").arg("-D").arg(bin).output().expect("nm -D runnable");
+    String::from_utf8_lossy(&r.stdout).into_owned()
+}
+
+const LIB: &str = "\
+pub fn esp_add(a: i64, b: i64) -> i64 { helper(a) + b }
+fn helper(x: i64) -> i64 { x + 1 }
+";
+
+#[test]
+fn strip_drops_internal_symbols_but_keeps_exported_ones() {
+    let dir = tmp("strip");
+
+    // Baseline (no --strip): the internal `helper` is present in the static symbol table.
+    let plain = dir.join("libplain.so");
+    sondc(LIB, &plain, &["--shared"]);
+    assert!(
+        nm_symbols(&plain).contains("helper"),
+        "without --strip the internal symbol `helper` must be in the symbol table (sanity)"
+    );
+
+    // With --strip: the exported `esp_add` stays in the DYNAMIC table (C ABI intact),
+    // while the internal `helper` is gone from the static symbol table.
+    let stripped = dir.join("libstripped.so");
+    sondc(LIB, &stripped, &["--shared", "--strip"]);
+    assert!(
+        nm_dynamic(&stripped).contains("esp_add"),
+        "exported pub fn `esp_add` must survive --strip in the dynamic symbol table"
+    );
+    assert!(
+        !nm_symbols(&stripped).contains("helper"),
+        "internal `helper` must be stripped from the static symbol table"
+    );
+}
