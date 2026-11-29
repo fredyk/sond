@@ -162,6 +162,10 @@ impl Parser {
     /// `take_globals` and structs via `take_structs`.
     pub fn parse_program(&mut self) -> Vec<Function> {
         let mut funcs = Vec::new();
+        // Collect every `feature NAME;` up front, so a gate may name a feature declared later in
+        // the file, and so a parser built straight from tokens (a unit test) knows its own features
+        // without the driver handing them in.
+        self.prescan_feature_decls();
         self.skip_semicolons();
         while matches!(
             self.peek(),
@@ -178,9 +182,26 @@ impl Parser {
                     | Token::Priv
                     | Token::Impl
                     | Token::Test
+                    | Token::Hash
             )
         ) || self.abre_extern()
+            || self.at_feature_decl()
         {
+            // A `feature NAME;` declaration carries no code: it only names a feature that gates may
+            // reference. The name is already in `declared_features` from the prescan, so just skip it.
+            if self.at_feature_decl() {
+                self.advance(); // `feature`
+                let _ = self.expect_ident(); // NAME
+                self.skip_semicolons(); // the `;`
+                continue;
+            }
+            // An optional `#[feature(NAME)]` / `#[feature(not NAME)]` gate on the next top-level
+            // item. `keep` is false when the gate excludes it: the item is still parsed (to consume
+            // its tokens) but never added to the program, so neither its symbol nor its string
+            // literals reach codegen. With no gate, `keep` is true and nothing below changes.
+            let keep = self.parse_optional_feature_gate();
+            // The attribute's `]` triggers the implicit `;` at end of line; drop it before the item.
+            self.skip_semicolons();
             // `impl` opens one of two blocks, told apart by a `for` after the name:
             //   `impl Iface for Target { fn .. }`  a per-target interface implementation
             //                                      (RFC-0014, the old `provides`), collected as
@@ -199,17 +220,23 @@ impl Parser {
                 self.expect(Token::Fn);
                 let name = self.expect_ident();
                 let sig = self.parse_sig_tail(vis, name);
-                self.externs.push(sig);
+                if keep {
+                    self.externs.push(sig);
+                }
                 self.skip_semicolons();
                 continue;
             }
             if self.peek() == Some(&Token::Impl) {
                 if self.tokens.get(self.pos + 2) == Some(&Token::For) {
                     let p = self.parse_provides();
-                    self.providers.push(p);
+                    if keep {
+                        self.providers.push(p);
+                    }
                 } else {
                     for method in self.parse_impl() {
-                        funcs.push(method);
+                        if keep {
+                            funcs.push(method);
+                        }
                     }
                 }
                 self.skip_semicolons();
@@ -229,27 +256,40 @@ impl Parser {
             match kind {
                 // `fn` and `struct` consume their own leading visibility.
                 Some(Token::Fn | Token::Interrupt | Token::Wrapping) => {
-                    funcs.push(self.parse_function())
+                    let f = self.parse_function();
+                    if keep {
+                        funcs.push(f);
+                    }
                 }
                 Some(Token::Struct) => {
                     let s = self.parse_struct();
-                    self.structs.push(s);
+                    if keep {
+                        self.structs.push(s);
+                    }
                 }
                 Some(Token::Enum) => {
                     let e = self.parse_enum();
-                    self.enums.push(e);
+                    if keep {
+                        self.enums.push(e);
+                    }
                 }
                 Some(Token::Iface) => {
                     let p = self.parse_iface();
-                    self.ports.push(p);
+                    if keep {
+                        self.ports.push(p);
+                    }
                 }
                 Some(Token::Use) => {
                     let u = self.parse_use();
-                    self.uses.push(u);
+                    if keep {
+                        self.uses.push(u);
+                    }
                 }
                 Some(Token::Test) => {
                     let t = self.parse_test(funcs.len());
-                    funcs.push(t);
+                    if keep {
+                        funcs.push(t);
+                    }
                 }
                 // A global `let`: consume the visibility here, then the binding.
                 _ => {
@@ -265,14 +305,16 @@ impl Parser {
                     else {
                         unreachable!("parse_let returns a Let")
                     };
-                    self.globals.push(Global {
-                        vis,
-                        mutable,
-                        name,
-                        array_len,
-                        ty,
-                        init: value,
-                    });
+                    if keep {
+                        self.globals.push(Global {
+                            vis,
+                            mutable,
+                            name,
+                            array_len,
+                            ty,
+                            init: value,
+                        });
+                    }
                 }
             }
             self.skip_semicolons();
@@ -329,6 +371,77 @@ impl Parser {
             self.eat(Token::Priv);
             Visibility::Priv
         }
+    }
+
+    /// Whether a `feature NAME;` declaration starts at the cursor: the contextual keyword `feature`
+    /// (an ordinary identifier everywhere else) followed by a single name and a `;`. A declaration
+    /// names a feature so a gate may reference it and so `--feature=NAME` can be validated.
+    fn at_feature_decl(&self) -> bool {
+        matches!(self.peek(), Some(Token::Ident(k)) if k == "feature")
+            && matches!(self.peek_at(1), Some(Token::Ident(_)))
+            && matches!(self.peek_at(2), Some(Token::Semicolon))
+    }
+
+    /// Records every top-level `feature NAME;` into `declared_features` before the main parse. Only
+    /// depth-0 occurrences (outside every brace) count, so a `feature` used as an ordinary name
+    /// inside a body is never mistaken for a declaration.
+    fn prescan_feature_decls(&mut self) {
+        let mut depth: i32 = 0;
+        let mut i = 0;
+        while i < self.tokens.len() {
+            match &self.tokens[i] {
+                Token::LBrace => depth += 1,
+                Token::RBrace => depth -= 1,
+                Token::Ident(k) if depth == 0 && k == "feature" => {
+                    if let (Some(Token::Ident(name)), Some(Token::Semicolon)) =
+                        (self.tokens.get(i + 1), self.tokens.get(i + 2))
+                    {
+                        self.declared_features.insert(name.clone());
+                        i += 3;
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+
+    /// Parses an optional `#[feature(NAME)]` / `#[feature(not NAME)]` gate on the next top-level
+    /// item and returns whether that item is KEPT: present when the feature is active, or — negated
+    /// — present when it is not. A gate on a feature nothing declares is refused, so a typo can
+    /// never silently drop code. Returns true (keep) when there is no gate at all.
+    fn parse_optional_feature_gate(&mut self) -> bool {
+        if self.peek() != Some(&Token::Hash) {
+            return true;
+        }
+        self.advance(); // `#`
+        self.expect(Token::LBracket);
+        let kw_pos = self.pos;
+        let kw = self.expect_ident();
+        if kw != "feature" {
+            self.fail_at(
+                kw_pos,
+                format!("unknown attribute `{kw}`; the only attribute is `#[feature(NAME)]`"),
+            );
+        }
+        self.expect(Token::LParen);
+        let negated = self.eat(Token::Not);
+        let name_pos = self.pos;
+        let name = self.expect_ident();
+        self.expect(Token::RParen);
+        self.expect(Token::RBracket);
+        if !self.declared_features.contains(&name) {
+            self.fail_at(
+                name_pos,
+                format!(
+                    "feature `{name}` is not declared; add a top-level `feature {name};` \
+                     before gating on it"
+                ),
+            );
+        }
+        let active = self.active_features.contains(&name);
+        active ^ negated
     }
 
     /// The module-level globals collected during `parse_program`.

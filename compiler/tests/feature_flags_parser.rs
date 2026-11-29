@@ -116,6 +116,18 @@ fn a_gate_on_an_undeclared_feature_is_an_error() {
 }
 
 #[test]
+fn an_unknown_attribute_is_refused_naming_it() {
+    // A Rust attribute copied into Sond (`#[no_main]`) now lexes, so the parser is where it has to
+    // be turned back -- loudly, naming the attribute, never swallowing the declaration after it.
+    let err = parse_err("#[no_main]\nfn f() -> i64 { 0 }\n", &[]);
+    assert!(
+        err.message.contains("no_main") && err.message.contains("feature"),
+        "the refusal names the bad attribute and points at `feature`: {}",
+        err.message
+    );
+}
+
+#[test]
 fn feature_flags_from_args_reads_the_equals_form_without_duplicates() {
     let args = vec![
         "sondc".to_string(),

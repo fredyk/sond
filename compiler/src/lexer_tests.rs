@@ -262,38 +262,41 @@ fn no_semicolon_after_open_brace_or_blank_lines() {
 
 #[test]
 fn rejects_a_character_it_does_not_know() {
-    // A character with no meaning in Sond must stop the build, not vanish.
-    // Silently dropping it is how `#[no_main]` in an included file became an
-    // index expression that swallowed the declaration after it, with the
-    // compiler reporting nothing at all.
+    // A character with no meaning in Sond must stop the build, not vanish. Silently dropping it
+    // is how a stray symbol became part of an expression that swallowed the declaration after it,
+    // with the compiler reporting nothing at all.
     //
     // The refusal is a structured position, not a bare sentence: it is the only form a driver
     // can translate into the file and line the author actually wrote.
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(|_| {}));
-    let err = std::panic::catch_unwind(|| tokenize("#"))
+    let err = std::panic::catch_unwind(|| tokenize("$"))
         .expect_err("a character with no meaning must stop the build");
     std::panic::set_hook(prev);
     let p = err
         .downcast_ref::<LexPanic>()
         .expect("the refusal must carry the character and its position");
-    assert_eq!(p.ch, '#');
+    assert_eq!(p.ch, '$');
     assert_eq!((p.line, p.col), (1, 1), "first character of the first line");
     assert!(p.to_string().contains("unexpected character"));
 }
 
 #[test]
-fn rejects_an_unknown_attribute_before_a_declaration() {
-    let prev = std::panic::take_hook();
-    std::panic::set_hook(Box::new(|_| {}));
-    let err = std::panic::catch_unwind(|| tokenize("#[no_main]\nfn f() -> i64 { 0 }"))
-        .expect_err("a Rust attribute copied into Sond is not Sond");
-    std::panic::set_hook(prev);
-    let p = err
-        .downcast_ref::<LexPanic>()
-        .expect("the refusal must carry the character and its position");
-    assert_eq!(p.ch, '#');
-    assert_eq!((p.line, p.col), (1, 1));
+fn an_attribute_lexes_into_its_own_tokens() {
+    // `#` opens a top-level attribute, `#[feature(NAME)]`. The lexer's job is to turn it into
+    // tokens -- never to silently drop it (the `#[no_main]`-copied-from-Rust bug) and no longer
+    // to refuse it: whether the attribute is one Sond understands is the parser's call, which
+    // rejects anything but `feature` with a message that names the offending attribute.
+    assert_eq!(
+        tokenize("#[no_main]"),
+        vec![
+            Token::Hash,
+            Token::LBracket,
+            Token::Ident("no_main".to_string()),
+            Token::RBracket,
+        ],
+        "a `#[..]` attribute tokenizes rather than vanishing or refusing"
+    );
 }
 
 #[test]
