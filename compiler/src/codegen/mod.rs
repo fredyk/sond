@@ -1341,6 +1341,23 @@ impl Codegen {
         self.line(".text");
         self.line(&format!(".globl {label}"));
         self.line(&format!("{label}:"));
+        // --flatten (basic): an OPAQUE PREDICATE guarding the real entry, with an unreachable `ud2`
+        // byte sequence between the branch and the body. `n*(n+1)` is always even, so the low bit
+        // is 0 and the `jz` is ALWAYS taken -- the `ud2` never runs -- but a linear-sweep
+        // disassembler decodes it as the fall-through, derailing its decode of the real prologue and
+        // hiding the true entry. `%rax`/`%r10` are caller-saved scratch and never carry an incoming
+        // argument, so clobbering them at entry is safe. Skipped for interrupt handlers (entered by
+        // the CPU, every register sacred before it is saved).
+        if self.obf.flatten && !func.is_interrupt {
+            let real = self.fresh_label("flat_real");
+            self.line("    movq __sond_opaque(%rip), %rax");
+            self.line("    leaq 1(%rax), %r10");
+            self.line("    imulq %r10, %rax"); // rax = n*(n+1), always even
+            self.line("    testb $1, %al");
+            self.line(&format!("    jz {real}")); // always taken
+            self.line("    .byte 0x0f, 0x0b"); // ud2: unreachable junk, breaks linear disassembly
+            self.line(&format!("{real}:"));
+        }
         // An interrupt handler is entered by the CPU, not called: it must preserve
         // every GP register of the interrupted code (rbp is saved by the frame below).
         if func.is_interrupt {
@@ -2438,6 +2455,13 @@ fn emit_lock(&mut self, name: &str, body: &Block) {
         let result_cells = std::mem::take(&mut self.all_result_cells);
         for cell in result_cells {
             self.line(&format!("{cell}: .quad 0"));
+        }
+        // --flatten: the datum the per-function opaque predicate reads. Any value keeps the
+        // predicate even (`n*(n+1)`), so the real branch is always taken; a per-build value (the
+        // cipher key, forced nonzero) just keeps it from folding to an obvious constant. File-local
+        // (no `.globl`), so it is never exported from a `.so`.
+        if self.obf.flatten {
+            self.line(&format!("__sond_opaque: .quad {}", self.obf.key.max(1)));
         }
         self.emit_zeroed_arrays(zeroed);
         self.emit_view_globals();

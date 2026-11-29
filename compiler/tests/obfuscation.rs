@@ -162,3 +162,31 @@ fn encrypt_strings_hides_the_literal_but_prints_it_identically() {
         "--encrypt-strings must leave no plaintext of the literal in the binary"
     );
 }
+
+#[test]
+fn flatten_preserves_behaviour_but_changes_the_binary() {
+    let dir = tmp("flatten");
+    // Prints "1234" and exits 0; behaviour must be identical with and without --flatten.
+    let src = "fn main() -> i64 { print_int(1234)\n0 }\n";
+
+    let plain = dir.join("plain");
+    sondc(src, &plain, &[]);
+    let plain_out = run_stdout(&plain);
+    assert_eq!(plain_out, "1234", "sanity: the program prints 1234");
+
+    let flat = dir.join("flat");
+    sondc(src, &flat, &["--flatten"]);
+    assert_eq!(
+        run_stdout(&flat),
+        plain_out,
+        "--flatten must preserve behaviour exactly"
+    );
+    // It is not a no-op: the flattened code section differs from the plain one. (The exact opaque
+    // predicate + dead-code bytes are asserted deterministically in the codegen unit tests, where
+    // the emitted assembly is inspected directly rather than sniffed from a glibc-linked binary.)
+    assert_ne!(
+        std::fs::read(&plain).unwrap(),
+        std::fs::read(&flat).unwrap(),
+        "--flatten must actually change the emitted code, not silently do nothing"
+    );
+}
