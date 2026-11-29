@@ -10,8 +10,8 @@
 //! alongside the backend.
 
 use sondc::codegen::{
-    emit_freestanding_g, emit_program_coverage_g, emit_program_debug_g, emit_program_g,
-    emit_shared_g, emit_uefi_g, emit_windows_g,
+    ObfOptions, emit_freestanding_obf_g, emit_program_coverage_g, emit_program_debug_g,
+    emit_program_obf_g, emit_shared_obf_g, emit_uefi_g, emit_windows_g,
 };
 use sondc::lexer::tokenize_located;
 use sondc::parser::Parser;
@@ -75,14 +75,37 @@ fn main() -> ExitCode {
     // `--strip-all` keeps, so the C ABI is untouched: only internal/local names disappear. For a
     // relocatable `--object`, `--strip-all` would also take the globals a linker needs, so there it
     // drops only the unneeded (local + debug) symbols and keeps the exported ones.
-    let strip = args.iter().any(|a| a == "--strip");
+    // `--obfuscate[=level]` is the umbrella switch (default level 1). Level 1 turns on the cheap,
+    // always-safe transforms (strip + encrypt-strings + rename-internal); level 2 adds control-flow
+    // flattening. Individual `--strip` / `--encrypt-strings` / `--flatten` / `--rename-internal`
+    // flags compose on top, so a build can ask for exactly one.
+    let obf_level: Option<u32> = args.iter().find_map(|a| {
+        if a == "--obfuscate" {
+            Some(1)
+        } else {
+            a.strip_prefix("--obfuscate=").and_then(|v| v.parse().ok())
+        }
+    });
+    let strip = args.iter().any(|a| a == "--strip") || obf_level.is_some();
+    let encrypt_strings = args.iter().any(|a| a == "--encrypt-strings") || obf_level.is_some();
+    let flatten = args.iter().any(|a| a == "--flatten") || obf_level.is_some_and(|l| l >= 2);
+    let rename_internal =
+        args.iter().any(|a| a == "--rename-internal") || obf_level.is_some();
     // The linker flag that strips a FINAL link (executable / shared object / freestanding): the
     // dynamic table (and thus every exported `pub fn`) is preserved.
     let strip_link_args: &[&str] = if strip { &["-Wl,--strip-all"] } else { &[] };
     // Any obfuscation at all. The build cache is keyed on the source + target only, so an
     // obfuscated build must never share an entry with the plain one (and a per-build cipher key
     // makes its output non-reproducible anyway); obfuscated builds skip the cache entirely.
-    let obfuscated = strip;
+    let obfuscated = strip || encrypt_strings || flatten || rename_internal;
+    // The codegen-level obfuscation knobs, with a per-build rotating-XOR key for the strings. A
+    // nonzero key so byte 0 is never left in the clear.
+    let obf = ObfOptions {
+        encrypt_strings,
+        flatten,
+        rename_internal,
+        key: obf_key(),
+    };
 
     // Resolve `include "lib.snd"` directives (source-level, deduped) so multi-file
     // programs (a reusable library and the code that uses it) compile as one. `cov_scope`
@@ -394,15 +417,15 @@ fn main() -> ExitCode {
         } else if windows {
             emit_windows_g(&globals, &structs, &funcs, &externs)
         } else if freestanding {
-            emit_freestanding_g(&globals, &structs, &funcs)
+            emit_freestanding_obf_g(&globals, &structs, &funcs, &obf)
         } else if shared || object {
-            emit_shared_g(&globals, &structs, &funcs)
+            emit_shared_obf_g(&globals, &structs, &funcs, &obf)
         } else if coverage {
             emit_program_coverage_g(&globals, &structs, &funcs, cov_scope_arg, &cov_locate)
         } else if debug {
             emit_program_debug_g(&globals, &structs, &funcs)
         } else {
-            emit_program_g(&globals, &structs, &funcs)
+            emit_program_obf_g(&globals, &structs, &funcs, &obf)
         }
     }) {
         Ok(a) => a,
@@ -617,6 +640,25 @@ fn parse_output_flag(args: &[String]) -> Option<String> {
         .position(|a| a == "-o")
         .and_then(|i| args.get(i + 1))
         .cloned()
+}
+
+/// A per-build base byte for the rotating string cipher. Drawn from the OS when it will give it and
+/// from the clock when it will not, so two builds of the same source encrypt differently. Forced
+/// nonzero so the first byte of every literal is actually masked.
+fn obf_key() -> u8 {
+    use std::io::Read;
+    let mut b = [0u8; 1];
+    let raw = if let Ok(mut f) = std::fs::File::open("/dev/urandom")
+        && f.read_exact(&mut b).is_ok()
+    {
+        b[0]
+    } else {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| (d.as_nanos() & 0xff) as u8)
+            .unwrap_or(0x5A)
+    };
+    raw | 1
 }
 
 fn default_output(input: &str) -> String {

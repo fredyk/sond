@@ -229,7 +229,18 @@ pub fn emit_program(funcs: &[Function]) -> String {
 /// Like [`emit_program`], but with module-level globals and struct definitions (the
 /// latter so a function may return a small struct/enum by value).
 pub fn emit_program_g(globals: &[Global], structs: &[StructDef], funcs: &[Function]) -> String {
-    emit_program_maybe_debug(globals, structs, funcs, false)
+    emit_program_maybe_debug(globals, structs, funcs, false, &ObfOptions::default())
+}
+
+/// Like [`emit_program_g`], but applies the binary-obfuscation transforms in `obf` (anti-piracy).
+/// With `ObfOptions::default()` it is byte-for-byte [`emit_program_g`].
+pub fn emit_program_obf_g(
+    globals: &[Global],
+    structs: &[StructDef],
+    funcs: &[Function],
+    obf: &ObfOptions,
+) -> String {
+    emit_program_maybe_debug(globals, structs, funcs, false, obf)
 }
 
 /// Like [`emit_program_g`] but with the RFC-0016 `--debug` checkpoint instrumentation (a per-
@@ -239,7 +250,7 @@ pub fn emit_program_debug_g(
     structs: &[StructDef],
     funcs: &[Function],
 ) -> String {
-    emit_program_maybe_debug(globals, structs, funcs, true)
+    emit_program_maybe_debug(globals, structs, funcs, true, &ObfOptions::default())
 }
 
 fn emit_program_maybe_debug(
@@ -247,10 +258,12 @@ fn emit_program_maybe_debug(
     structs: &[StructDef],
     funcs: &[Function],
     debug: bool,
+    obf: &ObfOptions,
 ) -> String {
     let mut cg = Codegen {
         check_contracts: true,
         debug,
+        obf: obf.clone(),
         ..Default::default()
     };
     cg.set_globals(globals);
@@ -426,9 +439,23 @@ pub fn emit_program_coverage_g(
 /// functions are marked hidden so they stay internal. Methods `impl T { fn m }` export
 /// as `T_m`. Linked `cc -shared -nostdlib`.
 pub fn emit_shared_g(globals: &[Global], structs: &[StructDef], funcs: &[Function]) -> String {
+    emit_shared_obf_g(globals, structs, funcs, &ObfOptions::default())
+}
+
+/// Like [`emit_shared_g`], but applies the binary-obfuscation transforms in `obf`. The exported
+/// `pub fn` are NEVER touched (their C-ABI names must survive); only internal symbols, string
+/// literals and control flow are obfuscated. With `ObfOptions::default()` it is byte-for-byte
+/// [`emit_shared_g`].
+pub fn emit_shared_obf_g(
+    globals: &[Global],
+    structs: &[StructDef],
+    funcs: &[Function],
+    obf: &ObfOptions,
+) -> String {
     let mut cg = Codegen {
         check_contracts: true,
         shared_arena_boundary: true,
+        obf: obf.clone(),
         ..Default::default()
     };
     cg.set_globals(globals);
@@ -480,8 +507,19 @@ pub fn emit_freestanding_g(
     structs: &[StructDef],
     funcs: &[Function],
 ) -> String {
+    emit_freestanding_obf_g(globals, structs, funcs, &ObfOptions::default())
+}
+
+/// Like [`emit_freestanding_g`], but applies the binary-obfuscation transforms in `obf`.
+pub fn emit_freestanding_obf_g(
+    globals: &[Global],
+    structs: &[StructDef],
+    funcs: &[Function],
+    obf: &ObfOptions,
+) -> String {
     let mut cg = Codegen {
         check_contracts: true,
+        obf: obf.clone(),
         ..Default::default()
     };
     cg.set_globals(globals);
@@ -1007,12 +1045,37 @@ enum Scope {
     Lock { name: String },
 }
 
+/// Binary-obfuscation knobs (anti-piracy). Default = every field off / zero, which is the
+/// byte-identical ordinary build: obfuscation is only ever what the caller asks for.
+///
+/// `--strip` is a LINKER concern handled in the driver, not here; these are the codegen-level
+/// transforms. The cipher `key` is chosen per build by the driver (a rotating XOR), so two builds
+/// of the same source differ.
+#[derive(Clone, Default)]
+pub struct ObfOptions {
+    /// Store string literals encrypted and decrypt them in memory before first use.
+    pub encrypt_strings: bool,
+    /// Flatten control flow (a dispatch loop + opaque predicates) to obscure structure.
+    pub flatten: bool,
+    /// Rename internal (non-exported) function symbols to meaningless names.
+    pub rename_internal: bool,
+    /// The per-build base byte of the rotating string cipher. The driver picks it at random.
+    pub key: u8,
+}
+
+/// The constant stride of the rotating string cipher: key byte `i` is `key + i*STEP (mod 256)`.
+/// Odd so the stream is not a short cycle; shared by the compile-time encrypt and the runtime
+/// decrypt so the two always agree.
+const OBF_STR_STEP: u8 = 0x3D;
+
 #[derive(Default)]
 struct Codegen {
     out: String,
     labels: usize,
     locals: HashMap<String, i32>,
     ret_label: String,
+    /// Binary-obfuscation options; all-off by default (ordinary build).
+    obf: ObfOptions,
     /// Interned string literals: `(label, bytes)`, emitted in `.rodata`.
     strings: Vec<(String, String)>,
     /// UEFI target: `print` lowers to ConOut and strings are UTF-16.
@@ -1295,6 +1358,14 @@ impl Codegen {
             self.line("    pushq %r15"); // save the host's callee-saved %r15
             self.line("    subq $8, %rsp"); // padding, keep rsp 16-aligned
             self.line("    leaq sond_arena_tcb(%rip), %r15"); // seed the arena pointer
+        }
+        // --encrypt-strings: decrypt every string literal in memory before any body code can read
+        // one. `__sond_deobf_strings` is guarded (idempotent, runs once) and preserves every
+        // register the caller holds -- including the argument registers, which are still live here
+        // -- so it is transparent at this point. Internal functions are only reached through one of
+        // these entries, so a string is always plaintext by the time it is used.
+        if self.obf.encrypt_strings {
+            self.line("    call __sond_deobf_strings");
         }
         self.line("    pushq %rbp");
         self.line("    movq %rsp, %rbp");

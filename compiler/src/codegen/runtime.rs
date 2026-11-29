@@ -447,6 +447,14 @@ impl Codegen {
                 self.line(&format!("    .quad {bits}"));
             }
         }
+        // --encrypt-strings (ELF, non-UEFI): the literals are stored encrypted in WRITABLE `.data`
+        // and decrypted in place at runtime by `__sond_deobf_strings`. Emitted even when there are
+        // no strings, because every function entry already calls the routine and its symbol must
+        // exist. UEFI keeps its UTF-16 `.data` path below (encryption is not wired for it).
+        if self.obf.encrypt_strings && !self.uefi {
+            self.emit_encrypted_strings();
+            return;
+        }
         if self.strings.is_empty() {
             return;
         }
@@ -499,5 +507,88 @@ impl Codegen {
                 self.line(&format!("    .asciz \"{escaped}\""));
             }
         }
+    }
+
+    /// `--encrypt-strings`: emit every interned string literal ENCRYPTED into writable `.data`, a
+    /// pointer/length table over them, a one-shot guard flag, and the `__sond_deobf_strings` routine
+    /// that decrypts them in place. The cipher is a rotating XOR: byte `i` of a literal is masked
+    /// with `key + i*STEP (mod 256)`, with `key` chosen per build. Correctness is identical: the
+    /// routine runs (guarded, once) at the top of every function, so a literal is always plaintext
+    /// in memory before any code reads it.
+    ///
+    /// All symbols here are file-local (no `.globl`), so none is exported from a `.so`; the routine
+    /// is reached only by same-file `call`s.
+    fn emit_encrypted_strings(&mut self) {
+        let strings = std::mem::take(&mut self.strings);
+        let key = self.obf.key;
+        let step = crate::codegen::OBF_STR_STEP;
+
+        // The encrypted bytes, in `.data` (writable, so they can be decrypted in place).
+        self.line(".data");
+        for (label, text) in &strings {
+            let bytes = text.as_bytes();
+            let mut k = key;
+            let mut enc: Vec<String> = Vec::with_capacity(bytes.len() + 1);
+            for b in bytes {
+                enc.push((b ^ k).to_string());
+                k = k.wrapping_add(step);
+            }
+            // A trailing NUL terminator, left in the clear (it is not part of the content and is
+            // never decrypted): `.asciz` added one too, so C-string consumers are unchanged.
+            enc.push("0".to_string());
+            self.line(&format!("{label}:"));
+            self.line(&format!("    .byte {}", enc.join(", ")));
+        }
+        // The (pointer, length) table the routine walks, plus the count and the one-shot guard.
+        self.line(".p2align 3");
+        self.line("__sond_str_table:");
+        for (label, text) in &strings {
+            self.line(&format!("    .quad {label}, {}", text.as_bytes().len()));
+        }
+        self.line(&format!("__sond_str_count: .quad {}", strings.len()));
+        self.line("__sond_deobf_done: .quad 0");
+
+        // The decrypt routine. It preserves every register a caller might hold (it is called at a
+        // function entry while the argument registers are still live), touches no `%r15`/arena, and
+        // calls nothing, so stack alignment is irrelevant.
+        self.line(".text");
+        self.line("__sond_deobf_strings:");
+        for r in ["%rdi", "%rsi", "%rdx", "%rcx", "%rax", "%r8", "%r9"] {
+            self.line(&format!("    pushq {r}"));
+        }
+        // Guard: decrypt at most once.
+        self.line("    movq __sond_deobf_done(%rip), %rax");
+        self.line("    testq %rax, %rax");
+        self.line("    jnz .Lsond_deobf_ret");
+        self.line("    movq $1, %rax");
+        self.line("    movq %rax, __sond_deobf_done(%rip)");
+        // rsi = &table, rcx = entry count.
+        self.line("    leaq __sond_str_table(%rip), %rsi");
+        self.line("    movq __sond_str_count(%rip), %rcx");
+        self.line("    testq %rcx, %rcx");
+        self.line("    jz .Lsond_deobf_ret");
+        self.line(".Lsond_deobf_each:");
+        self.line("    movq (%rsi), %rdi"); // ptr to the literal's bytes
+        self.line("    movq 8(%rsi), %rdx"); // its length
+        self.line(&format!("    movb ${key}, %r8b")); // running key = base
+        self.line(".Lsond_deobf_byte:");
+        self.line("    testq %rdx, %rdx");
+        self.line("    jz .Lsond_deobf_next");
+        self.line("    movb (%rdi), %al");
+        self.line("    xorb %r8b, %al");
+        self.line("    movb %al, (%rdi)");
+        self.line(&format!("    addb ${step}, %r8b")); // key += STEP (mod 256)
+        self.line("    incq %rdi");
+        self.line("    decq %rdx");
+        self.line("    jmp .Lsond_deobf_byte");
+        self.line(".Lsond_deobf_next:");
+        self.line("    addq $16, %rsi"); // next (ptr, len) pair
+        self.line("    decq %rcx");
+        self.line("    jnz .Lsond_deobf_each");
+        self.line(".Lsond_deobf_ret:");
+        for r in ["%r9", "%r8", "%rax", "%rcx", "%rdx", "%rsi", "%rdi"] {
+            self.line(&format!("    popq {r}"));
+        }
+        self.line("    ret");
     }
 }
