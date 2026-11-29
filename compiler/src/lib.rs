@@ -38,6 +38,49 @@ pub const QUERIES: &[&str] = &["--entry-info", "--emit-header"];
 use ast::{EnumDef, Function, Global, Signature, StructDef};
 use std::collections::HashSet;
 
+/// The feature set `sondc --feature=NAME` turned on, in command-line order with duplicates removed.
+///
+/// The value uses the `=` form, matching the existing `--min-coverage=` flag: the driver's search
+/// for the positional source file takes the first argument that does not start with `-`, so a
+/// space-separated `--feature NAME` would be read as the source file. The `=` form is skipped by
+/// that search for free and needs no change to it.
+pub fn feature_flags_from_args(args: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for a in args {
+        if let Some(name) = a.strip_prefix("--feature=")
+            && !name.is_empty()
+            && !out.iter().any(|n| n == name)
+        {
+            out.push(name.to_string());
+        }
+    }
+    out
+}
+
+/// Rejects a `--feature=NAME` whose NAME no `feature NAME;` declares. A gate reference to an
+/// undeclared feature is caught in the parser; this is the other direction, so a typo on the
+/// command line cannot silently select nothing (and quietly ship the wrong variant).
+pub fn validate_active_features(
+    active: &[String],
+    declared: &HashSet<String>,
+) -> Result<(), String> {
+    for name in active {
+        if !declared.contains(name) {
+            let mut known: Vec<&str> = declared.iter().map(|s| s.as_str()).collect();
+            known.sort_unstable();
+            let known = if known.is_empty() {
+                "the program declares no features".to_string()
+            } else {
+                format!("declared features are: {}", known.join(", "))
+            };
+            return Err(format!(
+                "--feature={name}: no `feature {name};` is declared ({known})"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// The shared compilation pipeline: checks and desugars run between parsing
 /// and code generation. Called by both the `sondc` driver (`main.rs`) and the
 /// test helpers (`codegen/testutil.rs`) so the two paths can never diverge.

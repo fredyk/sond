@@ -393,6 +393,10 @@ pub fn tokenize_located(input: &str) -> (Vec<Token>, Vec<u32>, Vec<u32>) {
             '}' => push1(&mut chars, &mut tokens, Token::RBrace),
             '[' => push1(&mut chars, &mut tokens, Token::LBracket),
             ']' => push1(&mut chars, &mut tokens, Token::RBracket),
+            // `#` opens a top-level item attribute, `#[feature(NAME)]`. It was a hard lex error
+            // before (nothing in Sond used it), so emitting it here cannot change how any existing
+            // program tokenizes.
+            '#' => push1(&mut chars, &mut tokens, Token::Hash),
             ',' => push1(&mut chars, &mut tokens, Token::Comma),
             ':' => push1(&mut chars, &mut tokens, Token::Colon),
             '.' => {

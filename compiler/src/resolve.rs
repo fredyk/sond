@@ -547,6 +547,10 @@ pub struct ResolvedProgram {
     /// for one that could not exist.
     pub own_funcs: Vec<String>,
     pub spans: SpanMap,
+    /// Every feature the program declares with a top-level `feature NAME;`, gathered from the whole
+    /// include tree. The driver validates each `--feature=NAME` against this set, and a gate on a
+    /// name absent from it is a compile error.
+    pub declared_features: HashSet<String>,
 }
 
 /// Like [`resolve_includes_scoped`], but also hands back the [`SpanMap`] every diagnostic needs:
@@ -559,11 +563,37 @@ pub fn resolve_includes_scoped_located(entry: &Path) -> std::io::Result<Resolved
     resolve_includes_located_with_resolver(entry, &DefaultResolver::new(base))
 }
 
+/// Like [`resolve_includes_scoped_located`], but with the active feature set: `#[feature(...)]`
+/// gated `include`/`import` lines that the set excludes are never spliced, so a program alternates
+/// files purely by feature. The returned [`ResolvedProgram::declared_features`] lists every feature
+/// the tree declares, for the driver to validate `--feature=NAME` against.
+pub fn resolve_includes_scoped_located_with_features(
+    entry: &Path,
+    active: &HashSet<String>,
+) -> std::io::Result<ResolvedProgram> {
+    let base = entry
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    resolve_includes_located_core(entry, &DefaultResolver::new(base), active)
+}
+
 /// Like [`resolve_includes_scoped_located`], but uses a custom [`ModuleResolver`] for `import`
 /// resolution.
 pub fn resolve_includes_located_with_resolver(
     entry: &Path,
     resolver: &dyn ModuleResolver,
+) -> std::io::Result<ResolvedProgram> {
+    resolve_includes_located_core(entry, resolver, &HashSet::new())
+}
+
+/// The shared body of resolution, with the active feature set threaded through so `#[feature(...)]`
+/// gated `include`/`import` lines are dropped before the graph is walked. With an empty active set
+/// and a source free of feature attributes it behaves exactly as before, byte for byte.
+fn resolve_includes_located_core(
+    entry: &Path,
+    resolver: &dyn ModuleResolver,
+    active: &HashSet<String>,
 ) -> std::io::Result<ResolvedProgram> {
     // Make the entry ABSOLUTE first. The search for a project's own `lib/` walks up from the
     // entry's PARENT, and the parent of a relative path like `prog.snd` is the empty path, so the
@@ -575,13 +605,20 @@ pub fn resolve_includes_located_with_resolver(
     // symlinks resolved, and it must not fail on a path that does not exist yet.
     let owned = std::path::absolute(entry).unwrap_or_else(|_| entry.to_path_buf());
     let entry: &Path = &owned;
+    // Every feature any file in the tree declares. Gating on a name absent from this set is an
+    // error, and `--feature=NAME` is validated against it by the driver.
+    let declared = collect_feature_declarations(entry);
+    let feat = FeatureCtx {
+        active,
+        declared: &declared,
+    };
     // First pass: walk the include graph, recording each file's private helper names, its direct
     // include edges, and a mangling id for the files that define private helpers. From that graph
     // we precompute, per file, how each COLLIDING private name (defined privately in more than one
     // file) resolves within THAT file's include closure.
     let mut g = IncludeGraph::default();
     let mut gseen = HashSet::new();
-    build_graph(entry, 0, &mut gseen, &mut g, resolver);
+    build_graph(entry, 0, &mut gseen, &mut g, resolver, feat);
 
     // A file that cannot even be lexed is reported naming ITS OWN path and line, now, while they
     // are known; after splicing they are gone.
@@ -764,6 +801,7 @@ pub fn resolve_includes_located_with_resolver(
         &g.import_errors,
         &g.aliases,
         &mut spans,
+        feat,
     )?;
     // Which functions is this entry on the hook for covering?
     //
@@ -869,6 +907,7 @@ pub fn resolve_includes_located_with_resolver(
             entry: entry.to_path_buf(),
             lines: spans,
         },
+        declared_features: declared,
     })
 }
 
@@ -904,12 +943,160 @@ struct IncludeGraph {
 /// its private helper names and the canonical paths it directly includes, so the emit pass can
 /// resolve a colliding private to the definition visible in each file's include closure. Read
 /// errors are ignored here; the emit pass reports them.
+/// The feature sets that decide which `#[feature(...)]`-gated `include`/`import` lines survive
+/// resolution: `active` is what `--feature=` turned on, `declared` is every feature any file in the
+/// tree declares with `feature NAME;`. Passed by value (it is two shared references) so threading it
+/// through the recursion is cheap.
+#[derive(Clone, Copy)]
+struct FeatureCtx<'a> {
+    active: &'a HashSet<String>,
+    declared: &'a HashSet<String>,
+}
+
+/// Parses a `#[feature(NAME)]` / `#[feature(not NAME)]` attribute at the START of a (trimmed) line,
+/// returning the feature name, whether it is negated, and whatever follows the `]` (trimmed) -- for
+/// the same-line `#[feature(x)] include "a.snd"` form. `None` when the line is not such an attribute.
+fn parse_feature_attr(line: &str) -> Option<(String, bool, &str)> {
+    let after = line.strip_prefix("#[feature")?;
+    let after = after.trim_start().strip_prefix('(')?;
+    let after = after.trim_start();
+    let (negated, after) = match after.strip_prefix("not") {
+        Some(r) if r.starts_with(|c: char| c.is_whitespace()) => (true, r.trim_start()),
+        _ => (false, after),
+    };
+    let name: String = after
+        .chars()
+        .take_while(|c| c.is_alphanumeric() || *c == '_')
+        .collect();
+    if name.is_empty() {
+        return None;
+    }
+    let after = after[name.len()..].trim_start();
+    let after = after.strip_prefix(')')?.trim_start();
+    let after = after.strip_prefix(']')?;
+    Some((name, negated, after.trim()))
+}
+
+/// Parses a top-level `feature NAME;` declaration from a (trimmed) line, returning the declared
+/// name. `None` for anything else -- including `feature(..)` used as a call and `#[feature(..)]`.
+fn parse_feature_decl(line: &str) -> Option<String> {
+    let rest = line.strip_prefix("feature")?;
+    if !rest.starts_with(|c: char| c.is_whitespace()) {
+        return None;
+    }
+    let rest = rest.trim_start();
+    let name: String = rest
+        .chars()
+        .take_while(|c| c.is_alphanumeric() || *c == '_')
+        .collect();
+    if name.is_empty() {
+        return None;
+    }
+    let after = rest[name.len()..].trim();
+    (after.is_empty() || after == ";").then_some(name)
+}
+
+/// Collects every feature a program declares (`feature NAME;`), following `include` edges
+/// physically -- gates are NOT applied here, so a feature declared in a file that some variant gates
+/// out is still a known, legal name. Used to gate includes and to validate `--feature=NAME`.
+fn collect_feature_declarations(entry: &Path) -> HashSet<String> {
+    let mut declared = HashSet::new();
+    let mut seen = HashSet::new();
+    collect_decls_into(entry, &mut seen, &mut declared);
+    declared
+}
+
+fn collect_decls_into(path: &Path, seen: &mut HashSet<PathBuf>, declared: &mut HashSet<String>) {
+    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if !seen.insert(canon) {
+        return;
+    }
+    let Ok(src) = std::fs::read_to_string(path) else {
+        return;
+    };
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    for line in src.lines() {
+        let t = line.trim();
+        if let Some(name) = parse_feature_decl(t) {
+            declared.insert(name);
+        } else if let Some(rel) = parse_include(t) {
+            collect_decls_into(&resolve_target(dir, rel), seen, declared);
+        }
+    }
+}
+
+/// Blanks the `include`/`import` lines (and the `#[feature(...)]` attribute lines that target them)
+/// that the active feature set excludes, so a file alternates purely by gating its includes. Lines
+/// are BLANKED, never removed, so every other line keeps its number and the span map stays exact.
+/// An attribute that targets an ordinary item (`fn`/`let`/`struct`/...) is left untouched for the
+/// parser. Returns the source UNCHANGED when it holds no feature attribute, so a program that uses
+/// no features splices byte-for-byte as before. The second value is the first undeclared-feature
+/// error, if any (`build_graph` ignores it; `resolve_into` turns it into the compile error).
+fn gate_source(src: &str, feat: FeatureCtx) -> (String, Option<String>) {
+    if !src.contains("#[feature") {
+        return (src.to_string(), None);
+    }
+    let segs: Vec<&str> = src.split('\n').collect();
+    let mut out: Vec<String> = Vec::with_capacity(segs.len());
+    let mut err: Option<String> = None;
+    let decide = |name: &str, negated: bool, err: &mut Option<String>| -> bool {
+        if !feat.declared.contains(name) {
+            if err.is_none() {
+                *err = Some(format!(
+                    "feature `{name}` is not declared; add a top-level `feature {name};` \
+                     before gating on it"
+                ));
+            }
+            return true; // keep; the error aborts the compile regardless
+        }
+        feat.active.contains(name) ^ negated
+    };
+    let is_directive = |s: &str| parse_include(s).is_some() || parse_import(s).is_some();
+    let mut i = 0;
+    while i < segs.len() {
+        let seg = segs[i];
+        match parse_feature_attr(seg.trim()) {
+            Some((name, negated, rest)) if !rest.is_empty() && is_directive(rest) => {
+                // Same-line `#[feature(x)] include "a.snd"`.
+                let keep = decide(&name, negated, &mut err);
+                out.push(if keep { rest.to_string() } else { String::new() });
+                i += 1;
+            }
+            Some((name, negated, rest))
+                if rest.is_empty()
+                    && segs
+                        .get(i + 1)
+                        .map(|s| is_directive(s.trim()))
+                        .unwrap_or(false) =>
+            {
+                // Own-line attribute immediately before an `include`/`import`.
+                let keep = decide(&name, negated, &mut err);
+                out.push(String::new()); // the attribute line is consumed either way
+                out.push(if keep {
+                    segs[i + 1].to_string()
+                } else {
+                    String::new()
+                });
+                i += 2;
+            }
+            _ => {
+                // Not an include/import gate (plain line, or an attribute on an ordinary item):
+                // leave it for the tokenizer and parser.
+                out.push(seg.to_string());
+                i += 1;
+            }
+        }
+    }
+    (out.join("\n"), err)
+}
+
 fn build_graph(
     path: &Path,
     depth: usize,
     seen: &mut HashSet<PathBuf>,
     g: &mut IncludeGraph,
     resolver: &dyn ModuleResolver,
+    feat: FeatureCtx,
 ) {
     let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     if !seen.insert(canon.clone()) {
@@ -918,6 +1105,11 @@ fn build_graph(
     let Ok(src) = std::fs::read_to_string(path) else {
         return;
     };
+    // Drop the feature-gated `include`/`import` lines the active set excludes before the graph sees
+    // them, so an excluded file is never an edge and its private names never enter the mangling: a
+    // program alternates files by gating its includes. An undeclared-feature gate is ignored here
+    // (the walk must not abort) and reported by `resolve_into`.
+    let (src, _) = gate_source(&src, feat);
     // A character the lexer refuses is not a reason to stop WALKING the graph (the emit pass
     // reads every file again by hand), but it is a reason to remember it with the place it lives:
     // this is the only moment the file name and this file's own line number are known together.
@@ -959,7 +1151,7 @@ fn build_graph(
             let target = resolve_target(dir, rel);
             let tcanon = std::fs::canonicalize(&target).unwrap_or_else(|_| target.clone());
             es.push(tcanon);
-            build_graph(&target, depth + 1, seen, g, resolver);
+            build_graph(&target, depth + 1, seen, g, resolver, feat);
         } else if let Some(mod_name) = parse_import(line.trim()) {
             // `import` inside braces (inside a function) is invalid.
             if brace_depth > 0 {
@@ -984,7 +1176,7 @@ fn build_graph(
                             .or_default()
                             .insert(mod_name.to_string());
                     }
-                    build_graph(&target, depth + 1, seen, g, resolver);
+                    build_graph(&target, depth + 1, seen, g, resolver, feat);
                 }
                 Err(msg) => {
                     g.import_errors
@@ -1051,6 +1243,7 @@ fn resolve_into(
     import_errors: &[(PathBuf, usize, String)],
     aliases: &std::collections::HashMap<String, String>,
     spans: &mut Vec<SpliceLine>,
+    feat: FeatureCtx,
 ) -> std::io::Result<()> {
     let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     if !seen.insert(canon) {
@@ -1062,6 +1255,16 @@ fn resolve_into(
     let src = std::fs::read_to_string(path).map_err(|e| {
         std::io::Error::new(e.kind(), format!("cannot read `{}`: {e}", path.display()))
     })?;
+    // Apply the same include/import gating as the graph walk, so the spliced text and the graph
+    // agree. This is also where a gate on a never-declared feature becomes the compile error: the
+    // graph walk could not report it without aborting the whole walk.
+    let (src, gate_err) = gate_source(&src, feat);
+    if let Some(msg) = gate_err {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{}: {msg}", path.display()),
+        ));
+    }
     let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     // File-scope the COLLIDING private helpers this file can see, renaming each occurrence to
@@ -1105,6 +1308,7 @@ fn resolve_into(
                 import_errors,
                 aliases,
                 spans,
+                feat,
             )?,
             None if let Some(mod_name) = parse_import(line.trim()) => {
                 // Resolve the import: find the module's canonical path and inline it.
@@ -1124,6 +1328,7 @@ fn resolve_into(
                         import_errors,
                         aliases,
                         spans,
+                        feat,
                     )?;
                 }
                 // If the import had an error, it was already reported above.
