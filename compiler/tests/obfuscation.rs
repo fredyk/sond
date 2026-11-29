@@ -78,4 +78,41 @@ fn strip_drops_internal_symbols_but_keeps_exported_ones() {
         !nm_symbols(&stripped).contains("helper"),
         "internal `helper` must be stripped from the static symbol table"
     );
+
+    // Keep it runnable: a C host links against the stripped .so by name and calls it.
+    assert_eq!(
+        link_and_call(&dir, &stripped, "esp_add", "esp_add(2, 3)"),
+        6,
+        "the stripped shared library must still link and run: esp_add(2,3) = helper(2)+3 = (2+1)+3 = 6"
+    );
+}
+
+/// Links a tiny C host against `lib` (by its `-l<name>` short name), calling `expr`, and returns
+/// the host's exit code. Proves the stripped/obfuscated library still satisfies the C ABI.
+fn link_and_call(dir: &Path, lib: &Path, decl: &str, expr: &str) -> i32 {
+    let stem = lib.file_stem().unwrap().to_string_lossy();
+    let short = stem.strip_prefix("lib").unwrap_or(&stem);
+    let c = dir.join(format!("host_{short}.c"));
+    std::fs::write(
+        &c,
+        format!("long {decl}(long, long);\nint main(void) {{ return (int)({expr}); }}\n"),
+    )
+    .unwrap();
+    let host = dir.join(format!("host_{short}"));
+    let r = Command::new("cc")
+        .arg(&c)
+        .arg("-o")
+        .arg(&host)
+        .arg(format!("-L{}", dir.display()))
+        .arg(format!("-l{short}"))
+        .arg(format!("-Wl,-rpath,{}", dir.display()))
+        .output()
+        .expect("cc runnable");
+    assert!(
+        r.status.success(),
+        "the C host must link against {}: {}",
+        lib.display(),
+        String::from_utf8_lossy(&r.stderr)
+    );
+    Command::new(&host).status().expect("host runs").code().unwrap()
 }

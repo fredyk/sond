@@ -69,6 +69,21 @@ fn main() -> ExitCode {
     let emit_header = args.iter().any(|a| a == "--emit-header");
     let debug = args.iter().any(|a| a == "--debug");
 
+    // --- Binary obfuscation (anti-piracy; OFF by default, the default build is byte-identical) ---
+    // `--strip` drops the internal/debug symbol table (`.symtab`/`.strtab`) from the artefact. On a
+    // shared object the exported `pub fn` live in the DYNAMIC symbol table (`.dynsym`), which
+    // `--strip-all` keeps, so the C ABI is untouched: only internal/local names disappear. For a
+    // relocatable `--object`, `--strip-all` would also take the globals a linker needs, so there it
+    // drops only the unneeded (local + debug) symbols and keeps the exported ones.
+    let strip = args.iter().any(|a| a == "--strip");
+    // The linker flag that strips a FINAL link (executable / shared object / freestanding): the
+    // dynamic table (and thus every exported `pub fn`) is preserved.
+    let strip_link_args: &[&str] = if strip { &["-Wl,--strip-all"] } else { &[] };
+    // Any obfuscation at all. The build cache is keyed on the source + target only, so an
+    // obfuscated build must never share an entry with the plain one (and a per-build cipher key
+    // makes its output non-reproducible anyway); obfuscated builds skip the cache entirely.
+    let obfuscated = strip;
+
     // Resolve `include "lib.snd"` directives (source-level, deduped) so multi-file
     // programs (a reusable library and the code that uses it) compile as one. `cov_scope`
     // is the set of functions coverage should measure (the entry's own code, not its
@@ -151,7 +166,7 @@ fn main() -> ExitCode {
     // for `--entry-info` alone, and `--emit-header` -- whose stdout `tools/install.sh` redirects
     // straight into the header it PUBLISHES -- kept returning the cache line as the header.
     let solo_pregunta = args.iter().any(|a| sondc::QUERIES.contains(&a.as_str()));
-    let cache_path = if is_test_build || pic16 || solo_pregunta {
+    let cache_path = if is_test_build || pic16 || solo_pregunta || obfuscated {
         None
     } else {
         build_cache_path(&src, target_tag)
@@ -442,12 +457,14 @@ fn main() -> ExitCode {
         // A console PE, linked by the same mingw toolchain the UEFI target uses. No `--subsystem`
         // flag: console is mingw's default, and it is what a tool that prints wants.
         Command::new("x86_64-w64-mingw32-gcc")
+            .args(strip_link_args)
             .arg(&asm_path)
             .arg("-o")
             .arg(&output)
             .status()
     } else if uefi {
         Command::new("x86_64-w64-mingw32-gcc")
+            .args(strip_link_args)
             .args(["-nostdlib", "-ffreestanding", "-e", "efi_main"])
             .args(["-Wl,--subsystem,10"])
             // The mingw linker defaults to marking the image DYNAMIC_BASE (ASLR)
@@ -481,6 +498,7 @@ fn main() -> ExitCode {
         // internal calls to the other's copy (tests/shared_objects_bind_their_own_calls.rs).
         Command::new("cc")
             .args(["-shared", "-nostdlib", "-Wl,-Bsymbolic"])
+            .args(strip_link_args)
             .arg(&asm_path)
             .arg("-o")
             .arg(&output)
@@ -490,10 +508,20 @@ fn main() -> ExitCode {
         if freestanding {
             cc.args(["-nostdlib", "-static"]);
         }
-        cc.arg(&asm_path).arg("-o").arg(&output).status()
+        cc.args(strip_link_args)
+            .arg(&asm_path)
+            .arg("-o")
+            .arg(&output)
+            .status()
     };
     match status {
         Ok(s) if s.success() => {
+            // A relocatable `--object` is not linked, so the `--strip-all` above never ran on it;
+            // and `--strip-all` would take the global (exported) symbols a linker still needs. Drop
+            // only the unneeded ones (local + debug), keeping the exported `pub fn` for linking.
+            if strip && object {
+                let _ = Command::new("strip").arg("--strip-unneeded").arg(&output).status();
+            }
             let _ = std::fs::remove_file(&asm_path);
             // Populate the cache so the next identical compile is instant.
             if let Some(cp) = &cache_path {
