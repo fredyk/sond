@@ -543,7 +543,7 @@ impl Codegen {
         self.line(".p2align 3");
         self.line("__sond_str_table:");
         for (label, text) in &strings {
-            self.line(&format!("    .quad {label}, {}", text.as_bytes().len()));
+            self.line(&format!("    .quad {label}, {}", text.len()));
         }
         self.line(&format!("__sond_str_count: .quad {}", strings.len()));
         self.line("__sond_deobf_done: .quad 0");
