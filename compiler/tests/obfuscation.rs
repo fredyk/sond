@@ -116,3 +116,49 @@ fn link_and_call(dir: &Path, lib: &Path, decl: &str, expr: &str) -> i32 {
     );
     Command::new(&host).status().expect("host runs").code().unwrap()
 }
+
+/// Does the raw binary contain `needle` as literal bytes anywhere?
+fn binary_contains(bin: &Path, needle: &str) -> bool {
+    let bytes = std::fs::read(bin).expect("binary readable");
+    bytes
+        .windows(needle.len())
+        .any(|w| w == needle.as_bytes())
+}
+
+/// Runs an executable and returns its captured stdout.
+fn run_stdout(bin: &Path) -> String {
+    let r = Command::new(bin).output().expect("program runs");
+    assert!(r.status.success(), "program must exit 0: {}", String::from_utf8_lossy(&r.stderr));
+    String::from_utf8_lossy(&r.stdout).into_owned()
+}
+
+const SECRET: &str = "ESPIRALUX_LICENSE_SECRET_7Q";
+
+#[test]
+fn encrypt_strings_hides_the_literal_but_prints_it_identically() {
+    let dir = tmp("encstr");
+    let src = format!("fn main() -> i64 {{ print(\"{SECRET}\")\n0 }}\n");
+
+    // Baseline: the plaintext literal is visible in the binary and printed verbatim.
+    let plain = dir.join("plain");
+    sondc(&src, &plain, &[]);
+    assert!(
+        binary_contains(&plain, SECRET),
+        "without --encrypt-strings the literal must sit in the binary (sanity)"
+    );
+    let plain_out = run_stdout(&plain);
+    assert_eq!(plain_out, SECRET, "baseline must print the literal");
+
+    // Encrypted: identical output, but the plaintext is gone from the binary bytes.
+    let enc = dir.join("enc");
+    sondc(&src, &enc, &["--encrypt-strings"]);
+    assert_eq!(
+        run_stdout(&enc),
+        plain_out,
+        "--encrypt-strings must not change behaviour: same output, decrypted at runtime"
+    );
+    assert!(
+        !binary_contains(&enc, SECRET),
+        "--encrypt-strings must leave no plaintext of the literal in the binary"
+    );
+}
