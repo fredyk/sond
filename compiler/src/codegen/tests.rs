@@ -3463,3 +3463,31 @@ fn f64_struct_field_compared_and_updated_in_place() {
                if s.t == 2.5 { s.n + 2 } else { 0 } }";
     assert_eq!(compile_and_run(src), 42);
 }
+
+// ---- f64 globals with a decimal initializer (the Espiralux timings are f64 constants) ----
+
+#[test]
+fn f64_global_takes_a_decimal_initializer() {
+    // `let SEG: f64 = 4.5` is a constant: its `.data` word must be the double's bits. A
+    // negative literal folds too. 4.5 / 3.0 = 1.5 and -0.25 * 4 = -1: (1.5 * 10) - (-1) = 16.
+    let src = "let SEG: f64 = 4.5\n\
+               let NEG: f64 = -0.25\n\
+               fn main() -> i64 {\n\
+               let paso: f64 = SEG / 3.0\n\
+               let n: f64 = NEG * 4.0\n\
+               ((paso * 10.0 + 0.5) as i64) - (n as i64) }";
+    assert_eq!(compile_and_run(src), 16);
+}
+
+#[test]
+fn f64_global_with_a_decimal_is_bit_exact() {
+    // 0.1 must be the nearest double to 0.1 (what the literal means everywhere else), not a
+    // truncated or rounded integer: 0.1 + 0.2 != 0.3 in IEEE doubles, as in a local.
+    let src = "let A: f64 = 0.1\n\
+               let B: f64 = 0.2\n\
+               fn main() -> i64 {\n\
+               let s: f64 = A + B\n\
+               let l: f64 = 0.1 + 0.2\n\
+               if s == l && s != 0.3 { 42 } else { 0 } }";
+    assert_eq!(compile_and_run(src), 42);
+}
