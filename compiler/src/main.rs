@@ -69,6 +69,17 @@ fn main() -> ExitCode {
     let emit_header = args.iter().any(|a| a == "--emit-header");
     let debug = args.iter().any(|a| a == "--debug");
 
+    // --- feature flags (conditional compilation) ------------------------------------------------
+    // Isolated, add-only: every `--feature=NAME` (repeatable) turned on for this build. Kept apart
+    // from the positional/`-o` parsing above. The `=NAME` form is why it does not disturb that loop,
+    // which treats anything starting with `-` as a flag to skip. The names gate top-level items in
+    // the parser and `include`/`import` lines in the resolver; a name no `feature NAME;` declares is
+    // rejected once the declared set is known, just below.
+    let active_features = sondc::feature_flags_from_args(&args);
+    let active_feature_set: std::collections::HashSet<String> =
+        active_features.iter().cloned().collect();
+    // --- end feature flags ----------------------------------------------------------------------
+
     // Resolve `include "lib.snd"` directives (source-level, deduped) so multi-file
     // programs (a reusable library and the code that uses it) compile as one. `cov_scope`
     // is the set of functions coverage should measure (the entry's own code, not its
@@ -80,10 +91,12 @@ fn main() -> ExitCode {
     // the user's. The hook used to be set further down, after this phase.
     std::panic::set_hook(Box::new(|_| {}));
     let input_for_resolve = input.clone();
+    let active_for_resolve = active_feature_set.clone();
     let resolved = match std::panic::catch_unwind(move || {
-        sondc::resolve::resolve_includes_scoped_located(std::path::Path::new(
-            &input_for_resolve,
-        ))
+        sondc::resolve::resolve_includes_scoped_located_with_features(
+            std::path::Path::new(&input_for_resolve),
+            &active_for_resolve,
+        )
     })
     .unwrap_or_else(|e| {
         Err(std::io::Error::other(format!(
@@ -99,6 +112,13 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // Reject a `--feature=NAME` that no `feature NAME;` in the tree declares: the command-line twin
+    // of a gate on an undeclared feature. Checked here, where the declared set is finally known.
+    if let Err(e) = sondc::validate_active_features(&active_features, &resolved.declared_features) {
+        eprintln!("sondc: {e}");
+        return ExitCode::FAILURE;
+    }
+    let declared_features = resolved.declared_features.clone();
     let cov_files = resolved.cov_files.clone();
     let mut src = resolved.src;
     let cov_scope = resolved.cov_scope;
@@ -154,7 +174,7 @@ fn main() -> ExitCode {
     let cache_path = if is_test_build || pic16 || solo_pregunta {
         None
     } else {
-        build_cache_path(&src, target_tag)
+        build_cache_path(&src, target_tag, &active_features)
     };
     if let Some(cp) = &cache_path
         && cp.exists()
@@ -170,6 +190,8 @@ fn main() -> ExitCode {
     // backtrace, a good oracle explains the rejection. (The hook is already
     // silenced above, before include resolution, which can panic too.)
     let src_for_parse = src.clone();
+    let features_for_parse = active_feature_set.clone();
+    let declared_for_parse = declared_features.clone();
     let (mut funcs, mut globals, mut structs, externs, enums, ports, providers, uses) =
         match std::panic::catch_unwind(move || {
             let (toks, lines, cols) = tokenize_located(&src_for_parse);
@@ -177,6 +199,10 @@ fn main() -> ExitCode {
             // influence, and comparing the two is what catches a parse that quietly dropped some.
             let declared_tests = toks.clone();
             let mut p = Parser::with_positions(toks, lines, cols);
+            // Gate top-level items: an item marked `#[feature(NAME)]` survives only when NAME is
+            // active (negated: only when it is not). The declared set lets the parser reject a gate
+            // on a feature nothing declares.
+            p.set_features(features_for_parse, declared_for_parse);
             let funcs = p.parse_program();
             let globals = p.take_globals();
             let structs = p.take_structs();
@@ -517,14 +543,24 @@ fn main() -> ExitCode {
 }
 
 /// The cache path for a compile: `~/.cache/sond/build/<hash>-<target>`, where the
-/// hash covers the resolved source, the target, and a fingerprint of `sondc` itself
-/// (so a newer compiler invalidates stale artifacts).
-fn build_cache_path(src: &str, target: &str) -> Option<std::path::PathBuf> {
+/// hash covers the resolved source, the target, the active feature set, and a
+/// fingerprint of `sondc` itself (so a newer compiler invalidates stale artifacts).
+///
+/// The feature set belongs in the key because two builds of the SAME resolved source can differ
+/// only by `--feature`: feature gating of a top-level item happens in the parser, after resolution,
+/// so the spliced source is identical with and without the feature. Leaving it out let the second
+/// build copy the first one's binary.
+fn build_cache_path(src: &str, target: &str, features: &[String]) -> Option<std::path::PathBuf> {
     use std::hash::{Hash, Hasher};
     let home = std::env::var_os("HOME")?;
     let mut h = std::collections::hash_map::DefaultHasher::new();
     src.hash(&mut h);
     target.hash(&mut h);
+    // Order-independent: `--feature a --feature b` and the reverse are the same build.
+    let mut feats = features.to_vec();
+    feats.sort();
+    feats.dedup();
+    feats.hash(&mut h);
     if let Ok(exe) = std::env::current_exe()
         && let Ok(m) = std::fs::metadata(&exe)
     {
