@@ -192,7 +192,7 @@ fn flatten_preserves_behaviour_but_changes_the_binary() {
 }
 
 const LIB_NAMED: &str = "\
-pub fn esp_compute(n: i64) -> i64 { secret_internal_routine(n) * 2 }
+pub fn esp_compute(a: i64, b: i64) -> i64 { secret_internal_routine(a) + b }
 fn secret_internal_routine(x: i64) -> i64 { x + 100 }
 ";
 
@@ -220,10 +220,67 @@ fn rename_internal_hides_internal_names_but_keeps_exported_ones() {
         !nm_symbols(&renamed).contains("secret_internal_routine"),
         "the internal name must be renamed away, present nowhere in the symbol table"
     );
-    // Still correct: esp_compute(3) = (3 + 100) * 2 = 206.
+    // Still correct: esp_compute(3, 4) = secret(3) + 4 = (3 + 100) + 4 = 107.
     assert_eq!(
-        link_and_call(&dir, &renamed, "esp_compute", "esp_compute(3)"),
-        206,
+        link_and_call(&dir, &renamed, "esp_compute", "esp_compute(3, 4)"),
+        107,
         "--rename-internal must preserve behaviour: esp_compute(3) = (3+100)*2 = 206"
+    );
+}
+
+/// The HARD invariant, mirroring libespiralux.so: a shared library with many exported `esp_*`
+/// functions, built under FULL obfuscation (strip + encrypt-strings + flatten + rename-internal via
+/// --obfuscate=2), must keep EVERY exported symbol in `nm -D` by name, while its internal symbols
+/// are gone/renamed. Not one `esp_*` may be dropped or renamed, or the Rust UI stops linking.
+#[test]
+fn full_obfuscation_preserves_every_exported_symbol_of_a_shared_lib() {
+    let dir = tmp("abi");
+    let n_exports = 57usize; // the real count libespiralux.so exports
+
+    // A library of `n_exports` exported `esp_k` functions, each routing through two shared INTERNAL
+    // helpers (so there is real internal structure to obfuscate) and a string literal (so
+    // encrypt-strings has something to hide).
+    let mut src = String::new();
+    src.push_str("fn esp_secret_core(x: i64) -> i64 { x + 7 }\n");
+    src.push_str("fn esp_secret_mix(a: i64, b: i64) -> i64 { esp_secret_core(a) * 3 + b }\n");
+    for k in 0..n_exports {
+        src.push_str(&format!(
+            "pub fn esp_op_{k:02}(a: i64, b: i64) -> i64 {{ print(\"TAG_{k:02}_INTERNAL\")\nesp_secret_mix(a, b) + {k} }}\n"
+        ));
+    }
+
+    let lib = dir.join("libespiralux_test.so");
+    sondc(&src, &lib, &["--shared", "--obfuscate=2"]);
+
+    // Every exported esp_* symbol must be present by name in the dynamic symbol table.
+    let dyn_syms = nm_dynamic(&lib);
+    for k in 0..n_exports {
+        let name = format!("esp_op_{k:02}");
+        assert!(
+            dyn_syms.contains(&name),
+            "exported `{name}` MUST survive full obfuscation in .dynsym (C ABI); nm -D:\n{dyn_syms}"
+        );
+    }
+
+    // The internal helpers must NOT be exported, and (stripped + renamed) must appear nowhere.
+    let all_syms = format!("{}\n{}", nm_symbols(&lib), dyn_syms);
+    for internal in ["esp_secret_core", "esp_secret_mix"] {
+        assert!(
+            !all_syms.contains(internal),
+            "internal `{internal}` must be stripped/renamed away, not in any symbol table"
+        );
+    }
+    // And no plaintext tag leaked (encrypt-strings active).
+    assert!(
+        !binary_contains(&lib, "TAG_00_INTERNAL"),
+        "string literals must be encrypted under full obfuscation"
+    );
+
+    // The library still links and runs: esp_op_05(10, 1) = esp_secret_mix(10,1) + 5
+    //   = (esp_secret_core(10)*3 + 1) + 5 = ((10+7)*3 + 1) + 5 = 51 + 1 + 5 = 57.
+    assert_eq!(
+        link_and_call(&dir, &lib, "esp_op_05", "esp_op_05(10, 1)"),
+        57,
+        "a fully obfuscated exported function must still run under the C ABI"
     );
 }

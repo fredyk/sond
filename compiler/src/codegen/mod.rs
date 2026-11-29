@@ -294,6 +294,7 @@ fn emit_program_maybe_debug(
     cg.line("sond_argv: .quad 0");
     cg.line("sond_envp: .quad 0");
     cg.emit_gnu_stack_note();
+    cg.apply_rename_internal(funcs);
     cg.out
 }
 
@@ -430,6 +431,7 @@ pub fn emit_program_coverage_g(
         cg.line(&format!("    .quad {label}, {len}"));
     }
     cg.emit_gnu_stack_note();
+    cg.apply_rename_internal(funcs);
     cg.out
 }
 
@@ -490,6 +492,7 @@ pub fn emit_shared_obf_g(
     cg.line("sond_argv: .quad 0");
     cg.line("sond_envp: .quad 0");
     cg.emit_gnu_stack_note();
+    cg.apply_rename_internal(funcs);
     cg.out
 }
 
@@ -552,6 +555,7 @@ pub fn emit_freestanding_obf_g(
     cg.line("sond_argv: .quad 0");
     cg.line("sond_envp: .quad 0");
     cg.emit_gnu_stack_note();
+    cg.apply_rename_internal(funcs);
     cg.out
 }
 
@@ -1067,6 +1071,90 @@ pub struct ObfOptions {
 /// Odd so the stream is not a short cycle; shared by the compile-time encrypt and the runtime
 /// decrypt so the two always agree.
 const OBF_STR_STEP: u8 = 0x3D;
+
+/// A tiny deterministic 64-bit hash (FNV-1a), for generating per-build rename labels. No external
+/// crate: the compiler has no dependencies.
+fn obf_fnv1a(seed: u64, s: &str) -> u64 {
+    let mut h = 0xcbf29ce484222325u64 ^ seed;
+    for b in s.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+/// `--rename-internal`: rewrite the emitted assembly so every INTERNAL function symbol in `internal`
+/// becomes a meaningless per-build name, consistently at its definition and every reference, while
+/// every name in `preserve` (the exported `pub fn`, the C entry) is left untouched.
+///
+/// Done on the final assembly text, where every reference to a function symbol -- `.globl`,
+/// `.hidden`, the label, `call`, `jmp`, `leaq ...(%rip)` -- is the identical identifier token, so a
+/// whole-token substitution is consistent by construction regardless of how many emission sites
+/// exist. Generated names are checked against every function name so a rename never collides with a
+/// preserved symbol. Internal DATA globals are not renamed (they are stripped by `--strip`, and the
+/// C ABI never names them); this is documented.
+fn rename_internal_in_asm(
+    asm: &str,
+    internal: &[String],
+    all_fn_names: &HashSet<String>,
+    key: u8,
+) -> String {
+    let seed = (key as u64) << 8 | 0xA5;
+    let mut taken: HashSet<String> = all_fn_names.clone();
+    let mut map: HashMap<String, String> = HashMap::new();
+    for name in internal {
+        if preserved_name(name) {
+            continue; // never rename a reserved/entry symbol even if asked
+        }
+        // A meaningless but valid, collision-free identifier, stable within a build.
+        let mut n = 0u64;
+        let newname = loop {
+            let cand = format!("f{:013x}", obf_fnv1a(seed ^ n, name) & 0xFFFF_FFFF_FFFF);
+            if !taken.contains(&cand) {
+                break cand;
+            }
+            n += 1;
+        };
+        taken.insert(newname.clone());
+        map.insert(name.clone(), newname);
+    }
+    rename_identifier_tokens(asm, &map)
+}
+
+/// Whether a symbol must never be renamed: the C entry points and Sond's own reserved runtime
+/// symbols (all of which internal user code may reference by these exact names).
+fn preserved_name(name: &str) -> bool {
+    matches!(name, "main" | "_start" | "efi_main" | "sond_start")
+        || name.starts_with("sond_")
+        || name.starts_with("__sond_")
+}
+
+/// Replaces whole identifier tokens of `asm` using `map`. An identifier is a maximal run of
+/// `[A-Za-z0-9_]`; punctuation (including the `.` of `.globl`/`.Lstr` and `(%rip)`) bounds tokens,
+/// so only exact, whole function-name tokens are substituted -- never a substring.
+fn rename_identifier_tokens(asm: &str, map: &HashMap<String, String>) -> String {
+    if map.is_empty() {
+        return asm.to_string();
+    }
+    let mut out = String::with_capacity(asm.len());
+    let mut cur = String::new();
+    let flush = |cur: &mut String, out: &mut String| {
+        if !cur.is_empty() {
+            out.push_str(map.get(cur.as_str()).map(String::as_str).unwrap_or(cur.as_str()));
+            cur.clear();
+        }
+    };
+    for c in asm.chars() {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            cur.push(c);
+        } else {
+            flush(&mut cur, &mut out);
+            out.push(c);
+        }
+    }
+    flush(&mut cur, &mut out);
+    out
+}
 
 #[derive(Default)]
 struct Codegen {
@@ -2374,6 +2462,32 @@ fn emit_lock(&mut self, name: &str, body: &Block) {
     /// executes from the stack, so the note is empty: it just states the fact.
     fn emit_gnu_stack_note(&mut self) {
         self.line(".section .note.GNU-stack,\"\",@progbits");
+    }
+
+    /// `--rename-internal`: rewrite internal function symbols in the finished assembly to meaningless
+    /// per-build names, leaving exported names untouched. A no-op unless the flag is set. A `.so`
+    /// (`shared_arena_boundary`) exports its `pub fn`, so everything else is internal; any other
+    /// target exports only its C entry (`main`/`_start`/`efi_main`), so every other function is.
+    fn apply_rename_internal(&mut self, funcs: &[Function]) {
+        if !self.obf.rename_internal {
+            return;
+        }
+        let all: HashSet<String> = funcs.iter().map(|f| f.name.clone()).collect();
+        let internal: Vec<String> = if self.shared_arena_boundary {
+            funcs
+                .iter()
+                .filter(|f| f.vis != Visibility::Pub)
+                .map(|f| f.name.clone())
+                .collect()
+        } else {
+            funcs
+                .iter()
+                .filter(|f| !preserved_name(&f.name))
+                .map(|f| f.name.clone())
+                .collect()
+        };
+        let key = self.obf.key;
+        self.out = rename_internal_in_asm(&self.out, &internal, &all, key);
     }
 
     /// Emits the module-level globals into `.data`.
