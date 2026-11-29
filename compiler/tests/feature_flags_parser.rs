@@ -49,18 +49,18 @@ fn hash_is_its_own_token() {
 
 #[test]
 fn gated_fn_is_present_with_its_feature() {
-    let src = "feature inlove;\n#[feature(inlove)]\nfn secret() -> i64 { 1 }\nfn main() -> i64 { 0 }\n";
-    let (funcs, _, _) = parse_with(src, &["inlove"]);
+    let src = "feature premium;\n#[feature(premium)]\nfn secret() -> i64 { 1 }\nfn main() -> i64 { 0 }\n";
+    let (funcs, _, _) = parse_with(src, &["premium"]);
     assert!(
         funcs.iter().any(|f| f.name == "secret"),
-        "with --feature=inlove the gated fn is in the program: {:?}",
+        "with --feature=premium the gated fn is in the program: {:?}",
         funcs.iter().map(|f| &f.name).collect::<Vec<_>>()
     );
 }
 
 #[test]
 fn gated_fn_is_absent_without_its_feature() {
-    let src = "feature inlove;\n#[feature(inlove)]\nfn secret() -> i64 { 1 }\nfn main() -> i64 { 0 }\n";
+    let src = "feature premium;\n#[feature(premium)]\nfn secret() -> i64 { 1 }\nfn main() -> i64 { 0 }\n";
     let (funcs, _, _) = parse_with(src, &[]);
     assert!(
         !funcs.iter().any(|f| f.name == "secret"),
@@ -75,8 +75,8 @@ fn gated_fn_is_absent_without_its_feature() {
 
 #[test]
 fn negated_gate_is_present_only_without_the_feature() {
-    let src = "feature inlove;\n#[feature(not inlove)]\nfn generic() -> i64 { 1 }\nfn main() -> i64 { 0 }\n";
-    let (with, _, _) = parse_with(src, &["inlove"]);
+    let src = "feature premium;\n#[feature(not premium)]\nfn generic() -> i64 { 1 }\nfn main() -> i64 { 0 }\n";
+    let (with, _, _) = parse_with(src, &["premium"]);
     assert!(
         !with.iter().any(|f| f.name == "generic"),
         "with the feature the negated item is excluded"
@@ -90,11 +90,11 @@ fn negated_gate_is_present_only_without_the_feature() {
 
 #[test]
 fn gating_covers_let_globals_and_structs() {
-    let src = "feature inlove;\n\
-               #[feature(inlove)]\nlet SECRET_KEY = 7\n\
-               #[feature(inlove)]\nstruct Vault { n: i64 }\n\
+    let src = "feature premium;\n\
+               #[feature(premium)]\nlet SECRET_KEY = 7\n\
+               #[feature(premium)]\nstruct Vault { n: i64 }\n\
                fn main() -> i64 { 0 }\n";
-    let (_, g_on, s_on) = parse_with(src, &["inlove"]);
+    let (_, g_on, s_on) = parse_with(src, &["premium"]);
     assert!(g_on.iter().any(|g| g.name == "SECRET_KEY"), "gated global present with feature");
     assert!(s_on.iter().any(|s| s.name == "Vault"), "gated struct present with feature");
 
@@ -106,7 +106,7 @@ fn gating_covers_let_globals_and_structs() {
 #[test]
 fn a_gate_on_an_undeclared_feature_is_an_error() {
     // `typo` is never declared with a `feature typo;`.
-    let src = "feature inlove;\n#[feature(typo)]\nfn x() -> i64 { 1 }\nfn main() -> i64 { 0 }\n";
+    let src = "feature premium;\n#[feature(typo)]\nfn x() -> i64 { 1 }\nfn main() -> i64 { 0 }\n";
     let err = parse_err(src, &[]);
     assert!(
         err.message.contains("typo"),
@@ -132,22 +132,22 @@ fn feature_flags_from_args_reads_the_equals_form_without_duplicates() {
     let args = vec![
         "sondc".to_string(),
         "app.snd".to_string(),
-        "--feature=inlove".to_string(),
+        "--feature=premium".to_string(),
         "--feature=beta".to_string(),
-        "--feature=inlove".to_string(),
+        "--feature=premium".to_string(),
     ];
     assert_eq!(
         sondc::feature_flags_from_args(&args),
-        vec!["inlove".to_string(), "beta".to_string()],
+        vec!["premium".to_string(), "beta".to_string()],
         "every --feature=NAME, in order, deduplicated"
     );
 }
 
 #[test]
 fn an_active_feature_that_is_not_declared_is_rejected() {
-    let declared: HashSet<String> = ["inlove".to_string()].into_iter().collect();
+    let declared: HashSet<String> = ["premium".to_string()].into_iter().collect();
     assert!(
-        sondc::validate_active_features(&["inlove".to_string()], &declared).is_ok(),
+        sondc::validate_active_features(&["premium".to_string()], &declared).is_ok(),
         "a declared feature is accepted"
     );
     let err = sondc::validate_active_features(&["beta".to_string()], &declared)

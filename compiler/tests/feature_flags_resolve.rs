@@ -22,27 +22,27 @@ fn resolve(entry: &Path, active: &[&str]) -> std::io::Result<sondc::resolve::Res
 fn an_include_alternates_by_feature() {
     let root = Scratch::new("sond_ff_alt");
     std::fs::create_dir_all(&root).unwrap();
-    std::fs::write(root.join("inlove.snd"), "fn impl_marker() -> i64 { 111 }\n").unwrap();
+    std::fs::write(root.join("premium.snd"), "fn impl_marker() -> i64 { 111 }\n").unwrap();
     std::fs::write(root.join("generic.snd"), "fn impl_marker() -> i64 { 222 }\n").unwrap();
     let entry = root.join("main.snd");
     std::fs::write(
         &entry,
-        "feature inlove;\n\
-         #[feature(inlove)]\n\
-         include \"inlove.snd\"\n\
-         #[feature(not inlove)]\n\
+        "feature premium;\n\
+         #[feature(premium)]\n\
+         include \"premium.snd\"\n\
+         #[feature(not premium)]\n\
          include \"generic.snd\"\n\
          fn main() -> i64 { impl_marker() }\n",
     )
     .unwrap();
 
-    let on = resolve(&entry, &["inlove"]).expect("resolves with the feature");
-    assert!(on.src.contains("111"), "the inlove impl is spliced in:\n{}", on.src);
+    let on = resolve(&entry, &["premium"]).expect("resolves with the feature");
+    assert!(on.src.contains("111"), "the premium impl is spliced in:\n{}", on.src);
     assert!(!on.src.contains("222"), "the generic impl is NOT spliced in:\n{}", on.src);
 
     let off = resolve(&entry, &[]).expect("resolves without the feature");
     assert!(off.src.contains("222"), "the generic impl is spliced in:\n{}", off.src);
-    assert!(!off.src.contains("111"), "the inlove impl is NOT spliced in:\n{}", off.src);
+    assert!(!off.src.contains("111"), "the premium impl is NOT spliced in:\n{}", off.src);
 }
 
 #[test]
@@ -53,11 +53,11 @@ fn declared_features_are_collected_from_the_tree() {
     let entry = root.join("main.snd");
     std::fs::write(
         &entry,
-        "feature inlove;\ninclude \"lib.snd\"\nfn main() -> i64 { helper() }\n",
+        "feature premium;\ninclude \"lib.snd\"\nfn main() -> i64 { helper() }\n",
     )
     .unwrap();
     let rp = resolve(&entry, &[]).expect("resolves");
-    assert!(rp.declared_features.contains("inlove"), "entry declaration collected");
+    assert!(rp.declared_features.contains("premium"), "entry declaration collected");
     assert!(rp.declared_features.contains("beta"), "included-file declaration collected");
 }
 

@@ -10,18 +10,18 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const SONDC: &str = env!("CARGO_BIN_EXE_sondc");
-const SYMBOL: &str = "inlove_only_fn";
-const MARKER: &str = "INLOVE_UNIQUE_MARKER_9f3a2c7e";
+const SYMBOL: &str = "premium_only_fn";
+const MARKER: &str = "PREMIUM_UNIQUE_MARKER_9f3a2c7e";
 
 fn write_demo(dir: &Path) -> PathBuf {
     let p = dir.join("feature_demo.snd");
     std::fs::write(
         &p,
-        "feature inlove;\n\
+        "feature premium;\n\
          \n\
-         #[feature(inlove)]\n\
-         pub fn inlove_only_fn() -> i64 {\n\
-         \x20   print(\"INLOVE_UNIQUE_MARKER_9f3a2c7e\")\n\
+         #[feature(premium)]\n\
+         pub fn premium_only_fn() -> i64 {\n\
+         \x20   print(\"PREMIUM_UNIQUE_MARKER_9f3a2c7e\")\n\
          \x20   1\n\
          }\n\
          \n\
@@ -62,14 +62,14 @@ fn a_gated_symbol_and_its_literal_live_in_the_binary_only_with_the_feature() {
     let src = write_demo(&dir);
 
     let on = dir.join("on");
-    compile(&src, &on, &["inlove"]);
+    compile(&src, &on, &["premium"]);
     assert!(
         reads("nm", &on).contains(SYMBOL),
-        "with --feature=inlove the gated symbol is in the binary"
+        "with --feature=premium the gated symbol is in the binary"
     );
     assert!(
         reads("strings", &on).contains(MARKER),
-        "with --feature=inlove the gated literal is in the binary"
+        "with --feature=premium the gated literal is in the binary"
     );
 
     let off = dir.join("off");

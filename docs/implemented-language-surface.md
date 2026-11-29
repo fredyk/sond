@@ -35,22 +35,22 @@ A build can turn parts of a program on or off by name. A feature is **declared**
 level, and any top-level item or `include`/`import` is **gated** with an attribute:
 
 ```sond
-feature inlove;                       // declare the feature (anywhere at the top level)
+feature premium;                       // declare the feature (anywhere at the top level)
 
-#[feature(inlove)]                    // kept only when the feature is active
-pub fn inlove_secret() -> i64 { 42 }
+#[feature(premium)]                    // kept only when the feature is active
+pub fn premium_secret() -> i64 { 42 }
 
-#[feature(not inlove)]                // kept only when it is NOT active
+#[feature(not premium)]                // kept only when it is NOT active
 pub fn generic() -> i64 { 0 }
 
-#[feature(inlove)] include "inlove.snd"   // same attribute gates an include/import
-#[feature(not inlove)] include "generic.snd"
+#[feature(premium)] include "premium.snd"   // same attribute gates an include/import
+#[feature(not premium)] include "generic.snd"
 ```
 
 Turn features on at the command line with `--feature=NAME`, repeatable:
 
 ```
-sondc app.snd --feature=inlove             # one feature
+sondc app.snd --feature=premium             # one feature
 sondc app.snd --feature=a --feature=b      # several
 ```
 
