@@ -547,6 +547,10 @@ pub struct ResolvedProgram {
     /// for one that could not exist.
     pub own_funcs: Vec<String>,
     pub spans: SpanMap,
+    /// Every feature the program declares with a top-level `feature NAME;`, gathered from the whole
+    /// include tree. The driver validates each `--feature=NAME` against this set, and a gate on a
+    /// name absent from it is a compile error.
+    pub declared_features: HashSet<String>,
 }
 
 /// Like [`resolve_includes_scoped`], but also hands back the [`SpanMap`] every diagnostic needs:
@@ -557,6 +561,18 @@ pub fn resolve_includes_scoped_located(entry: &Path) -> std::io::Result<Resolved
         .unwrap_or_else(|| Path::new("."))
         .to_path_buf();
     resolve_includes_located_with_resolver(entry, &DefaultResolver::new(base))
+}
+
+/// Like [`resolve_includes_scoped_located`], but with the active feature set: `#[feature(...)]`
+/// gated `include`/`import` lines that the set excludes are never spliced, so a program alternates
+/// files purely by feature. The returned [`ResolvedProgram::declared_features`] lists every feature
+/// the tree declares, for the driver to validate `--feature=NAME` against.
+pub fn resolve_includes_scoped_located_with_features(
+    entry: &Path,
+    _active: &HashSet<String>,
+) -> std::io::Result<ResolvedProgram> {
+    // red: features are not applied yet.
+    resolve_includes_scoped_located(entry)
 }
 
 /// Like [`resolve_includes_scoped_located`], but uses a custom [`ModuleResolver`] for `import`
@@ -869,6 +885,7 @@ pub fn resolve_includes_located_with_resolver(
             entry: entry.to_path_buf(),
             lines: spans,
         },
+        declared_features: HashSet::new(),
     })
 }
 
