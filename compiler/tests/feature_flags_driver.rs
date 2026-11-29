@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const SONDC: &str = env!("CARGO_BIN_EXE_sondc");
-const SYMBOL: &str = "inlove_secret";
+const SYMBOL: &str = "inlove_only_fn";
 const MARKER: &str = "INLOVE_UNIQUE_MARKER_9f3a2c7e";
 
 fn write_demo(dir: &Path) -> PathBuf {
@@ -20,7 +20,7 @@ fn write_demo(dir: &Path) -> PathBuf {
         "feature inlove;\n\
          \n\
          #[feature(inlove)]\n\
-         pub fn inlove_secret() -> i64 {\n\
+         pub fn inlove_only_fn() -> i64 {\n\
          \x20   print(\"INLOVE_UNIQUE_MARKER_9f3a2c7e\")\n\
          \x20   1\n\
          }\n\
