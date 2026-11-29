@@ -190,3 +190,40 @@ fn flatten_preserves_behaviour_but_changes_the_binary() {
         "--flatten must actually change the emitted code, not silently do nothing"
     );
 }
+
+const LIB_NAMED: &str = "\
+pub fn esp_compute(n: i64) -> i64 { secret_internal_routine(n) * 2 }
+fn secret_internal_routine(x: i64) -> i64 { x + 100 }
+";
+
+#[test]
+fn rename_internal_hides_internal_names_but_keeps_exported_ones() {
+    let dir = tmp("rename");
+
+    // Baseline: the internal routine's name is visible in the symbol table.
+    let plain = dir.join("libplainr.so");
+    sondc(LIB_NAMED, &plain, &["--shared"]);
+    assert!(
+        nm_symbols(&plain).contains("secret_internal_routine"),
+        "sanity: without --rename-internal the internal name is present"
+    );
+
+    // --rename-internal ONLY (no --strip, so symbols still exist to inspect): the exported
+    // esp_compute stays, the internal name is gone (renamed to something meaningless).
+    let renamed = dir.join("librenamed.so");
+    sondc(LIB_NAMED, &renamed, &["--shared", "--rename-internal"]);
+    assert!(
+        nm_dynamic(&renamed).contains("esp_compute"),
+        "exported pub fn esp_compute must survive --rename-internal in the dynamic table"
+    );
+    assert!(
+        !nm_symbols(&renamed).contains("secret_internal_routine"),
+        "the internal name must be renamed away, present nowhere in the symbol table"
+    );
+    // Still correct: esp_compute(3) = (3 + 100) * 2 = 206.
+    assert_eq!(
+        link_and_call(&dir, &renamed, "esp_compute", "esp_compute(3)"),
+        206,
+        "--rename-internal must preserve behaviour: esp_compute(3) = (3+100)*2 = 206"
+    );
+}
