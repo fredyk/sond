@@ -7,6 +7,7 @@ use crate::ast::{
     ProviderDef, Signature, Stmt, StructDef, Type, UnOp, UseDecl, Visibility,
 };
 use crate::token::Token;
+use std::collections::HashSet;
 use std::fmt;
 
 /// Why the parser stopped, and WHERE. The line and column are positions in the text the parser
@@ -63,6 +64,15 @@ pub struct Parser {
     /// While true, `Name { ... }` is NOT parsed as a struct literal, set when
     /// parsing an `if`/`for` condition so `if x { }` stays condition + block.
     no_struct_lit: bool,
+    /// Feature names active in this compile (`sondc --feature=NAME`). A top-level item gated with
+    /// `#[feature(NAME)]` is kept only when `NAME` is in this set (negated: `#[feature(not NAME)]`
+    /// is kept only when it is NOT). Empty for a build with no `--feature`, which is why a program
+    /// with no gates compiles byte-for-byte as before.
+    active_features: HashSet<String>,
+    /// Every feature NAME the program declares with a top-level `feature NAME;`. A gate that names
+    /// a feature absent from this set is a compile error (a typo cannot silently drop code), and so
+    /// is a `--feature=NAME` for a name nothing declares (validated by the driver).
+    declared_features: HashSet<String>,
 }
 
 /// Flattens a `&&` chain into its conjuncts, appending each to `out`; a non-`&&` expression
@@ -106,7 +116,18 @@ impl Parser {
             providers: Vec::new(),
             uses: Vec::new(),
             no_struct_lit: false,
+            active_features: HashSet::new(),
+            declared_features: HashSet::new(),
         }
+    }
+
+    /// Sets the feature sets used to gate top-level items: `active` is what `--feature=` turned on,
+    /// `declared` is every feature the program may legally gate on or activate. Both are unioned
+    /// with whatever the parser discovers for itself (declarations it sees while parsing), so a
+    /// parser built straight from tokens still gates correctly in a unit test.
+    pub fn set_features(&mut self, active: HashSet<String>, declared: HashSet<String>) {
+        self.active_features.extend(active);
+        self.declared_features.extend(declared);
     }
 
     /// The source line of the current token, or 0 if line info is absent.

@@ -176,6 +176,9 @@ pub enum Token {
     /// `;`: statement terminator. May be written explicitly or inserted
     /// implicitly at end of line (RFC-0002 §3.5, Go-style).
     Semicolon,
+    /// `#`: opens a top-level item attribute, `#[feature(NAME)]`. The only
+    /// attribute today is the conditional-compilation gate (see `parser`).
+    Hash,
 }
 
 impl Token {
@@ -262,6 +265,7 @@ impl Token {
             Token::DotDot => "..".into(),
             Token::Arrow => "->".into(),
             Token::Semicolon => ";".into(),
+            Token::Hash => "#".into(),
         };
         format!("`{text}`")
     }
