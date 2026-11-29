@@ -29,6 +29,46 @@ Libraries in `lib/` (include by relative path):
 - os/net `x86_64/linux/`: io, proc, net, poll, http, capture; `x86_64/net/{tcp-server,dhcp}`,
   drivers/net/virtio-net; `any/strings.snd` (strlen/memcpy/streq/itoa/atoi).
 
+## Conditional compilation (feature flags)
+
+A build can turn parts of a program on or off by name. A feature is **declared** once at the top
+level, and any top-level item or `include`/`import` is **gated** with an attribute:
+
+```sond
+feature inlove;                       // declare the feature (anywhere at the top level)
+
+#[feature(inlove)]                    // kept only when the feature is active
+pub fn inlove_secret() -> i64 { 42 }
+
+#[feature(not inlove)]                // kept only when it is NOT active
+pub fn generic() -> i64 { 0 }
+
+#[feature(inlove)] include "inlove.snd"   // same attribute gates an include/import
+#[feature(not inlove)] include "generic.snd"
+```
+
+Turn features on at the command line with `--feature=NAME`, repeatable:
+
+```
+sondc app.snd --feature=inlove             # one feature
+sondc app.snd --feature=a --feature=b      # several
+```
+
+- **What can be gated:** any top-level item (`fn`, `let` global, `struct`/`enum`/`iface`, `use`,
+  `extern`, `test`, `impl`) and any `include`/`import`. The attribute sits on the line before the
+  item, or on the same line as an `include`/`import`.
+- **Excluded before codegen, not stripped after.** A gated-out item is never parsed into the
+  program and a gated-out `include` is never spliced, so neither its symbol nor its string literals
+  reach the binary. Gating an `include` is how a program **alternates files**: include one
+  implementation with a feature and another without it.
+- **Negation:** `#[feature(not NAME)]` keeps the item only when `NAME` is **not** active.
+- **Typo safety, both directions:** gating on a feature that no `feature NAME;` declares is a
+  compile error, and `--feature=NAME` for a feature nothing declares is a compile error. Both name
+  the offending feature.
+- **Declarations are collected from the whole include tree**, so a feature declared in a library is
+  usable in the program that includes it.
+- A program that uses no features compiles exactly as before.
+
 ## Program shape
 
 A program is one or more functions:
