@@ -195,7 +195,8 @@ else (crypto, strings, drivers) is a `.snd` library you `include`.
   length is a compile error naming what is missing. Declaring one inside a function reserves
   on EVERY call and the arena never gives it back: reserve outside hot loops (`heap_used()`
   shows the total).
-- **Structs** (all fields i64, one word each). `struct Point { x: i64, y: i64 }`;
+- **Structs** (one word per field: i64-class fields, or `f64`, kept as IEEE double bits and
+  read/written in the SSE class). `struct Point { x: i64, y: i64 }`;
   `let p = Point { x: 1, y: 2 }` or `let p: Point` (zeroed); read/write `p.x` / `p.x = 5`.
   **Methods**: `impl Point { fn sum(self) -> i64 { self.x + self.y } }`, called `p.sum()`.
   **Value vs pointer**: a value struct is read-only once passed to a function; to let a
