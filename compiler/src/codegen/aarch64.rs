@@ -1,0 +1,440 @@
+//! Minimal AArch64 (ARM64) code generation for the C-ABI shared-library path
+//! (`--shared`/`--object`) under `--target aarch64`.
+//!
+//! Scope: the pure-logic INTEGER core (the espiralux/centro pattern) — `i64` params, module
+//! constants, `if/else`, `return`, comparisons, `&& ||`, integer arithmetic/bitwise/shift. It
+//! emits GNU-as AArch64 assembly (AAPCS64), assembled+linked by a cross/NDK `cc` (the host has
+//! no ARM toolchain). It GROWS VIA TDD exactly as the first x86-64 backend did; constructs it
+//! does not cover yet (floats, structs, strings, views, calls, the arena) hit a clear `todo!()`.
+//!
+//! The accumulator scheme mirrors the x86-64 backend (`codegen/mod.rs`): every expression leaves
+//! its result in `x0`; a binary operator spills the left operand (a 16-byte-aligned push on `sp`)
+//! while the right is computed; params/locals live in the frame and are addressed from the frame
+//! pointer `x29`, so the operand spills never disturb them. Everything here is signed `i64`.
+
+use crate::ast::{BinOp, Block, Expr, Function, Global, Stmt, UnOp, Visibility};
+use std::collections::{HashMap, HashSet};
+
+/// Emit a C-ABI shared object's worth of AArch64 assembly for the integer core.
+pub fn emit_shared_aarch64_g(globals: &[Global], funcs: &[Function]) -> String {
+    let mut cg = A64::default();
+    cg.collect_globals(globals);
+    cg.fn_names = funcs.iter().map(|f| f.name.clone()).collect();
+    cg.line(".text");
+    for f in funcs {
+        cg.function(f);
+    }
+    // Only `pub fn` is exported from the `.so`; a private one stays callable within the library
+    // but out of the dynamic symbol table.
+    for f in funcs {
+        if f.vis != Visibility::Pub {
+            cg.line(&format!(".hidden {}", f.name));
+        }
+    }
+    cg.emit_data();
+    cg.emit_gnu_stack_note();
+    cg.out
+}
+
+#[derive(Default)]
+struct A64 {
+    out: String,
+    labels: usize,
+    /// name -> byte offset from `x29` (negative: the frame grows down from the saved FP/LR pair).
+    locals: HashMap<String, i32>,
+    ret_label: String,
+    global_names: HashSet<String>,
+    global_data: Vec<(String, i64)>,
+    fn_names: HashSet<String>,
+}
+
+impl A64 {
+    fn line(&mut self, s: &str) {
+        self.out.push_str(s);
+        self.out.push('\n');
+    }
+
+    fn fresh_label(&mut self, prefix: &str) -> String {
+        let l = format!(".L{prefix}{}", self.labels);
+        self.labels += 1;
+        l
+    }
+
+    /// Record module-level scalar `i64` constants (`let CN_X: i64 = N`). The pure core uses only
+    /// integer-literal initializers; anything else is not supported yet.
+    fn collect_globals(&mut self, globals: &[Global]) {
+        for g in globals {
+            self.global_names.insert(g.name.clone());
+            match &g.init {
+                Expr::Int(n) => self.global_data.push((g.name.clone(), *n)),
+                Expr::Bool(b) => self.global_data.push((g.name.clone(), *b as i64)),
+                other => todo!("aarch64 codegen: non-integer global `{}` = {other:?}", g.name),
+            }
+        }
+    }
+
+    // ---- function frame -----------------------------------------------------------------
+
+    /// Collect `let` binding names in source order (recursing into `if` branches), so the prologue
+    /// can size the frame before the body is emitted.
+    fn collect_lets(block: &Block, out: &mut Vec<String>) {
+        for stmt in &block.stmts {
+            match stmt {
+                Stmt::Let { name, .. } => {
+                    if !out.contains(name) {
+                        out.push(name.clone());
+                    }
+                }
+                Stmt::Expr(e) | Stmt::Return(Some(e)) => Self::collect_lets_in_expr(e, out),
+                _ => {}
+            }
+        }
+        if let Some(tail) = &block.tail {
+            Self::collect_lets_in_expr(tail, out);
+        }
+    }
+
+    fn collect_lets_in_expr(e: &Expr, out: &mut Vec<String>) {
+        if let Expr::If { then_branch, else_branch, .. } = e {
+            Self::collect_lets(then_branch, out);
+            if let Some(eb) = else_branch {
+                Self::collect_lets(eb, out);
+            }
+        }
+    }
+
+    fn function(&mut self, func: &Function) {
+        self.locals.clear();
+        self.ret_label = self.fresh_label("ret");
+
+        // Frame layout: parameters first (slot i at x29-8*(i+1)), then `let` locals.
+        let nparams = func.params.len();
+        if nparams > 8 {
+            todo!("aarch64 codegen: more than 8 integer parameters");
+        }
+        for (i, p) in func.params.iter().enumerate() {
+            self.locals.insert(p.name.clone(), -8 * (i as i32 + 1));
+        }
+        let mut lets = Vec::new();
+        Self::collect_lets(&func.body, &mut lets);
+        for (j, name) in lets.iter().enumerate() {
+            self.locals
+                .insert(name.clone(), -8 * (nparams as i32 + j as i32 + 1));
+        }
+        let nslots = nparams + lets.len();
+        // Round the locals area up to a 16-byte multiple (AAPCS64 keeps sp 16-aligned).
+        let frame = (((nslots * 8) + 15) / 16 * 16) as i32;
+
+        self.line(".p2align 2");
+        self.line(&format!(".globl {}", func.name));
+        self.line(&format!("{}:", func.name));
+        // Prologue: save FP/LR, set the frame pointer, reserve the locals area.
+        self.line("    stp x29, x30, [sp, #-16]!");
+        self.line("    mov x29, sp");
+        if frame > 0 {
+            self.line(&format!("    sub sp, sp, #{frame}"));
+        }
+        // Spill incoming integer args (x0..x7) into their parameter slots.
+        for i in 0..nparams {
+            let off = -8 * (i as i32 + 1);
+            self.line(&format!("    stur x{i}, [x29, #{off}]"));
+        }
+
+        self.block(&func.body); // leaves the function's value in x0
+
+        self.line(&format!("{}:", self.ret_label.clone()));
+        // Epilogue: drop the locals area (mov sp,x29 also absorbs any unbalanced operand spill),
+        // restore FP/LR, return. Result is already in x0.
+        self.line("    mov sp, x29");
+        self.line("    ldp x29, x30, [sp], #16");
+        self.line("    ret");
+    }
+
+    fn slot(&self, name: &str) -> i32 {
+        *self
+            .locals
+            .get(name)
+            .unwrap_or_else(|| panic!("aarch64 codegen: unknown variable `{name}`"))
+    }
+
+    // ---- statements ---------------------------------------------------------------------
+
+    fn block(&mut self, block: &Block) {
+        for stmt in &block.stmts {
+            self.stmt(stmt);
+        }
+        if let Some(tail) = &block.tail {
+            self.expr(tail);
+        }
+    }
+
+    fn stmt(&mut self, stmt: &Stmt) {
+        match stmt {
+            Stmt::Let { name, value, .. } => {
+                self.expr(value);
+                let off = self.slot(name);
+                self.line(&format!("    stur x0, [x29, #{off}]"));
+            }
+            Stmt::Assign { target, value } => {
+                if let Expr::Var(name) = target {
+                    self.expr(value);
+                    let off = self.slot(name);
+                    self.line(&format!("    stur x0, [x29, #{off}]"));
+                } else {
+                    todo!("aarch64 codegen: assignment target {target:?}");
+                }
+            }
+            Stmt::Return(Some(e)) => {
+                self.expr(e);
+                self.line(&format!("    b {}", self.ret_label.clone()));
+            }
+            Stmt::Return(None) => {
+                self.line("    mov x0, #0");
+                self.line(&format!("    b {}", self.ret_label.clone()));
+            }
+            Stmt::Expr(e) => self.expr(e),
+            other => todo!("aarch64 codegen: statement {other:?}"),
+        }
+    }
+
+    // ---- expressions --------------------------------------------------------------------
+
+    fn expr(&mut self, expr: &Expr) {
+        match expr {
+            Expr::Int(n) => self.load_imm(*n),
+            Expr::Bool(b) => self.load_imm(*b as i64),
+            Expr::Var(name) => {
+                if self.locals.contains_key(name) {
+                    let off = self.slot(name);
+                    self.line(&format!("    ldur x0, [x29, #{off}]"));
+                } else if self.global_names.contains(name) {
+                    self.line(&format!("    adrp x0, {name}"));
+                    self.line(&format!("    ldr x0, [x0, #:lo12:{name}]"));
+                } else {
+                    panic!("aarch64 codegen: unknown variable `{name}`");
+                }
+            }
+            Expr::Binary(op, l, r) => self.binary(op, l, r),
+            Expr::Unary(op, e) => {
+                self.expr(e);
+                match op {
+                    UnOp::Neg => self.line("    neg x0, x0"),
+                    UnOp::BitNot => self.line("    mvn x0, x0"),
+                    UnOp::Not => {
+                        self.line("    cmp x0, #0");
+                        self.line("    cset x0, eq");
+                    }
+                }
+            }
+            Expr::If { cond, then_branch, else_branch } => {
+                self.if_else(cond, then_branch, else_branch.as_deref())
+            }
+            other => todo!("aarch64 codegen for {other:?}"),
+        }
+    }
+
+    /// Load an arbitrary `i64` immediate with movz/movk (no literal pool, deterministic for any
+    /// value including negatives).
+    fn load_imm(&mut self, n: i64) {
+        let u = n as u64;
+        let h0 = u & 0xffff;
+        self.line(&format!("    movz x0, #{h0}"));
+        for (shift, half) in [(16u32, (u >> 16) & 0xffff), (32, (u >> 32) & 0xffff), (48, (u >> 48) & 0xffff)] {
+            if half != 0 {
+                self.line(&format!("    movk x0, #{half}, lsl #{shift}"));
+            }
+        }
+    }
+
+    fn binary(&mut self, op: &BinOp, l: &Expr, r: &Expr) {
+        // `&&`/`||` short-circuit, so the right side is not always evaluated.
+        if matches!(op, BinOp::And | BinOp::Or) {
+            self.logical(op, l, r);
+            return;
+        }
+        self.expr(l);
+        self.line("    str x0, [sp, #-16]!"); // push left (keep sp 16-aligned)
+        self.expr(r);
+        self.line("    mov x1, x0"); // right -> x1
+        self.line("    ldr x0, [sp], #16"); // pop left -> x0
+        match op {
+            BinOp::Add => self.line("    add x0, x0, x1"),
+            BinOp::Sub => self.line("    sub x0, x0, x1"),
+            BinOp::Mul => self.line("    mul x0, x0, x1"),
+            BinOp::Div => self.line("    sdiv x0, x0, x1"),
+            BinOp::Mod => {
+                self.line("    sdiv x2, x0, x1");
+                self.line("    msub x0, x2, x1, x0"); // x0 = x0 - x2*x1
+            }
+            BinOp::BitAnd => self.line("    and x0, x0, x1"),
+            BinOp::BitOr => self.line("    orr x0, x0, x1"),
+            BinOp::BitXor => self.line("    eor x0, x0, x1"),
+            BinOp::Shl => self.line("    lsl x0, x0, x1"),
+            BinOp::Shr => self.line("    asr x0, x0, x1"), // signed arithmetic shift
+            BinOp::LShr => self.line("    lsr x0, x0, x1"),
+            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge => {
+                let cond = match op {
+                    BinOp::Eq => "eq",
+                    BinOp::Ne => "ne",
+                    BinOp::Lt => "lt",
+                    BinOp::Gt => "gt",
+                    BinOp::Le => "le",
+                    BinOp::Ge => "ge",
+                    _ => unreachable!(),
+                };
+                self.line("    cmp x0, x1");
+                self.line(&format!("    cset x0, {cond}"));
+            }
+            other => todo!("aarch64 codegen for operator {other:?}"),
+        }
+    }
+
+    /// Short-circuiting `&&`/`||`, leaving a 0/1 result in `x0`.
+    fn logical(&mut self, op: &BinOp, l: &Expr, r: &Expr) {
+        let short = self.fresh_label("sc");
+        let end = self.fresh_label("scend");
+        self.expr(l);
+        self.line("    cmp x0, #0");
+        match op {
+            BinOp::And => self.line(&format!("    b.eq {short}")), // left false -> 0
+            BinOp::Or => self.line(&format!("    b.ne {short}")),  // left true  -> 1
+            _ => unreachable!(),
+        }
+        self.expr(r);
+        self.line("    cmp x0, #0");
+        self.line("    cset x0, ne");
+        self.line(&format!("    b {end}"));
+        self.line(&format!("{short}:"));
+        match op {
+            BinOp::And => self.line("    mov x0, #0"),
+            BinOp::Or => self.line("    mov x0, #1"),
+            _ => unreachable!(),
+        }
+        self.line(&format!("{end}:"));
+    }
+
+    fn if_else(&mut self, cond: &Expr, then_b: &Block, else_b: Option<&Block>) {
+        let else_l = self.fresh_label("else");
+        let end_l = self.fresh_label("end");
+        self.expr(cond);
+        self.line(&format!("    cbz x0, {else_l}")); // cond == 0 -> else
+        self.block(then_b);
+        self.line(&format!("    b {end_l}"));
+        self.line(&format!("{else_l}:"));
+        if let Some(eb) = else_b {
+            self.block(eb);
+        }
+        self.line(&format!("{end_l}:"));
+    }
+
+    // ---- data / section notes -----------------------------------------------------------
+
+    fn emit_data(&mut self) {
+        if self.global_data.is_empty() {
+            return;
+        }
+        self.line(".data");
+        self.line(".p2align 3");
+        let data = std::mem::take(&mut self.global_data);
+        for (name, value) in data {
+            self.line(&format!("{name}: .quad {value}"));
+        }
+    }
+
+    fn emit_gnu_stack_note(&mut self) {
+        // Mark the stack non-executable (Sond emits no trampolines). On the ARM family the
+        // section-type letter is prefixed with `%` (on ARM `@` begins a comment), accepted by
+        // both GNU as and the LLVM/NDK assembler.
+        self.line(".section .note.GNU-stack,\"\",%progbits");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codegen::testutil::parse_and_lower;
+
+    // Lower real Sond source through the same pipeline sondc uses, then emit AArch64. The asm is
+    // checked as text (the host has no ARM assembler); running it is Marcelo's NDK job.
+    fn asm(src: &str) -> String {
+        let (funcs, globals, _structs) = parse_and_lower(src, "shared");
+        emit_shared_aarch64_g(&globals, &funcs)
+    }
+
+    #[test]
+    fn emits_aapcs64_prologue_and_epilogue() {
+        let a = asm("pub fn id(x: i64) -> i64 { x }");
+        assert!(a.contains(".globl id"));
+        assert!(a.contains("stp x29, x30, [sp, #-16]!"));
+        assert!(a.contains("mov x29, sp"));
+        assert!(a.contains("ldp x29, x30, [sp], #16"));
+        assert!(a.contains("    ret"));
+        // the param is spilled to its slot and read back from the frame pointer
+        assert!(a.contains("stur x0, [x29, #-8]"));
+        assert!(a.contains("ldur x0, [x29, #-8]"));
+    }
+
+    #[test]
+    fn comparison_uses_cmp_and_cset_and_if_dispatches_with_cbz() {
+        let a = asm("pub fn eq0(x: i64) -> i64 { if x == 0 { return 1 } 0 }");
+        assert!(a.contains("cmp x0, x1"));
+        assert!(a.contains("cset x0, eq"));
+        assert!(a.contains("cbz x0,"));
+    }
+
+    #[test]
+    fn module_constants_go_to_data_and_load_via_adrp() {
+        let a = asm("let K: i64 = 7\npub fn k() -> i64 { K }");
+        assert!(a.contains("adrp x0, K"));
+        assert!(a.contains("ldr x0, [x0, #:lo12:K]"));
+        assert!(a.contains("K: .quad 7"));
+    }
+
+    #[test]
+    fn logical_and_short_circuits() {
+        let a = asm("pub fn both(a: i64, b: i64) -> i64 { if a != 0 && b != 0 { return 1 } 0 }");
+        assert!(a.contains("b.eq")); // left false -> skip the right, result 0
+        assert!(a.contains("cset x0, ne"));
+    }
+
+    #[test]
+    fn signed_less_than_uses_lt() {
+        let a = asm("pub fn lt(a: i64, b: i64) -> i64 { if a < b { return 1 } 0 }");
+        assert!(a.contains("cset x0, lt"));
+    }
+
+    #[test]
+    fn marks_non_executable_stack_arm_style() {
+        let a = asm("pub fn z() -> i64 { 0 }");
+        assert!(a.contains(".note.GNU-stack,\"\",%progbits"));
+    }
+
+    #[test]
+    fn private_functions_are_hidden_public_are_not() {
+        let a = asm("fn helper() -> i64 { 1 }\npub fn p() -> i64 { 0 }");
+        assert!(a.contains(".hidden helper"));
+        assert!(!a.contains(".hidden p"));
+    }
+
+    #[test]
+    fn the_real_centro_priority_rule_compiles() {
+        // the actual email-priority rule from Centro de Negocios
+        let src = "\
+let CN_GREEN: i64 = 0\n\
+let CN_YELLOW: i64 = 1\n\
+let CN_RED: i64 = 2\n\
+let CN_DAY: i64 = 86400\n\
+pub fn cn_priority(handled: i64, from_lead: i64, urgent: i64, age_sec: i64) -> i64 {\n\
+    if handled != 0 { return CN_GREEN }\n\
+    if urgent != 0 { return CN_RED }\n\
+    if from_lead != 0 && age_sec < CN_DAY { return CN_RED }\n\
+    CN_YELLOW\n\
+}";
+        let a = asm(src);
+        assert!(a.contains(".globl cn_priority"));
+        assert!(a.contains("CN_DAY: .quad 86400"));
+        assert!(a.contains("adrp x0, CN_RED"));
+        assert!(a.contains("cset x0, lt")); // age_sec < CN_DAY, signed
+        assert!(a.contains("ret"));
+    }
+}

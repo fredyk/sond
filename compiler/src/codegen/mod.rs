@@ -2977,6 +2977,8 @@ fn emit_lock(&mut self, name: &str, body: &Block) {
     }
 }
 
+pub mod aarch64;
+pub use aarch64::emit_shared_aarch64_g;
 mod builtins;
 mod expr;
 pub mod pic16;
