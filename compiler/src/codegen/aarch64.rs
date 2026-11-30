@@ -46,6 +46,9 @@ struct A64 {
     global_names: HashSet<String>,
     global_data: Vec<(String, i64)>,
     fn_names: HashSet<String>,
+    /// Enclosing loops, innermost last: `(top label, end label)`. A `continue` branches to the
+    /// top (re-tests the condition), a `break` to the end.
+    loop_labels: Vec<(String, String)>,
 }
 
 impl A64 {
@@ -86,6 +89,9 @@ impl A64 {
                     }
                 }
                 Stmt::Expr(e) | Stmt::Return(Some(e)) => Self::collect_lets_in_expr(e, out),
+                // A loop body may declare its own `let`s (e.g. a counter); they need frame slots
+                // too, so recurse (this also reaches nested loops).
+                Stmt::For { body, .. } => Self::collect_lets(body, out),
                 _ => {}
             }
         }
@@ -193,6 +199,43 @@ impl A64 {
                 self.line(&format!("    b {}", self.ret_label.clone()));
             }
             Stmt::Expr(e) => self.expr(e),
+            // The unified `for`: `for <cond> { .. }` (while-style) or `for { .. }` (infinite, when
+            // `cond` is None). Shape: top label; evaluate the condition and skip to the end when it
+            // is false (none for an infinite loop); body; branch back to the top; end label. A
+            // desugared range-for arrives here as a conditional loop with its counter increment
+            // already woven into the body by the parser, so nothing extra is needed for it.
+            Stmt::For { cond, body, .. } => {
+                let start = self.fresh_label("for");
+                let end = self.fresh_label("endfor");
+                self.loop_labels.push((start.clone(), end.clone()));
+                self.line(&format!("{start}:"));
+                if let Some(c) = cond {
+                    self.expr(c);
+                    self.line(&format!("    cbz x0, {end}")); // condition == 0 -> exit
+                }
+                self.block(body);
+                self.line(&format!("    b {start}"));
+                self.line(&format!("{end}:"));
+                self.loop_labels.pop();
+            }
+            // `break` leaves the nearest enclosing loop; `continue` jumps to its top (which
+            // re-tests the condition — the range-for step was woven in before every `continue`).
+            Stmt::Break => {
+                let end = self
+                    .loop_labels
+                    .last()
+                    .map(|(_, e)| e.clone())
+                    .expect("aarch64 codegen: `break` outside a loop");
+                self.line(&format!("    b {end}"));
+            }
+            Stmt::Continue => {
+                let start = self
+                    .loop_labels
+                    .last()
+                    .map(|(s, _)| s.clone())
+                    .expect("aarch64 codegen: `continue` outside a loop");
+                self.line(&format!("    b {start}"));
+            }
             other => todo!("aarch64 codegen: statement {other:?}"),
         }
     }

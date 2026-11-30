@@ -3491,3 +3491,61 @@ fn f64_global_with_a_decimal_is_bit_exact() {
                if s == l && s != 0.3 { 42 } else { 0 } }";
     assert_eq!(compile_and_run(src), 42);
 }
+
+// ---- aarch64 backend: the unified `for` loop (conditional + infinite) and break/continue ----
+// The aarch64 core backend handled only the shape that desugaring happened to avoid; `for <cond>`,
+// `for {}`, `break` and `continue` hit `todo!()`. These assert the loop shape in the emitted
+// assembly — there is no aarch64 assembler or qemu on the host, so the compile+link+run is
+// verified in Roubaix. (`.Lendfor` does not contain the substring `.Lfor`, so the back-edge
+// assertion `b .Lfor` never matches an end-label branch.)
+
+#[test]
+fn aarch64_emits_a_conditional_for_loop() {
+    let funcs = Parser::new(tokenize(
+        "fn f() -> i64 { let mut i = 0\nlet mut s = 0\nfor i < 5 { s = s + i\ni = i + 1 }\ns }",
+    ))
+    .parse_program();
+    let asm = emit_shared_aarch64_g(&[], &funcs);
+    assert!(asm.contains(".Lfor"), "emits a loop-top label:\n{asm}");
+    assert!(asm.contains(".Lendfor"), "emits a loop-end label:\n{asm}");
+    assert!(asm.contains("cbz x0, .Lendfor"), "a false condition exits the loop:\n{asm}");
+    assert!(asm.contains("b .Lfor"), "a back-edge returns to the loop top:\n{asm}");
+}
+
+#[test]
+fn aarch64_emits_an_infinite_for_with_break() {
+    let funcs = Parser::new(tokenize(
+        "fn f() -> i64 { let mut i = 0\nfor { i = i + 1\nif i == 3 { break } }\ni }",
+    ))
+    .parse_program();
+    let asm = emit_shared_aarch64_g(&[], &funcs);
+    assert!(asm.contains(".Lfor"), "emits a loop-top label:\n{asm}");
+    assert!(asm.contains("b .Lendfor"), "break jumps to the loop end:\n{asm}");
+    assert!(asm.contains("b .Lfor"), "a back-edge returns to the loop top:\n{asm}");
+}
+
+#[test]
+fn aarch64_nested_for_loops_allocate_inner_locals() {
+    // The inner `let j` lives in a loop body: the frame must reserve a slot for it or the emitter
+    // panics on an unknown variable. Also exercises nested loops and an inner `break`.
+    let funcs = Parser::new(tokenize(
+        "fn f() -> i64 { let mut i = 0\nlet mut r = 0\nfor i < 3 { let mut j = 0\nfor j < 3 { if j == 1 { break }\nr = r + 1\nj = j + 1 }\ni = i + 1 }\nr }",
+    ))
+    .parse_program();
+    let asm = emit_shared_aarch64_g(&[], &funcs);
+    assert!(asm.matches(".Lfor").count() >= 4, "two loops, each a top label and a back-edge:\n{asm}");
+    assert!(asm.contains("b .Lendfor"), "the inner break targets a loop end:\n{asm}");
+}
+
+#[test]
+fn aarch64_continue_jumps_to_the_loop_top() {
+    // A desugared range-for weaves the counter increment in before every `continue`, so a
+    // `continue` only needs to branch to the loop top (which re-tests the condition).
+    let funcs = Parser::new(tokenize(
+        "fn f() -> i64 { let mut v = 0\nfor i in 0..10 { if i == 4 { continue }\nv = v + 1 }\nv }",
+    ))
+    .parse_program();
+    let asm = emit_shared_aarch64_g(&[], &funcs);
+    assert!(asm.contains(".Lfor"), "emits a loop-top label:\n{asm}");
+    assert!(asm.contains("b .Lfor"), "continue branches to the loop top:\n{asm}");
+}
