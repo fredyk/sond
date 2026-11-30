@@ -1308,6 +1308,14 @@ impl Codegen {
         let mut int_i = 0usize;
         let mut sse_i = 0usize;
         let mut stack_i = 0usize;
+        // Bytes pushed BEFORE `pushq %rbp`, which lift every incoming stack argument by that much:
+        // the `--shared` C-ABI boundary saves `%r15` and a padding slot (two 8-byte pushes) ahead of
+        // the frame, so a `pub` function entered from the host finds its 7th+ argument at
+        // 32(%rbp)/40(%rbp), not 16/24. Reading the old 16(%rbp) returned the saved %r15 and the
+        // return address as if they were arguments (a C caller of an 8-arg `pub fn` got garbage and
+        // faulted). A hidden callee has no such preamble, so its base stays 16. (Interrupt handlers
+        // push ISR_SAVED_REGS here too, but they are entered by hardware and take no stack args.)
+        let pre_rbp = if shared_boundary { 16 } else { 0 };
         for p in &func.params {
             let off = self.locals[&p.name];
             let is_f = is_float_type(&p.ty);
@@ -1318,7 +1326,7 @@ impl Codegen {
                 self.line(&format!("    movq {}, {off}(%rbp)", ARG_REGS[int_i]));
                 int_i += 1;
             } else {
-                let stack_off = 16 + stack_i * 8;
+                let stack_off = 16 + pre_rbp + stack_i * 8;
                 stack_i += 1;
                 if is_f {
                     self.line(&format!("    movsd {stack_off}(%rbp), %xmm0"));

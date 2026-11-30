@@ -223,6 +223,34 @@ fn a_shared_pub_function_seeds_the_arena_at_the_c_abi_boundary() {
 }
 
 #[test]
+fn a_shared_pub_function_reads_stack_args_past_the_arena_preamble() {
+    // The `--shared` C-ABI boundary pushes two 8-byte slots (the host's %r15 + padding) BEFORE
+    // `pushq %rbp`, so the incoming 7th/8th arguments sit at 32(%rbp)/40(%rbp), not 16/24. Reading
+    // the un-shifted 16(%rbp) handed the callee the saved %r15 and the return address as if they
+    // were arguments: a C caller of an 8-arg `pub fn` (e.g. net's cn_http_get_auth) got garbage
+    // pointers and faulted. This pins the offset to the post-preamble slots.
+    let mut p = Parser::new(tokenize(
+        "pub fn probe(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64) -> i64 { g + h }",
+    ));
+    let funcs = p.parse_program();
+    let globals = p.take_globals();
+    let structs = p.take_structs();
+    let asm = emit_shared_g(&globals, &structs, &funcs);
+    assert!(
+        asm.contains("movq 32(%rbp), %rax"),
+        "the 7th arg is read past the arena preamble, at 32(%rbp):\n{asm}"
+    );
+    assert!(
+        asm.contains("movq 40(%rbp), %rax"),
+        "the 8th arg is read at 40(%rbp):\n{asm}"
+    );
+    assert!(
+        !asm.contains("movq 16(%rbp), %rax"),
+        "it must NOT read an argument from 16(%rbp) (the saved %r15 slot):\n{asm}"
+    );
+}
+
+#[test]
 fn par_runs_every_peer_on_a_thread_and_joins_before_continuing() {
     // `par w(a,0) ~~ w(a,1) ~~ w(a,2)` spawns each peer on its own OS thread and joins ALL
     // of them before the next statement. Each peer writes 1 into a distinct slot of a shared
