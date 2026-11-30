@@ -12,7 +12,7 @@
 //! while the right is computed; params/locals live in the frame and are addressed from the frame
 //! pointer `x29`, so the operand spills never disturb them. Everything here is signed `i64`.
 
-use crate::ast::{BinOp, Block, Expr, Function, Global, Stmt, UnOp, Visibility};
+use crate::ast::{Arg, BinOp, Block, Expr, Function, Global, Stmt, UnOp, Visibility};
 use std::collections::{HashMap, HashSet};
 
 /// Emit a C-ABI shared object's worth of AArch64 assembly for the integer core.
@@ -32,6 +32,7 @@ pub fn emit_shared_aarch64_g(globals: &[Global], funcs: &[Function]) -> String {
         }
     }
     cg.emit_data();
+    cg.emit_rodata();
     cg.emit_gnu_stack_note();
     cg.out
 }
@@ -49,6 +50,9 @@ struct A64 {
     /// Enclosing loops, innermost last: `(top label, end label)`. A `continue` branches to the
     /// top (re-tests the condition), a `break` to the end.
     loop_labels: Vec<(String, String)>,
+    /// Interned string literals: `(rodata label, bytes)`. Equal contents share one label, so a
+    /// literal used twice is the same address.
+    strings: Vec<(String, String)>,
 }
 
 impl A64 {
@@ -272,6 +276,31 @@ impl A64 {
             Expr::If { cond, then_branch, else_branch } => {
                 self.if_else(cond, then_branch, else_branch.as_deref())
             }
+            // A string literal lowers to the address of its interned `.rodata` bytes (NUL-
+            // terminated by `.asciz`), which is what a `let x: string` binding holds.
+            Expr::Str(s) => {
+                let label = self.intern_string(s);
+                self.line(&format!("    adrp x0, {label}"));
+                self.line(&format!("    add x0, x0, #:lo12:{label}"));
+            }
+            Expr::Call(callee, args) => self.call(callee, args),
+            // `s.utf8`: a string's byte pointer. For a literal the inner expression is the rodata
+            // address; for a `let x: string` local the inner `Var` loads the slot, which already
+            // holds that address (the binding stored it). Either way, evaluating the inner yields
+            // the pointer. (The pure core binds each string once to a literal, so a local's slot is
+            // always a valid bytes pointer — no path-dependent code-point case to reject.)
+            Expr::Field(inner, field) if field == "utf8" => self.expr(inner),
+            // `base[index]`: an 8-byte word (the pure core has no typed views, so no element-width
+            // variant). address = base + index*8, then load.
+            Expr::Index(base, index) => {
+                self.expr(base);
+                self.line("    str x0, [sp, #-16]!"); // push base
+                self.expr(index);
+                self.line("    lsl x0, x0, #3"); // index * 8
+                self.line("    ldr x1, [sp], #16"); // base
+                self.line("    add x0, x1, x0");
+                self.line("    ldr x0, [x0]");
+            }
             other => todo!("aarch64 codegen for {other:?}"),
         }
     }
@@ -370,7 +399,103 @@ impl A64 {
         self.line(&format!("{end_l}:"));
     }
 
+    // ---- calls, builtins, strings -------------------------------------------------------
+
+    /// A call. User functions use the AAPCS64 integer convention; the raw-memory builtins lower
+    /// inline. The pure core is all-integer (no floats, no `extern`), so there is no SSE path and
+    /// no C-ABI variant here — every argument is an `i64` in x0..x7.
+    fn call(&mut self, callee: &Expr, args: &[Arg]) {
+        let Expr::Var(name) = callee else {
+            todo!("aarch64 codegen: call of {callee:?}");
+        };
+        if self.fn_names.contains(name) {
+            if args.len() > 8 {
+                todo!("aarch64 codegen: more than 8 call arguments");
+            }
+            // Evaluate each argument and stage it on the stack (16 bytes each keeps sp 16-aligned
+            // at the branch), so a later argument's evaluation — which may itself call and clobber
+            // x0..x7 — cannot corrupt one already placed. Then pop them into x0..x{n-1}.
+            for arg in args {
+                self.expr(&arg.value);
+                self.line("    str x0, [sp, #-16]!");
+            }
+            for i in (0..args.len()).rev() {
+                self.line(&format!("    ldr x{i}, [sp], #16"));
+            }
+            self.line(&format!("    bl {name}"));
+            return;
+        }
+        // Raw memory access: peek/poke a machine word or byte at a pointer held as an integer.
+        match name.as_str() {
+            "peek64" => {
+                assert_eq!(args.len(), 1, "peek64 expects (ptr)");
+                self.expr(&args[0].value);
+                self.line("    ldr x0, [x0]");
+            }
+            "peek8" => {
+                assert_eq!(args.len(), 1, "peek8 expects (ptr)");
+                self.expr(&args[0].value);
+                self.line("    ldrb w0, [x0]"); // zero-extends into x0
+            }
+            "poke64" => {
+                assert_eq!(args.len(), 2, "poke64 expects (ptr, val)");
+                self.expr(&args[0].value);
+                self.line("    str x0, [sp, #-16]!"); // push ptr
+                self.expr(&args[1].value); // val -> x0
+                self.line("    ldr x1, [sp], #16"); // ptr -> x1
+                self.line("    str x0, [x1]");
+                self.line("    mov x0, #0"); // the poke yields unit
+            }
+            "poke8" => {
+                assert_eq!(args.len(), 2, "poke8 expects (ptr, val)");
+                self.expr(&args[0].value);
+                self.line("    str x0, [sp, #-16]!"); // push ptr
+                self.expr(&args[1].value); // val -> x0
+                self.line("    ldr x1, [sp], #16"); // ptr -> x1
+                self.line("    strb w0, [x1]");
+                self.line("    mov x0, #0"); // the poke yields unit
+            }
+            other => todo!("aarch64 codegen: call/builtin `{other}`"),
+        }
+    }
+
+    /// Interns a string literal, returning its `.rodata` label; equal contents share one label.
+    fn intern_string(&mut self, s: &str) -> String {
+        if let Some((label, _)) = self.strings.iter().find(|(_, t)| t == s) {
+            return label.clone();
+        }
+        let label = format!(".Lstr{}", self.strings.len());
+        self.strings.push((label.clone(), s.to_string()));
+        label
+    }
+
     // ---- data / section notes -----------------------------------------------------------
+
+    /// Interned string literals as NUL-terminated read-only bytes. Every control byte is escaped
+    /// (octal for the rest) so the assembler never sees a raw control character inside the quotes.
+    fn emit_rodata(&mut self) {
+        if self.strings.is_empty() {
+            return;
+        }
+        let strings = std::mem::take(&mut self.strings);
+        self.line(".section .rodata");
+        self.line(".p2align 3");
+        for (label, bytes) in &strings {
+            let escaped: String = bytes
+                .chars()
+                .map(|c| match c {
+                    '"' => "\\\"".to_string(),
+                    '\\' => "\\\\".to_string(),
+                    '\n' => "\\n".to_string(),
+                    '\t' => "\\t".to_string(),
+                    c if (c as u32) < 0x20 || c as u32 == 0x7F => format!("\\{:03o}", c as u32),
+                    other => other.to_string(),
+                })
+                .collect();
+            self.line(&format!("{label}:"));
+            self.line(&format!("    .asciz \"{escaped}\""));
+        }
+    }
 
     fn emit_data(&mut self) {
         if self.global_data.is_empty() {
@@ -479,5 +604,42 @@ pub fn cn_priority(handled: i64, from_lead: i64, urgent: i64, age_sec: i64) -> i
         assert!(a.contains("adrp x0, CN_RED"));
         assert!(a.contains("cset x0, lt")); // age_sec < CN_DAY, signed
         assert!(a.contains("ret"));
+    }
+
+    #[test]
+    fn calls_a_function_with_the_aapcs64_integer_convention() {
+        let a = asm("fn add3(a: i64, b: i64, c: i64) -> i64 { a + b + c }\npub fn f(x: i64) -> i64 { add3(x, 2, 3) }");
+        assert!(a.contains("bl add3"), "branches to the callee:\n{a}");
+        // Three integer args: x0, x1, x2 are loaded before the call.
+        assert!(a.contains("ldr x0,") && a.contains("ldr x1,") && a.contains("ldr x2,"), "stages args into x0..x2:\n{a}");
+    }
+
+    #[test]
+    fn lowers_peek8_poke8_and_poke64_builtins() {
+        // The exact shape net.snd uses: a byte copy and a word store through raw pointers.
+        let a = asm("pub fn rw(cstr: i64, out: i64) -> i64 { poke8(out, peek8(cstr))\npoke64(out, 0)\npeek8(cstr) }");
+        assert!(a.contains("ldrb w0,"), "peek8 is a zero-extended byte load:\n{a}");
+        assert!(a.contains("strb w0,"), "poke8 is a byte store:\n{a}");
+        assert!(a.contains("str x0,") || a.contains("str x1,"), "poke64 is a word store:\n{a}");
+    }
+
+    #[test]
+    fn interns_a_string_literal_in_rodata() {
+        // As net.snd writes it: `let a: string = "GET "`, the local holds the address of the bytes.
+        let a = asm("pub fn s() -> i64 { let a: string = \"GET \"\n0 }");
+        assert!(a.contains(".section .rodata"), "strings go to rodata:\n{a}");
+        assert!(a.contains(".asciz \"GET \""), "the literal's bytes are emitted:\n{a}");
+        assert!(a.contains("adrp x0, .Lstr"), "the address is formed with adrp:\n{a}");
+    }
+
+    #[test]
+    fn dot_utf8_yields_a_strings_byte_pointer() {
+        // net.snd's shape: bind a literal, then use `a.utf8` as the bytes pointer. The frontend
+        // constant-folds the binding, so `a.utf8` arrives as `Field(Str, "utf8")` and lowers to the
+        // rodata address directly (adrp/add), not a slot load.
+        let a = asm("pub fn p() -> i64 { let a: string = \"GET \"\na.utf8 }");
+        assert!(a.contains(".asciz \"GET \""), "the literal's bytes are emitted:\n{a}");
+        assert!(a.contains("adrp x0, .Lstr"), ".utf8 yields the rodata address:\n{a}");
+        assert!(a.contains("add x0, x0, #:lo12:.Lstr"), "address completed with the low bits:\n{a}");
     }
 }
