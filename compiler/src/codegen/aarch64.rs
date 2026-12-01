@@ -52,8 +52,12 @@ struct A64 {
     /// Word-array table globals `let NAME[N] = [..]` (the crypto constants): `(name, words, N)`,
     /// emitted as a `.data` table padded to N words.
     global_array_data: Vec<(String, Vec<i64>, usize)>,
-    /// Globals whose NAME is an ADDRESS, not a value (the array tables): a `Var` must form the
-    /// address (adrp/add) rather than dereference it.
+    /// Uninitialized buffer globals `let mut NAME[N]` (scratch space like dns_pkt / resolv_buf):
+    /// `(name, byte_len)`, reserved zero-filled in `.bss` rather than materialized as N stored
+    /// words. The name is an address (in `global_addr_names`).
+    global_bss: Vec<(String, i64)>,
+    /// Globals whose NAME is an ADDRESS, not a value (the array tables and bss buffers): a `Var`
+    /// must form the address (adrp/add) rather than dereference it.
     global_addr_names: HashSet<String>,
     fn_names: HashSet<String>,
     /// Enclosing loops, innermost last: `(top label, end label)`. A `continue` branches to the
@@ -93,23 +97,28 @@ impl A64 {
             // table of N words; NAME resolves to the base address so `NAME[i]` indexes it. Elements
             // are constant integers (hex literals in the crypto tables).
             if let Some(n) = g.array_len {
-                let words: Vec<i64> = match &g.init {
-                    Expr::List(items) => items
-                        .iter()
-                        .map(|e| {
-                            super::const_eval_i64(e).unwrap_or_else(|| {
-                                todo!(
-                                    "aarch64 codegen: array global `{}` needs constant integer elements",
-                                    g.name
-                                )
-                            })
-                        })
-                        .take(n as usize)
-                        .collect(),
-                    other => todo!("aarch64 codegen: array global `{}` init {other:?}", g.name),
-                };
                 self.global_addr_names.insert(g.name.clone());
-                self.global_array_data.push((g.name.clone(), words, n as usize));
+                match &g.init {
+                    // `let NAME[N] = [c0, c1, ..]`: a constant `.data` table of N words.
+                    Expr::List(items) => {
+                        let words: Vec<i64> = items
+                            .iter()
+                            .map(|e| {
+                                super::const_eval_i64(e).unwrap_or_else(|| {
+                                    todo!(
+                                        "aarch64 codegen: array global `{}` needs constant integer elements",
+                                        g.name
+                                    )
+                                })
+                            })
+                            .take(n as usize)
+                            .collect();
+                        self.global_array_data.push((g.name.clone(), words, n as usize));
+                    }
+                    // `let mut NAME[N]` with no initializer: a scratch buffer. Reserve N words
+                    // (N*8 bytes) in `.bss` instead of storing N zero words in the binary.
+                    _ => self.global_bss.push((g.name.clone(), n * 8)),
+                }
                 continue;
             }
             // Fold a scalar initializer to its i64, exactly as the x86-64 backend does. This covers
@@ -576,32 +585,37 @@ impl A64 {
     }
 
     fn emit_data(&mut self) {
-        if self.global_data.is_empty()
-            && self.global_str_data.is_empty()
-            && self.global_array_data.is_empty()
-        {
-            return;
-        }
-        self.line(".data");
-        self.line(".p2align 3");
         let data = std::mem::take(&mut self.global_data);
-        for (name, value) in data {
-            self.line(&format!("{name}: .quad {value}"));
-        }
-        // String globals: the word is the address of the interned rodata bytes.
         let strs = std::mem::take(&mut self.global_str_data);
-        for (name, label) in strs {
-            self.line(&format!("{name}: .quad {label}"));
-        }
-        // Array tables: N words, padded with zeros past the listed elements (zeros are reserved, not
-        // meaningful) so `NAME[i]` is in bounds for every i < N.
         let arrays = std::mem::take(&mut self.global_array_data);
-        for (name, words, n) in arrays {
-            let mut cells: Vec<String> = words.iter().map(|w| w.to_string()).collect();
-            while cells.len() < n {
-                cells.push("0".to_string());
+        let bss = std::mem::take(&mut self.global_bss);
+        if !data.is_empty() || !strs.is_empty() || !arrays.is_empty() {
+            self.line(".data");
+            self.line(".p2align 3");
+            for (name, value) in data {
+                self.line(&format!("{name}: .quad {value}"));
             }
-            self.line(&format!("{name}: .quad {}", cells.join(", ")));
+            // String globals: the word is the address of the interned rodata bytes.
+            for (name, label) in strs {
+                self.line(&format!("{name}: .quad {label}"));
+            }
+            // Array tables: N words, padded with zeros past the listed elements (zeros are
+            // reserved, not meaningful) so `NAME[i]` is in bounds for every i < N.
+            for (name, words, n) in arrays {
+                let mut cells: Vec<String> = words.iter().map(|w| w.to_string()).collect();
+                while cells.len() < n {
+                    cells.push("0".to_string());
+                }
+                self.line(&format!("{name}: .quad {}", cells.join(", ")));
+            }
+        }
+        // Uninitialized scratch buffers: zero-filled reservations, not stored words.
+        if !bss.is_empty() {
+            self.line(".bss");
+            self.line(".p2align 3");
+            for (name, bytes) in bss {
+                self.line(&format!("{name}: .skip {bytes}"));
+            }
         }
     }
 
