@@ -505,6 +505,34 @@ impl A64 {
                 self.line("    strb w0, [x1]");
                 self.line("    mov x0, #0"); // the poke yields unit
             }
+            // syscall(num, a1..a6) -> i64: a raw Linux syscall. aarch64 ABI: number in x8, args in
+            // x0..x5, trap `svc #0`, result in x0. The kernel numbers are the aarch64 Linux ABI,
+            // which is also what Android (a Linux kernel) uses, so this is correct on-device too.
+            "syscall" => {
+                let n = args.len();
+                assert!((1..=7).contains(&n), "syscall expects 1 to 7 arguments, got {n}");
+                // Stage every argument on the stack first (16 bytes each keeps sp 16-aligned), so
+                // evaluating a later argument — which may itself call and clobber x0.. — cannot
+                // corrupt one already placed. Pad the missing trailing args with 0.
+                for arg in args {
+                    self.expr(&arg.value);
+                    self.line("    str x0, [sp, #-16]!");
+                }
+                for _ in n..7 {
+                    self.line("    mov x0, #0");
+                    self.line("    str x0, [sp, #-16]!");
+                }
+                // Top of stack is a6 (last pushed), deepest is the number (first pushed). Pop into
+                // a6->x5 .. a1->x0, then the number into x8.
+                self.line("    ldr x5, [sp], #16"); // a6
+                self.line("    ldr x4, [sp], #16"); // a5
+                self.line("    ldr x3, [sp], #16"); // a4
+                self.line("    ldr x2, [sp], #16"); // a3
+                self.line("    ldr x1, [sp], #16"); // a2
+                self.line("    ldr x0, [sp], #16"); // a1
+                self.line("    ldr x8, [sp], #16"); // the syscall number
+                self.line("    svc #0");
+            }
             other => todo!("aarch64 codegen: call/builtin `{other}`"),
         }
     }
