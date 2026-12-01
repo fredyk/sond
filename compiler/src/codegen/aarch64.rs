@@ -663,4 +663,23 @@ pub fn cn_priority(handled: i64, from_lead: i64, urgent: i64, age_sec: i64) -> i
         assert!(a.contains("SHIFT: .quad 3600"), "`1 * 60 * 60` folds to 3600:\n{a}");
         assert!(a.contains("NEG: .quad -7"), "`-7` folds to -7:\n{a}");
     }
+
+    #[test]
+    fn string_and_word_array_globals_reach_rodata_and_data() {
+        // dns.snd/tz.snd declare string globals (`let RESOLV_CONF_PATH: string = "..."`); the TLS
+        // crypto declares word-array constant tables (`let K[n] = [..]`). Both must compile to
+        // aarch64: a string global is a pointer to its rodata bytes; an array global is a .data
+        // table whose NAME resolves to the base ADDRESS so `NAME[i]` indexes it.
+        let a = asm(
+            "let PATH: string = \"/etc/resolv.conf\"\nlet T[3] = [10, 20, 30]\n\
+             pub fn p() -> i64 { PATH.utf8 }\npub fn t() -> i64 { T[1] }",
+        );
+        assert!(a.contains(".asciz \"/etc/resolv.conf\""), "string bytes in rodata:\n{a}");
+        assert!(a.contains("PATH: .quad .Lstr"), "the string global is a pointer to them:\n{a}");
+        assert!(a.contains("T: .quad 10, 20, 30"), "the array is a word table in .data:\n{a}");
+        assert!(
+            a.contains("adrp x0, T") && a.contains("add x0, x0, #:lo12:T"),
+            "the array name resolves to its base address (not a load):\n{a}"
+        );
+    }
 }
