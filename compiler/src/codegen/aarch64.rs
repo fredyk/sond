@@ -91,6 +91,29 @@ impl A64 {
     /// Record module-level scalar `i64` constants (`let CN_X: i64 = N`). The pure core uses only
     /// integer-literal initializers; anything else is not supported yet.
     fn collect_globals(&mut self, globals: &[Global]) {
+        // Pre-resolve constant scalar globals (fixpoint) so a later initializer can read an earlier
+        // one regardless of source order — in particular the compiler-seeded `__target_*__` marker,
+        // which lets `let SYS_socket = if __target_aarch64__ == 1 { 198 } else { 41 }` fold to the
+        // aarch64 syscall number. Mirrors the x86-64 backend's `set_globals`.
+        let mut env: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
+        loop {
+            let mut progress = false;
+            for g in globals {
+                if env.contains_key(&g.name)
+                    || matches!(g.init, Expr::Str(_))
+                    || g.array_len.is_some()
+                {
+                    continue;
+                }
+                if let Some(v) = super::const_eval_i64_env(&g.init, &env) {
+                    env.insert(g.name.clone(), v);
+                    progress = true;
+                }
+            }
+            if !progress {
+                break;
+            }
+        }
         for g in globals {
             self.global_names.insert(g.name.clone());
             // A string-literal global holds the ADDRESS of its interned .rodata bytes. The parser
@@ -112,7 +135,7 @@ impl A64 {
                         let words: Vec<i64> = items
                             .iter()
                             .map(|e| {
-                                super::const_eval_i64(e).unwrap_or_else(|| {
+                                super::const_eval_i64_env(e, &env).unwrap_or_else(|| {
                                     todo!(
                                         "aarch64 codegen: array global `{}` needs constant integer elements",
                                         g.name
@@ -132,7 +155,7 @@ impl A64 {
             // Fold a scalar initializer to its i64, exactly as the x86-64 backend does. This covers
             // plain literals AND constant integer expressions like `let HCLI_ERR_DNS = 0 - 1` (a
             // `Binary(Sub, 0, 1)`), which the networking stdlib uses for its error codes.
-            match super::const_eval_i64(&g.init) {
+            match super::const_eval_i64_env(&g.init, &env) {
                 Some(word) => self.global_data.push((g.name.clone(), word)),
                 None => todo!(
                     "aarch64 codegen: non-integer global `{}` = {:?}",
@@ -906,6 +929,19 @@ pub fn cn_priority(handled: i64, from_lead: i64, urgent: i64, age_sec: i64) -> i
             a.contains("ldr x0,") && a.contains("ldr x1,") && a.contains("ldr x2,"),
             "the first three arguments land in x0..x2:\n{a}"
         );
+    }
+
+    #[test]
+    fn a_global_may_select_its_value_from_an_earlier_constant_global() {
+        // The seam for syscall numbers: a marker constant plus an `if` selector folds to one branch
+        // at compile time, so syscall-nums.snd can read `__target_aarch64__` and emit 198, not 41.
+        let a = asm(
+            "let MARK = 1\n\
+             let SYS = if MARK == 1 { 198 } else { 41 }\n\
+             pub fn f() -> i64 { SYS }",
+        );
+        assert!(a.contains("SYS: .quad 198"), "SYS folds to the taken branch:\n{a}");
+        assert!(!a.contains(".quad 41"), "the untaken branch is not emitted:\n{a}");
     }
 
     #[test]

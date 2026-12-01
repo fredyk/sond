@@ -1501,6 +1501,31 @@ impl Codegen {
     /// records its `.data` label. A non-constant initializer is an error.
     fn set_globals(&mut self, globals: &[Global]) {
         self.mut_globals = crate::check::mutable_globals(globals);
+        // Pre-resolve constant scalar globals so a later initializer can read an earlier one —
+        // in particular the compiler-seeded `__target_*__` marker — regardless of source order.
+        // A global whose initializer const-folds (given what is known so far) is a compile-time
+        // constant; iterate to a fixpoint so a constant depending on another resolves once its
+        // dependency is known.
+        let mut env: HashMap<String, i64> = HashMap::new();
+        loop {
+            let mut progress = false;
+            for g in globals {
+                if env.contains_key(&g.name) || matches!(g.init, Expr::Str(_)) || g.array_len.is_some()
+                {
+                    continue;
+                }
+                if let Some(Type::View(_, _)) = &g.ty {
+                    continue;
+                }
+                if let Some(v) = const_eval_i64_env(&g.init, &env) {
+                    env.insert(g.name.clone(), v);
+                    progress = true;
+                }
+            }
+            if !progress {
+                break;
+            }
+        }
         for g in globals {
             if self.global_names.contains(&g.name) {
                 panic!("global `{}` is declared more than once", g.name);
@@ -1565,7 +1590,7 @@ impl Codegen {
                         .map(|e| match e {
                             // A string literal contributes the address of its interned bytes.
                             Expr::Str(text) => GlobalWord::Label(self.intern_string(text)),
-                            _ => GlobalWord::Num(self.const_eval(e).unwrap_or_else(|| {
+                            _ => GlobalWord::Num(const_eval_i64_env(e, &env).unwrap_or_else(|| {
                                 panic!("global array `{}` needs constant elements", g.name)
                             })),
                         })
@@ -1594,7 +1619,7 @@ impl Codegen {
                 self.global_data.push((g.name.clone(), bits as i64));
                 continue;
             }
-            let value = self.const_eval(&g.init).unwrap_or_else(|| {
+            let value = const_eval_i64_env(&g.init, &env).unwrap_or_else(|| {
                 panic!(
                     "global `{}` initializer must be a constant: initialize it to 0 \
                      and assign the computed value inside a function (e.g. in efi_main)",
@@ -3005,11 +3030,21 @@ fn assigned_vars_in_expr(e: &Expr, out: &mut HashSet<String>) {
 /// initializer like `let HCLI_ERR_DNS = 0 - 1` identically. Arithmetic wraps on overflow, matching
 /// Sond's run-time `i64` semantics; division/modulo by zero is treated as non-constant (`None`).
 pub(crate) fn const_eval_i64(e: &Expr) -> Option<i64> {
+    const_eval_i64_env(e, &HashMap::new())
+}
+
+/// Const-fold an expression to an i64, resolving bare identifiers from `env` (constant globals
+/// evaluated earlier). This is what lets a global initializer read an earlier constant global —
+/// in particular the compiler-seeded target constant — so `let SYS_socket = if __target_aarch64__
+/// == 1 { 198 } else { 41 }` folds to the right syscall number per target at compile time. With an
+/// empty env it is exactly the old literal folder, so no existing constant changes meaning.
+pub(crate) fn const_eval_i64_env(e: &Expr, env: &HashMap<String, i64>) -> Option<i64> {
     match e {
         Expr::Int(n) => Some(*n),
         Expr::Bool(b) => Some(*b as i64),
+        Expr::Var(name) => env.get(name).copied(),
         Expr::Unary(op, inner) => {
-            let v = const_eval_i64(inner)?;
+            let v = const_eval_i64_env(inner, env)?;
             Some(match op {
                 UnOp::Neg => v.wrapping_neg(),
                 UnOp::BitNot => !v,
@@ -3017,8 +3052,8 @@ pub(crate) fn const_eval_i64(e: &Expr) -> Option<i64> {
             })
         }
         Expr::Binary(op, l, r) => {
-            let a = const_eval_i64(l)?;
-            let b = const_eval_i64(r)?;
+            let a = const_eval_i64_env(l, env)?;
+            let b = const_eval_i64_env(r, env)?;
             Some(match op {
                 BinOp::Add => a.wrapping_add(b),
                 BinOp::Sub => a.wrapping_sub(b),
@@ -3031,8 +3066,27 @@ pub(crate) fn const_eval_i64(e: &Expr) -> Option<i64> {
                 BinOp::Shl => a.wrapping_shl(b as u32),
                 BinOp::Shr => a.wrapping_shr(b as u32),
                 BinOp::LShr => (a as u64).wrapping_shr(b as u32) as i64,
+                BinOp::Eq => (a == b) as i64,
+                BinOp::Ne => (a != b) as i64,
+                BinOp::Lt => (a < b) as i64,
+                BinOp::Gt => (a > b) as i64,
+                BinOp::Le => (a <= b) as i64,
+                BinOp::Ge => (a >= b) as i64,
+                BinOp::And => ((a != 0) && (b != 0)) as i64,
+                BinOp::Or => ((a != 0) || (b != 0)) as i64,
                 _ => return None,
             })
+        }
+        // A const `if`: fold the condition, then const-fold the taken branch's tail. Only a pure
+        // `{ tail }` branch (no statements) is a constant, which is all a target selector needs.
+        Expr::If { cond, then_branch, else_branch } => {
+            let c = const_eval_i64_env(cond, env)?;
+            let branch = if c != 0 { Some(then_branch.as_ref()) } else { else_branch.as_deref() };
+            let block = branch?;
+            if !block.stmts.is_empty() {
+                return None;
+            }
+            const_eval_i64_env(block.tail.as_ref()?, env)
         }
         _ => None,
     }
