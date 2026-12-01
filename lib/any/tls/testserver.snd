@@ -74,6 +74,16 @@ fn tlssrv_der_int(dst: i64, val: i64) -> i64 {
     for i < clen { poke8(dst + o, peek8(val + start + i)); o = o + 1; i = i + 1 }
     o
 }
+// Spoils the CertificateVerify at flight[cvstart..fl) as `mode` says; returns the new flight length.
+fn tlssrv_spoil_cv(flight: i64, cvstart: i64, fl: i64, mode: i64) -> i64 {
+    let body = flight + cvstart + 4
+    if mode == TLSSRV_CV_OMIT { return cvstart }
+    if mode == TLSSRV_CV_FLIP { poke8(flight + fl - 1, peek8(flight + fl - 1) ^ 1) }
+    if mode == TLSSRV_CV_SCHEME { hs_put_u16(body, 0x0503) }
+    if mode == TLSSRV_CV_PKCS1 { hs_put_u16(body, 0x0401) }
+    if mode == TLSSRV_CV_LENGTH { hs_put_u16(body + 2, fl - cvstart - 9) }
+    fl
+}
 fn tlssrv_build_sh(random: i64, spub: i64, dst: i64) -> i64 {
     poke8(dst, 2)
     let body = dst + 4
@@ -192,11 +202,7 @@ fn tlssrv_serve_http(afd: i64, certlen: i64, resp: i64, resplen: i64, split: i64
     hs_put_u16(tlssrv_flight + fl, derlen); fl = fl + 2
     fl = tlssrv_app(tlssrv_flight, fl, der, derlen)
     tlssrv_u24(tlssrv_flight + cvstart + 1, fl - cvbody)
-    if tlssrv_cv_mode == TLSSRV_CV_OMIT { fl = cvstart }
-    if tlssrv_cv_mode == TLSSRV_CV_FLIP { poke8(tlssrv_flight + fl - 1, peek8(tlssrv_flight + fl - 1) ^ 1) }
-    if tlssrv_cv_mode == TLSSRV_CV_SCHEME { hs_put_u16(tlssrv_flight + cvbody, 0x0503) }
-    if tlssrv_cv_mode == TLSSRV_CV_PKCS1 { hs_put_u16(tlssrv_flight + cvbody, 0x0401) }
-    if tlssrv_cv_mode == TLSSRV_CV_LENGTH { hs_put_u16(tlssrv_flight + cvbody + 2, derlen - 1) }
+    fl = tlssrv_spoil_cv(tlssrv_flight, cvstart, fl, tlssrv_cv_mode)
     // server Finished: HMAC(finished_key, transcript-through-CertVerify)
     z = 0
     for z < fl { poke8(tlssrv_tr + trlen + z, peek8(tlssrv_flight + z)); z = z + 1 }
