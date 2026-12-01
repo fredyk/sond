@@ -159,3 +159,23 @@ test "tls record: a record full to 2^14 bytes of content opens" {
     for i < 16384 { if peek8(r_full_back + i) != peek8(r_full + i) { differ = differ + 1 }  i = i + 1 }
     assert_eq(differ, 0)
 }
+
+test "tls record: one byte more than a full record is refused both ways" {
+    let mut i = 0
+    for i < 32 { poke8(r_key + i, 0x80 + i); i = i + 1 }
+    i = 0
+    for i < 12 { poke8(r_iv + i, 0x40 + i); i = i + 1 }
+    assert_eq(tls_seal(r_key, r_iv, 3, 23, r_full, 16385, r_full_record), 0 - 1)
+    // Sealed whole and authentic, 2^14 + 2 inside: too long all the same.
+    i = 0
+    for i < 16386 { poke8(r_full_back + i, 23); i = i + 1 }
+    let elen = 16386 + 16
+    poke8(r_full_record, 23)
+    poke8(r_full_record + 1, 3)
+    poke8(r_full_record + 2, 3)
+    poke8(r_full_record + 3, elen >> 8)
+    poke8(r_full_record + 4, elen & 255)
+    tls_nonce(r_iv, 3, r_nonce)
+    aead_seal(r_key, r_nonce, r_full_record, 5, r_full_back, 16386, r_full_record + 5, r_full_record + 5 + 16386)
+    assert_eq(tls_open(r_key, r_iv, 3, r_full_record, 5 + elen, r_plain), 0 - 1)
+}
