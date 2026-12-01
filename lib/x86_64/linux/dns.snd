@@ -39,6 +39,18 @@ let DNS_ETIMEOUT  = 0 - 1006   // nobody answered before the deadline
 // a test that wants to observe the timeout can shorten it.
 let mut dns_timeout_secs = 5
 
+// A resolver injected by the host shell, as a packed IPv4 in host byte order (the same order
+// dns_parse_ipv4 produces: (a<<24)|(b<<16)|(c<<8)|d). 0 means "none". On Android the app cannot
+// read /etc/resolv.conf or the resolver system properties, so the shell reads the active DNS from
+// ConnectivityManager and sets it here; it takes priority over resolv.conf. When it is 0, normal
+// resolution applies (resolv.conf, then the Android 1.1.1.1 reserve).
+let mut dns_injected_server = 0
+
+// Set (or, with 0, clear) the injected resolver. The host shell calls this before the first query.
+fn dns_set_server(ip: i64) {
+    dns_injected_server = ip
+}
+
 let RESOLV_CONF_PATH: string = "/etc/resolv.conf"
 let NAMESERVER_KEY: string = "nameserver"
 
@@ -271,11 +283,16 @@ fn dns_resolve(host: i64) -> i64 {
 // asking the machine it runs on a question, and would pass or fail for reasons that have
 // nothing to do with this code.
 fn dns_resolve_from(path: i64, host: i64) -> i64 {
-    let mut server = resolv_nameserver(path)
+    // A resolver injected by the host shell (Android: read from ConnectivityManager) wins over
+    // /etc/resolv.conf; this is how Android resolves names, since the app cannot read the file.
+    let mut server = dns_injected_server
+    if server <= 0 {
+        server = resolv_nameserver(path)
+    }
     if server < 0 {
-        // Android has no /etc/resolv.conf, and a sandboxed app cannot read the system resolver
-        // addresses, so fall back to a public resolver (1.1.1.1). On every other target a missing
-        // nameserver stays an error -- the fallback must not mask a real misconfiguration there.
+        // No injected resolver and no resolv.conf. On Android fall back to a public resolver
+        // (1.1.1.1) so a name still resolves; on every other target a missing nameserver stays an
+        // error -- the fallback must not mask a real misconfiguration there.
         if __target_android__ == 1 {
             server = dns_parse_ipv4("1.1.1.1".utf8)
         } else {
