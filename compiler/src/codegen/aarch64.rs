@@ -785,4 +785,22 @@ pub fn cn_priority(handled: i64, from_lead: i64, urgent: i64, age_sec: i64) -> i
             "the first three arguments land in x0..x2:\n{a}"
         );
     }
+
+    #[test]
+    fn uninitialized_word_buffer_globals_reach_bss_as_their_address() {
+        // `let mut resolv_buf[512]` — a scratch buffer with no initializer (dns_pkt, resolv_buf,
+        // hcli_ts in the net stack) — is a .bss reservation of N words (N*8 bytes). The name
+        // resolves to its base ADDRESS (so `read_file(.., buf, ..)` and `buf[i]` see the buffer),
+        // not a loaded word.
+        let a = asm("let mut buf[4]\npub fn f() -> i64 { buf[3] }");
+        assert!(a.contains(".bss"), "the buffer lands in .bss:\n{a}");
+        assert!(
+            a.contains("buf:") && a.contains(".skip 32"),
+            "32 bytes (4 words) are reserved:\n{a}"
+        );
+        assert!(
+            a.contains("adrp x0, buf") && a.contains("add x0, x0, #:lo12:buf"),
+            "the name is the base address, not a load:\n{a}"
+        );
+    }
 }
