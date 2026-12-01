@@ -182,9 +182,6 @@ impl A64 {
 
         // Frame layout: parameters first (slot i at x29-8*(i+1)), then `let` locals.
         let nparams = func.params.len();
-        if nparams > 8 {
-            todo!("aarch64 codegen: more than 8 integer parameters");
-        }
         for (i, p) in func.params.iter().enumerate() {
             self.locals.insert(p.name.clone(), -8 * (i as i32 + 1));
         }
@@ -221,10 +218,19 @@ impl A64 {
             self.line("    adrp x28, sond_arena_tcb"); // seed the arena pointer
             self.line("    add x28, x28, #:lo12:sond_arena_tcb");
         }
-        // Spill incoming integer args (x0..x7) into their parameter slots.
+        // Spill incoming integer args into their parameter slots. The first 8 arrive in x0..x7; a
+        // 9th+ (tls_connect takes 9) is passed on the caller's stack, just above this frame's saved
+        // record — and above the boundary's saved x28, so shift by `pre` when one was pushed.
+        let pre = if boundary { 16 } else { 0 };
         for i in 0..nparams {
             let off = -8 * (i as i32 + 1);
-            self.line(&format!("    stur x{i}, [x29, #{off}]"));
+            if i < 8 {
+                self.line(&format!("    stur x{i}, [x29, #{off}]"));
+            } else {
+                let src = 16 + pre + (i as i32 - 8) * 8;
+                self.line(&format!("    ldur x9, [x29, #{src}]"));
+                self.line(&format!("    stur x9, [x29, #{off}]"));
+            }
         }
 
         self.block(&func.body); // leaves the function's value in x0
@@ -515,20 +521,43 @@ impl A64 {
             todo!("aarch64 codegen: call of {callee:?}");
         };
         if self.fn_names.contains(name) {
-            if args.len() > 8 {
-                todo!("aarch64 codegen: more than 8 call arguments");
-            }
+            let n = args.len();
             // Evaluate each argument and stage it on the stack (16 bytes each keeps sp 16-aligned
             // at the branch), so a later argument's evaluation — which may itself call and clobber
-            // x0..x7 — cannot corrupt one already placed. Then pop them into x0..x{n-1}.
+            // x0..x7 — cannot corrupt one already placed.
+            if n <= 8 {
+                for arg in args {
+                    self.expr(&arg.value);
+                    self.line("    str x0, [sp, #-16]!");
+                }
+                for i in (0..n).rev() {
+                    self.line(&format!("    ldr x{i}, [sp], #16"));
+                }
+                self.line(&format!("    bl {name}"));
+                return;
+            }
+            // More than 8 arguments (tls_connect takes 9): the first 8 go in x0..x7, the rest on the
+            // stack in order (AAPCS64). Stage every argument, reserve a 16-aligned outgoing block,
+            // copy the stack arguments into it, load x0..x7, call, then tear both areas down.
             for arg in args {
                 self.expr(&arg.value);
                 self.line("    str x0, [sp, #-16]!");
             }
-            for i in (0..args.len()).rev() {
-                self.line(&format!("    ldr x{i}, [sp], #16"));
+            let nstack = n - 8;
+            let block = ((nstack * 8) + 15) / 16 * 16; // 16-aligned outgoing stack-arg block
+            self.line(&format!("    sub sp, sp, #{block}"));
+            // After the sub, the staging slot for argument i is at [sp + block + (n-1-i)*16].
+            for j in 0..nstack {
+                let src = block + (n - 1 - (8 + j)) * 16;
+                self.line(&format!("    ldr x9, [sp, #{src}]"));
+                self.line(&format!("    str x9, [sp, #{}]", j * 8));
+            }
+            for i in 0..8 {
+                let src = block + (n - 1 - i) * 16;
+                self.line(&format!("    ldr x{i}, [sp, #{src}]"));
             }
             self.line(&format!("    bl {name}"));
+            self.line(&format!("    add sp, sp, #{}", block + n * 16));
             return;
         }
         // Raw memory access: peek/poke a machine word or byte at a pointer held as an integer.
@@ -876,6 +905,26 @@ pub fn cn_priority(handled: i64, from_lead: i64, urgent: i64, age_sec: i64) -> i
         assert!(
             a.contains("ldr x0,") && a.contains("ldr x1,") && a.contains("ldr x2,"),
             "the first three arguments land in x0..x2:\n{a}"
+        );
+    }
+
+    #[test]
+    fn more_than_eight_parameters_use_the_stack_both_sides() {
+        // tls_connect takes 9 integer args: AAPCS64 passes the first 8 in x0..x7 and the 9th on the
+        // stack. The (private) callee reads its 9th parameter from just above its frame record; the
+        // caller reserves a 16-aligned block, places the 9th there, and tears it down after the call.
+        let a = asm(
+            "fn nine(a:i64,b:i64,c:i64,d:i64,e:i64,f:i64,g:i64,h:i64,i:i64) -> i64 { i }\n\
+             pub fn use_it() -> i64 { nine(1,2,3,4,5,6,7,8,9) }",
+        );
+        assert!(
+            a.contains("ldur x9, [x29, #16]"),
+            "the callee reads its 9th parameter off the incoming stack:\n{a}"
+        );
+        assert!(a.contains("bl nine"), "the >8-arg call is emitted:\n{a}");
+        assert!(
+            a.contains("sub sp, sp, #16") && a.contains("add sp, sp, #"),
+            "the caller reserves and tears down the outgoing stack-arg block:\n{a}"
         );
     }
 
