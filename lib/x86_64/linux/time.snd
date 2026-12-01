@@ -19,9 +19,15 @@
 include "any/civil.snd"
 include "x86_64/linux/syscall-nums.snd"
 
-// Seconds since 1970-01-01 00:00:00 UTC. SYS_time returns the value directly, so there is no
-// buffer to check and no failure mode to report -- the kernel has no way to not know the time.
+// Seconds since 1970-01-01 00:00:00 UTC. On x86-64 SYS_time returns the value directly. The
+// aarch64 generic ABI (Android included) has no time(2), so there it reads CLOCK_REALTIME with
+// clock_gettime and takes tv_sec -- the same whole-second epoch the certificate check wants.
 fn now_epoch() -> i64 {
+    if __target_aarch64__ == 1 {
+        let ts[2]
+        syscall(SYS_clock_gettime, 0, ts)   // CLOCK_REALTIME = 0; fills { tv_sec, tv_nsec }
+        return peek64(ts)
+    }
     syscall(SYS_time, 0, 0, 0)
 }
 
