@@ -235,7 +235,7 @@ impl A64 {
         self.line("    stp x29, x30, [sp, #-16]!");
         self.line("    mov x29, sp");
         if frame > 0 {
-            self.line(&format!("    sub sp, sp, #{frame}"));
+            self.sp_adjust("sub", frame);
         }
         if boundary {
             self.line("    adrp x28, sond_arena_tcb"); // seed the arena pointer
@@ -248,11 +248,13 @@ impl A64 {
         for i in 0..nparams {
             let off = -8 * (i as i32 + 1);
             if i < 8 {
-                self.line(&format!("    stur x{i}, [x29, #{off}]"));
+                self.store_frame(&format!("x{i}"), off);
             } else {
+                // Move a 9th+ parameter from the incoming stack area into its slot. Carry the value
+                // in x10, since the frame helpers use x9 to materialize large offsets.
                 let src = 16 + pre + (i as i32 - 8) * 8;
-                self.line(&format!("    ldur x9, [x29, #{src}]"));
-                self.line(&format!("    stur x9, [x29, #{off}]"));
+                self.load_frame("x10", src);
+                self.store_frame("x10", off);
             }
         }
 
@@ -276,6 +278,61 @@ impl A64 {
             .unwrap_or_else(|| panic!("aarch64 codegen: unknown variable `{name}`"))
     }
 
+    /// x9 <- x29 + off, using ADD/SUB immediate (12-bit, optionally shifted left by 12). This is how
+    /// a frame slot beyond STUR/LDUR's signed 9-bit reach ([-256, 255]) is addressed: the scaled
+    /// unsigned LDR/STR offset cannot be negative, so the address is materialized instead. x9 is the
+    /// backend's address scratch and is never kept live across a frame access.
+    fn materialize_frame_addr(&mut self, off: i32) {
+        let (op, mag) = if off >= 0 { ("add", off as u32) } else { ("sub", (-off) as u32) };
+        let lo = mag & 0xfff;
+        let hi = mag >> 12;
+        assert!(hi <= 0xfff, "aarch64 codegen: frame offset {off} too large to address");
+        if hi == 0 {
+            self.line(&format!("    {op} x9, x29, #{lo}"));
+        } else {
+            self.line(&format!("    {op} x9, x29, #{hi}, lsl #12"));
+            if lo != 0 {
+                self.line(&format!("    {op} x9, x9, #{lo}"));
+            }
+        }
+    }
+
+    /// Store x-register `src` to the frame slot at [x29 + off], picking a form the assembler
+    /// accepts at any frame size (STUR within reach, else an address materialized in x9).
+    fn store_frame(&mut self, src: &str, off: i32) {
+        if (-256..=255).contains(&off) {
+            self.line(&format!("    stur {src}, [x29, #{off}]"));
+        } else {
+            self.materialize_frame_addr(off);
+            self.line(&format!("    str {src}, [x9]"));
+        }
+    }
+
+    /// Load the frame slot at [x29 + off] into x-register `dst`, at any frame size (see `store_frame`).
+    fn load_frame(&mut self, dst: &str, off: i32) {
+        if (-256..=255).contains(&off) {
+            self.line(&format!("    ldur {dst}, [x29, #{off}]"));
+        } else {
+            self.materialize_frame_addr(off);
+            self.line(&format!("    ldr {dst}, [x9]"));
+        }
+    }
+
+    /// Adjust sp by `bytes` (reserve with "sub" in the prologue), splitting the 12-bit immediate
+    /// across two instructions when the frame exceeds 4095 bytes.
+    fn sp_adjust(&mut self, op: &str, bytes: i32) {
+        let mag = bytes as u32;
+        let lo = mag & 0xfff;
+        let hi = mag >> 12;
+        assert!(hi <= 0xfff, "aarch64 codegen: frame {bytes} too large");
+        if hi != 0 {
+            self.line(&format!("    {op} sp, sp, #{hi}, lsl #12"));
+        }
+        if lo != 0 || hi == 0 {
+            self.line(&format!("    {op} sp, sp, #{lo}"));
+        }
+    }
+
     // ---- statements ---------------------------------------------------------------------
 
     fn block(&mut self, block: &Block) {
@@ -292,14 +349,14 @@ impl A64 {
             Stmt::Let { name, value, .. } => {
                 self.expr(value);
                 let off = self.slot(name);
-                self.line(&format!("    stur x0, [x29, #{off}]"));
+                self.store_frame("x0", off);
             }
             Stmt::Assign { target, value } => match target {
                 Expr::Var(name) => {
                     self.expr(value);
                     if self.locals.contains_key(name) {
                         let off = self.slot(name);
-                        self.line(&format!("    stur x0, [x29, #{off}]"));
+                        self.store_frame("x0", off);
                     } else if self.global_names.contains(name) {
                         // A mutable module-level scalar (e.g. the SHA hash state H0..H7): store the
                         // new value back to its .data word.
@@ -384,7 +441,7 @@ impl A64 {
             Expr::Var(name) => {
                 if self.locals.contains_key(name) {
                     let off = self.slot(name);
-                    self.line(&format!("    ldur x0, [x29, #{off}]"));
+                    self.load_frame("x0", off);
                 } else if self.global_addr_names.contains(name) {
                     // An array-table global: the name labels storage, so its value is its ADDRESS.
                     self.line(&format!("    adrp x0, {name}"));
@@ -932,6 +989,47 @@ pub fn cn_priority(handled: i64, from_lead: i64, urgent: i64, age_sec: i64) -> i
     }
 
     #[test]
+    fn frame_slots_beyond_stur_reach_materialize_their_address() {
+        // STUR/LDUR encode a signed 9-bit offset ([-256, 255]); a frame with enough locals pushes a
+        // slot past -256, where the NDK assembler rejects `stur x0, [x29, #-432]`. Those accesses
+        // must instead materialize the address (sub x9, x29, #off) and go through x9. A real HTTPS
+        // function has dozens of locals, so this is not a corner case.
+        let mut body = String::from("pub fn big() -> i64 {\n");
+        for i in 0..60 {
+            body.push_str(&format!("    let v{i} = {i}\n"));
+        }
+        body.push_str("    v59\n}\n");
+        let a = asm(&body);
+        // the near slots still use the compact unscaled form
+        assert!(a.contains("stur x0, [x29, #-8]"), "near slot stays STUR:\n{}", &a[..600.min(a.len())]);
+        // a far slot (-8*54 = -432, past -256) is addressed, not STUR'd past its range
+        assert!(
+            a.contains("sub x9, x29, #") && a.contains("str x0, [x9]"),
+            "far slot materializes its address:\n{}",
+            &a[a.len().saturating_sub(800)..]
+        );
+        assert!(!a.contains("stur x0, [x29, #-432]"), "no out-of-range STUR is emitted:\n{a}");
+    }
+
+    #[test]
+    fn a_frame_larger_than_4095_bytes_splits_the_sp_adjustment() {
+        // ADD/SUB immediate is 12-bit (optionally <<12); a frame over 4095 bytes cannot be reserved
+        // in one `sub sp, sp, #imm`. It must split into the shifted high part plus the low part.
+        let mut body = String::from("pub fn huge() -> i64 {\n");
+        for i in 0..520 {
+            body.push_str(&format!("    let v{i} = {i}\n"));
+        }
+        body.push_str("    v0\n}\n");
+        let a = asm(&body);
+        // 520 slots -> 4160 bytes, rounded to 4160: high part #1<<12 plus the remainder
+        assert!(
+            a.contains("sub sp, sp, #1, lsl #12"),
+            "the frame reserve splits its immediate:\n{}",
+            &a[..400.min(a.len())]
+        );
+    }
+
+    #[test]
     fn a_global_may_select_its_value_from_an_earlier_constant_global() {
         // The seam for syscall numbers: a marker constant plus an `if` selector folds to one branch
         // at compile time, so syscall-nums.snd can read `__target_aarch64__` and emit 198, not 41.
@@ -954,7 +1052,7 @@ pub fn cn_priority(handled: i64, from_lead: i64, urgent: i64, age_sec: i64) -> i
              pub fn use_it() -> i64 { nine(1,2,3,4,5,6,7,8,9) }",
         );
         assert!(
-            a.contains("ldur x9, [x29, #16]"),
+            a.contains("ldur x10, [x29, #16]"),
             "the callee reads its 9th parameter off the incoming stack:\n{a}"
         );
         assert!(a.contains("bl nine"), "the >8-arg call is emitted:\n{a}");
