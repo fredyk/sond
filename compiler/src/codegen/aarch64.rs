@@ -744,4 +744,17 @@ pub fn cn_priority(handled: i64, from_lead: i64, urgent: i64, age_sec: i64) -> i
             "the array name resolves to its base address (not a load):\n{a}"
         );
     }
+
+    #[test]
+    fn syscall_builtin_emits_svc_with_the_aarch64_abi() {
+        // The net stack calls `syscall(SYS_x, a, b, ..)`. On aarch64 the number goes in x8, the
+        // arguments in x0..x5, and the trap is `svc #0` (not x86's `syscall` instruction).
+        let a = asm("pub fn w(fd: i64, buf: i64, len: i64) -> i64 { syscall(64, fd, buf, len) }");
+        assert!(a.contains("svc #0"), "the aarch64 syscall trap:\n{a}");
+        assert!(a.contains("ldr x8,"), "the syscall number is loaded into x8:\n{a}");
+        assert!(
+            a.contains("ldr x0,") && a.contains("ldr x1,") && a.contains("ldr x2,"),
+            "the first three arguments land in x0..x2:\n{a}"
+        );
+    }
 }
