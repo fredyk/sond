@@ -19,6 +19,7 @@
 // their addresses. All params are i64; syscall ABI is x86-64.
 
 include "syscall-nums.snd"
+include "poll.snd"
 
 // Domain constants
 let AF_INET = 2
@@ -174,7 +175,7 @@ fn accept_within(fd: i64, ms: i64) -> i64 {
     poke32(pfd, fd)
     poke16(pfd + 4, 1)                    // POLLIN
     poke16(pfd + 6, 0)
-    let n = syscall(SYS_poll, pfd, 1, ms)
+    let n = poll_fds(pfd, 1, ms)                  // ppoll on aarch64, which has no poll(2)
     if n < 0 { return n }
     if n == 0 { return 0 - 110 }
     accept_sock(fd, 0, 0)
