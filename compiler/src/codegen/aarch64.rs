@@ -32,13 +32,60 @@ pub fn emit_shared_aarch64_g(globals: &[Global], funcs: &[Function]) -> String {
     // but out of the dynamic symbol table.
     for f in funcs {
         if f.vis != Visibility::Pub {
-            cg.line(&format!(".hidden {}", f.name));
+            cg.line(&format!(".hidden {}", msym(&f.name)));
         }
     }
     cg.emit_data();
     cg.emit_rodata();
     cg.emit_gnu_stack_note();
     cg.out
+}
+
+/// Rewrite a user symbol name that would collide, case-insensitively, with an AArch64 register or
+/// reserved operand keyword, so the assembler reads it as a label rather than a register. The real
+/// case is SHA-256's helper functions `s0`/`S0`/`s1`/`S1`, which clash with the SIMD registers
+/// `s0`..`s31` — and the assembler ignores case, so `bl s0` is read as a branch to a register and
+/// rejected. The mangling preserves case (so `s0` and `S0` stay two distinct symbols) and prefixes,
+/// so it cannot collide with a register or, barring a user symbol literally named `__sond_s0`, with
+/// another symbol. A name that does not collide passes through unchanged, so every `cn_*` C-ABI
+/// export keeps its exact name.
+fn msym(name: &str) -> String {
+    if is_reserved_asm_name(name) {
+        format!("__sond_{name}")
+    } else {
+        name.to_string()
+    }
+}
+
+/// Whether `name` is, ignoring case, an AArch64 register name or reserved operand keyword that the
+/// assembler would refuse to treat as an ordinary label.
+fn is_reserved_asm_name(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    // A register file entry is the letter followed by its number in canonical spelling: `s0` and
+    // `s31` match, but `s00`, `s32` and `s0x` do not.
+    let canonical = |rest: &str, max: u32| -> bool {
+        rest.parse::<u32>()
+            .ok()
+            .filter(|k| *k <= max)
+            .map(|k| k.to_string() == rest)
+            .unwrap_or(false)
+    };
+    for (prefix, max) in [
+        ('x', 30u32), ('w', 30), ('s', 31), ('d', 31), ('b', 31),
+        ('h', 31), ('q', 31), ('v', 31), ('z', 31), ('p', 15),
+    ] {
+        if let Some(rest) = n.strip_prefix(prefix) {
+            if canonical(rest, max) {
+                return true;
+            }
+        }
+    }
+    matches!(
+        n.as_str(),
+        "sp" | "wsp" | "lr" | "fp" | "pc" | "xzr" | "wzr" | "nzcv"
+            | "eq" | "ne" | "cs" | "hs" | "cc" | "lo" | "mi" | "pl" | "vs" | "vc"
+            | "hi" | "ls" | "ge" | "lt" | "gt" | "le" | "al" | "nv"
+    )
 }
 
 #[derive(Default)]
@@ -225,9 +272,10 @@ impl A64 {
         // save does not move any incoming stack argument.
         let boundary = self.shared_arena_boundary && func.vis == Visibility::Pub;
 
+        let fsym = msym(&func.name);
         self.line(".p2align 2");
-        self.line(&format!(".globl {}", func.name));
-        self.line(&format!("{}:", func.name));
+        self.line(&format!(".globl {fsym}"));
+        self.line(&format!("{fsym}:"));
         if boundary {
             self.line("    str x28, [sp, #-16]!"); // save the host's x28
         }
@@ -360,8 +408,9 @@ impl A64 {
                     } else if self.global_names.contains(name) {
                         // A mutable module-level scalar (e.g. the SHA hash state H0..H7): store the
                         // new value back to its .data word.
-                        self.line(&format!("    adrp x1, {name}"));
-                        self.line(&format!("    str x0, [x1, #:lo12:{name}]"));
+                        let sym = msym(name);
+                        self.line(&format!("    adrp x1, {sym}"));
+                        self.line(&format!("    str x0, [x1, #:lo12:{sym}]"));
                     } else {
                         panic!("aarch64 codegen: assignment to unknown variable `{name}`");
                     }
@@ -444,11 +493,13 @@ impl A64 {
                     self.load_frame("x0", off);
                 } else if self.global_addr_names.contains(name) {
                     // An array-table global: the name labels storage, so its value is its ADDRESS.
-                    self.line(&format!("    adrp x0, {name}"));
-                    self.line(&format!("    add x0, x0, #:lo12:{name}"));
+                    let sym = msym(name);
+                    self.line(&format!("    adrp x0, {sym}"));
+                    self.line(&format!("    add x0, x0, #:lo12:{sym}"));
                 } else if self.global_names.contains(name) {
-                    self.line(&format!("    adrp x0, {name}"));
-                    self.line(&format!("    ldr x0, [x0, #:lo12:{name}]"));
+                    let sym = msym(name);
+                    self.line(&format!("    adrp x0, {sym}"));
+                    self.line(&format!("    ldr x0, [x0, #:lo12:{sym}]"));
                 } else {
                     panic!("aarch64 codegen: unknown variable `{name}`");
                 }
@@ -613,7 +664,7 @@ impl A64 {
                 for i in (0..n).rev() {
                     self.line(&format!("    ldr x{i}, [sp], #16"));
                 }
-                self.line(&format!("    bl {name}"));
+                self.line(&format!("    bl {}", msym(name)));
                 return;
             }
             // More than 8 arguments (tls_connect takes 9): the first 8 go in x0..x7, the rest on the
@@ -636,7 +687,7 @@ impl A64 {
                 let src = block + (n - 1 - i) * 16;
                 self.line(&format!("    ldr x{i}, [sp, #{src}]"));
             }
-            self.line(&format!("    bl {name}"));
+            self.line(&format!("    bl {}", msym(name)));
             self.line(&format!("    add sp, sp, #{}", block + n * 16));
             return;
         }
@@ -781,11 +832,11 @@ impl A64 {
             self.line(".data");
             self.line(".p2align 3");
             for (name, value) in data {
-                self.line(&format!("{name}: .quad {value}"));
+                self.line(&format!("{}: .quad {value}", msym(&name)));
             }
             // String globals: the word is the address of the interned rodata bytes.
             for (name, label) in strs {
-                self.line(&format!("{name}: .quad {label}"));
+                self.line(&format!("{}: .quad {label}", msym(&name)));
             }
             // Array tables: N words, padded with zeros past the listed elements (zeros are
             // reserved, not meaningful) so `NAME[i]` is in bounds for every i < N.
@@ -794,7 +845,7 @@ impl A64 {
                 while cells.len() < n {
                     cells.push("0".to_string());
                 }
-                self.line(&format!("{name}: .quad {}", cells.join(", ")));
+                self.line(&format!("{}: .quad {}", msym(&name), cells.join(", ")));
             }
         }
         // Uninitialized scratch buffers: zero-filled reservations, not stored words.
@@ -802,7 +853,7 @@ impl A64 {
             self.line(".bss");
             self.line(".p2align 3");
             for (name, bytes) in bss {
-                self.line(&format!("{name}: .skip {bytes}"));
+                self.line(&format!("{}: .skip {bytes}", msym(&name)));
             }
         }
     }
@@ -1027,6 +1078,31 @@ pub fn cn_priority(handled: i64, from_lead: i64, urgent: i64, age_sec: i64) -> i
             "the frame reserve splits its immediate:\n{}",
             &a[..400.min(a.len())]
         );
+    }
+
+    #[test]
+    fn symbols_that_collide_with_registers_are_mangled() {
+        // SHA-256 names its helpers s0/S0 and its state H0..H7; these clash with the registers
+        // s0..s31 and h0..h7 (the assembler ignores case), so a bare `bl s0` or a reference to `H0`
+        // is read as a register and rejected. Such names are mangled at every site, case preserved
+        // so s0 and S0 stay distinct, while a non-colliding name (every cn_* export among them) is
+        // left exactly as written.
+        let a = asm(
+            "fn s0(x: i64) -> i64 { x }\n\
+             fn x0(y: i64) -> i64 { y }\n\
+             let H0 = 7\n\
+             pub fn cn_go() -> i64 { s0(1) + x0(2) + H0 }",
+        );
+        assert!(a.contains("__sond_s0:"), "s0 is defined under its mangled name:\n{a}");
+        assert!(a.contains("bl __sond_s0"), "s0 is called under its mangled name:\n{a}");
+        assert!(a.contains("__sond_x0:") && a.contains("bl __sond_x0"), "x0 mangled both sides:\n{a}");
+        assert!(a.contains("__sond_H0: .quad 7"), "the H0 data label is mangled:\n{a}");
+        assert!(a.contains("#:lo12:__sond_H0"), "references to H0 agree on the mangled name:\n{a}");
+        assert!(
+            a.contains("cn_go:") && !a.contains("__sond_cn_go"),
+            "a cn_* export keeps its exact name:\n{a}"
+        );
+        assert!(!a.contains("\ns0:") && !a.contains("bl s0\n"), "no bare register name survives:\n{a}");
     }
 
     #[test]
