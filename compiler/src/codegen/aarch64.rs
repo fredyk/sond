@@ -514,6 +514,34 @@ impl A64 {
                 self.line("    strb w0, [x1]");
                 self.line("    mov x0, #0"); // the poke yields unit
             }
+            "peek32" => {
+                assert_eq!(args.len(), 1, "peek32 expects (ptr)");
+                self.expr(&args[0].value);
+                self.line("    ldr w0, [x0]"); // 32-bit load, zero-extends into x0
+            }
+            "peek16" => {
+                assert_eq!(args.len(), 1, "peek16 expects (ptr)");
+                self.expr(&args[0].value);
+                self.line("    ldrh w0, [x0]"); // 16-bit load, zero-extends
+            }
+            "poke32" => {
+                assert_eq!(args.len(), 2, "poke32 expects (ptr, val)");
+                self.expr(&args[0].value);
+                self.line("    str x0, [sp, #-16]!"); // push ptr
+                self.expr(&args[1].value); // val -> x0
+                self.line("    ldr x1, [sp], #16"); // ptr -> x1
+                self.line("    str w0, [x1]"); // store the low 32 bits
+                self.line("    mov x0, #0");
+            }
+            "poke16" => {
+                assert_eq!(args.len(), 2, "poke16 expects (ptr, val)");
+                self.expr(&args[0].value);
+                self.line("    str x0, [sp, #-16]!"); // push ptr
+                self.expr(&args[1].value); // val -> x0
+                self.line("    ldr x1, [sp], #16"); // ptr -> x1
+                self.line("    strh w0, [x1]"); // store the low 16 bits
+                self.line("    mov x0, #0");
+            }
             // syscall(num, a1..a6) -> i64: a raw Linux syscall. aarch64 ABI: number in x8, args in
             // x0..x5, trap `svc #0`, result in x0. The kernel numbers are the aarch64 Linux ABI,
             // which is also what Android (a Linux kernel) uses, so this is correct on-device too.
@@ -798,6 +826,18 @@ pub fn cn_priority(handled: i64, from_lead: i64, urgent: i64, age_sec: i64) -> i
             a.contains("ldr x0,") && a.contains("ldr x1,") && a.contains("ldr x2,"),
             "the first three arguments land in x0..x2:\n{a}"
         );
+    }
+
+    #[test]
+    fn peek_and_poke_32_and_16_use_word_and_halfword_access() {
+        // The net/crypto stack reads and writes 32- and 16-bit fields (sockaddr ports, DNS/TLS
+        // length prefixes, crypto words). aarch64 loads zero-extend (ldr w / ldrh) and stores take
+        // the low bits (str w / strh), matching the x86-64 movl/movzwq semantics.
+        let a = asm("pub fn f(p: i64) -> i64 { poke32(p, 1); poke16(p, 2); peek32(p) + peek16(p) }");
+        assert!(a.contains("ldr w0, [x0]"), "peek32 is a 32-bit zero-extending load:\n{a}");
+        assert!(a.contains("ldrh w0, [x0]"), "peek16 is a 16-bit zero-extending load:\n{a}");
+        assert!(a.contains("str w0, [x1]"), "poke32 stores the low 32 bits:\n{a}");
+        assert!(a.contains("strh w0, [x1]"), "poke16 stores the low 16 bits:\n{a}");
     }
 
     #[test]
