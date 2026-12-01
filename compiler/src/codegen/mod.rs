@@ -1621,39 +1621,10 @@ impl Codegen {
         }
     }
 
-    /// Folds a constant integer expression (used for global initializers).
+    /// Folds a constant integer expression (used for global initializers). Delegates to the
+    /// backend-agnostic [`const_eval_i64`] so the x86-64 and AArch64 backends fold identically.
     fn const_eval(&self, e: &Expr) -> Option<i64> {
-        match e {
-            Expr::Int(n) => Some(*n),
-            Expr::Bool(b) => Some(*b as i64),
-            Expr::Unary(op, inner) => {
-                let v = self.const_eval(inner)?;
-                Some(match op {
-                    UnOp::Neg => v.wrapping_neg(),
-                    UnOp::BitNot => !v,
-                    UnOp::Not => (v == 0) as i64,
-                })
-            }
-            Expr::Binary(op, l, r) => {
-                let a = self.const_eval(l)?;
-                let b = self.const_eval(r)?;
-                Some(match op {
-                    BinOp::Add => a.wrapping_add(b),
-                    BinOp::Sub => a.wrapping_sub(b),
-                    BinOp::Mul => a.wrapping_mul(b),
-                    BinOp::Div if b != 0 => a.wrapping_div(b),
-                    BinOp::Mod if b != 0 => a.wrapping_rem(b),
-                    BinOp::BitAnd => a & b,
-                    BinOp::BitOr => a | b,
-                    BinOp::BitXor => a ^ b,
-                    BinOp::Shl => a.wrapping_shl(b as u32),
-                    BinOp::Shr => a.wrapping_shr(b as u32),
-                    BinOp::LShr => (a as u64).wrapping_shr(b as u32) as i64,
-                    _ => return None,
-                })
-            }
-            _ => None,
-        }
+        const_eval_i64(e)
     }
 
     /// Emits `spawn f(args)` (RFC-0010 Layer B): run the call on a real OS thread.
@@ -3026,5 +2997,43 @@ fn assigned_vars_in_expr(e: &Expr, out: &mut HashSet<String>) {
     crate::check::nested_blocks(e, &mut inner);
     for blk in inner {
         assigned_vars(blk, out);
+    }
+}
+
+/// Folds a constant integer expression to its `i64` value, or `None` if it is not a compile-time
+/// integer constant. Backend-agnostic (no target state), so every backend evaluates a global
+/// initializer like `let HCLI_ERR_DNS = 0 - 1` identically. Arithmetic wraps on overflow, matching
+/// Sond's run-time `i64` semantics; division/modulo by zero is treated as non-constant (`None`).
+pub(crate) fn const_eval_i64(e: &Expr) -> Option<i64> {
+    match e {
+        Expr::Int(n) => Some(*n),
+        Expr::Bool(b) => Some(*b as i64),
+        Expr::Unary(op, inner) => {
+            let v = const_eval_i64(inner)?;
+            Some(match op {
+                UnOp::Neg => v.wrapping_neg(),
+                UnOp::BitNot => !v,
+                UnOp::Not => (v == 0) as i64,
+            })
+        }
+        Expr::Binary(op, l, r) => {
+            let a = const_eval_i64(l)?;
+            let b = const_eval_i64(r)?;
+            Some(match op {
+                BinOp::Add => a.wrapping_add(b),
+                BinOp::Sub => a.wrapping_sub(b),
+                BinOp::Mul => a.wrapping_mul(b),
+                BinOp::Div if b != 0 => a.wrapping_div(b),
+                BinOp::Mod if b != 0 => a.wrapping_rem(b),
+                BinOp::BitAnd => a & b,
+                BinOp::BitOr => a | b,
+                BinOp::BitXor => a ^ b,
+                BinOp::Shl => a.wrapping_shl(b as u32),
+                BinOp::Shr => a.wrapping_shr(b as u32),
+                BinOp::LShr => (a as u64).wrapping_shr(b as u32) as i64,
+                _ => return None,
+            })
+        }
+        _ => None,
     }
 }

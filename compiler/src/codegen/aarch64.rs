@@ -72,10 +72,16 @@ impl A64 {
     fn collect_globals(&mut self, globals: &[Global]) {
         for g in globals {
             self.global_names.insert(g.name.clone());
-            match &g.init {
-                Expr::Int(n) => self.global_data.push((g.name.clone(), *n)),
-                Expr::Bool(b) => self.global_data.push((g.name.clone(), *b as i64)),
-                other => todo!("aarch64 codegen: non-integer global `{}` = {other:?}", g.name),
+            // Fold the initializer to its i64, exactly as the x86-64 backend does. This covers plain
+            // literals AND constant integer expressions like `let HCLI_ERR_DNS = 0 - 1` (a
+            // `Binary(Sub, 0, 1)`), which the networking stdlib uses for its error codes.
+            match super::const_eval_i64(&g.init) {
+                Some(word) => self.global_data.push((g.name.clone(), word)),
+                None => todo!(
+                    "aarch64 codegen: non-integer global `{}` = {:?}",
+                    g.name,
+                    g.init
+                ),
             }
         }
     }
