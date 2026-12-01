@@ -158,3 +158,71 @@ test "rsa pkcs1v15 sha256: a wrong hash verifies to 0" {
     poke8(t_hash + 0, peek8(t_hash + 0) ^ 0x80)
     assert_eq(rsa_pkcs1v15_sha256_verify(t_n, t_sig, t_hash), 0)
 }
+
+// base^65537 mod n the long way: one bit-by-bit reduction per step. The reference for the fast one.
+fn slow_modexp(base: i64, n: i64, res: i64) {
+    let acc[64]
+    let tmp[64]
+    let b0[64]
+    bn_reduce(base, n, b0)
+    bn_copy(acc, b0)
+    let mut i = 0
+    for i < 16 { bn_mulmod(acc, acc, n, tmp); bn_copy(acc, tmp); i = i + 1 }
+    bn_mulmod(acc, b0, n, res)
+}
+
+fn modexp_agrees(base: i64, n: i64) -> i64 {
+    let want[64]
+    let got[64]
+    slow_modexp(base, n, want)
+    bn_modexp_65537(base, n, got)
+    if bn_cmp(want, got) == 0 { 1 } else { 0 }
+}
+
+test "modexp: the fast path agrees with the bit-by-bit one at the edges" {
+    let n[64]
+    let b[64]
+    let mut x = 88172645463325252
+    let mut i = 0
+    for i < 64 {
+        x = x ^ (x << 13)
+        x = x ^ (x >>> 7)
+        x = x ^ (x << 17)
+        n[i] = x & 0xFFFFFFFF
+        b[i] = (x >>> 32) & 0xFFFFFFFF
+        i = i + 1
+    }
+    n[0] = n[0] | 1
+    n[63] = n[63] | 0x80000000
+    b[63] = b[63] & 0x7FFFFFFF
+    assert_eq(modexp_agrees(b, n), 1)                        // an ordinary base
+    i = 0
+    for i < 64 { b[i] = 0xFFFFFFFF; i = i + 1 }
+    assert_eq(modexp_agrees(b, n), 1)                        // a base above the modulus
+    bn_copy(b, n)
+    b[0] = b[0] - 1
+    assert_eq(modexp_agrees(b, n), 1)                        // n - 1
+    i = 0
+    for i < 64 { b[i] = 0; n[i] = 0xFFFFFFFF; i = i + 1 }
+    assert_eq(modexp_agrees(b, n), 1)                        // zero
+    b[0] = 2
+    assert_eq(modexp_agrees(b, n), 1)                        // every limb of the modulus full
+    b[63] = 0xFFFFFFFF
+    assert_eq(modexp_agrees(b, n), 1)
+    i = 1
+    for i < 64 { n[i] = 0; i = i + 1 }
+    n[0] = 3
+    assert_eq(modexp_agrees(b, n), 1)                        // a tiny modulus
+}
+
+test "modexp: an even modulus is no RSA modulus, and gives zero" {
+    // The modulus comes from the peer's certificate. Zero never encodes a valid signature block.
+    let n[64]
+    let b[64]
+    let res[64]
+    let mut i = 0
+    for i < 64 { n[i] = 0xFFFFFFFE; b[i] = 7; res[i] = 9; i = i + 1 }
+    bn_modexp_65537(b, n, res)
+    i = 0
+    for i < 64 { assert_eq(res[i], 0); i = i + 1 }
+}
