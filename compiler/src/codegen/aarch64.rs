@@ -12,7 +12,7 @@
 //! while the right is computed; params/locals live in the frame and are addressed from the frame
 //! pointer `x29`, so the operand spills never disturb them. Everything here is signed `i64`.
 
-use crate::ast::{Arg, BinOp, Block, Expr, Function, Global, Stmt, UnOp, Visibility};
+use crate::ast::{Arg, BinOp, Block, Expr, Function, Global, Stmt, Type, UnOp, Visibility};
 use std::collections::{HashMap, HashSet};
 
 /// Emit a C-ABI shared object's worth of AArch64 assembly for the integer core.
@@ -28,6 +28,7 @@ pub fn emit_shared_aarch64_g(globals: &[Global], funcs: &[Function]) -> String {
     for f in funcs {
         cg.function(f);
     }
+    cg.emit_view_alloc_helper();
     // Only `pub fn` is exported from the `.so`; a private one stays callable within the library
     // but out of the dynamic symbol table.
     for f in funcs {
@@ -94,6 +95,13 @@ struct A64 {
     labels: usize,
     /// name -> byte offset from `x29` (negative: the frame grows down from the saved FP/LR pair).
     locals: HashMap<String, i32>,
+    /// Local array name -> byte offset from `x29` of its storage (its slot holds that address).
+    array_base: HashMap<String, i32>,
+    /// Element kind of each parameter/local typed as a view (`u8[n]`), which sets the index width.
+    view_elem: HashMap<String, super::Ty>,
+    /// Locals bound to a string literal. Here they hold its BYTES, so they cannot be indexed as the
+    /// code points a `string` promises.
+    string_locals: HashSet<String>,
     ret_label: String,
     global_names: HashSet<String>,
     global_data: Vec<(String, i64)>,
@@ -121,6 +129,8 @@ struct A64 {
     /// enters an export with x28 holding ITS value, so a boundary saves it, points it at the
     /// static `sond_arena_tcb` block, and restores it on return. Mirrors the x86-64 `%r15` path.
     shared_arena_boundary: bool,
+    /// Some `let v: T[n]` reserves from the arena: emit `sond_view_alloc`.
+    uses_view_alloc: bool,
 }
 
 impl A64 {
@@ -215,55 +225,42 @@ impl A64 {
 
     // ---- function frame -----------------------------------------------------------------
 
-    /// Collect `let` binding names in source order (recursing into `if` branches), so the prologue
-    /// can size the frame before the body is emitted.
-    fn collect_lets(block: &Block, out: &mut Vec<String>) {
-        for stmt in &block.stmts {
-            match stmt {
-                Stmt::Let { name, .. } => {
-                    if !out.contains(name) {
-                        out.push(name.clone());
-                    }
-                }
-                Stmt::Expr(e) | Stmt::Return(Some(e)) => Self::collect_lets_in_expr(e, out),
-                // A loop body may declare its own `let`s (e.g. a counter); they need frame slots
-                // too, so recurse (this also reaches nested loops).
-                Stmt::For { body, .. } => Self::collect_lets(body, out),
-                _ => {}
-            }
-        }
-        if let Some(tail) = &block.tail {
-            Self::collect_lets_in_expr(tail, out);
-        }
-    }
-
-    fn collect_lets_in_expr(e: &Expr, out: &mut Vec<String>) {
-        if let Expr::If { then_branch, else_branch, .. } = e {
-            Self::collect_lets(then_branch, out);
-            if let Some(eb) = else_branch {
-                Self::collect_lets(eb, out);
-            }
-        }
-    }
-
     fn function(&mut self, func: &Function) {
         self.locals.clear();
+        self.view_elem.clear();
+        self.string_locals.clear();
         self.ret_label = self.fresh_label("ret");
 
-        // Frame layout: parameters first (slot i at x29-8*(i+1)), then `let` locals.
-        let nparams = func.params.len();
-        for (i, p) in func.params.iter().enumerate() {
-            self.locals.insert(p.name.clone(), -8 * (i as i32 + 1));
+        // The frame is the x86-64 backend's, computed by the same walk: it reaches every `let` and
+        // `let a[N]` wherever an expression can hold one, and its offsets are relative to the frame
+        // pointer, which is x29 here.
+        let layout = super::frame_layout(func);
+        let nparams = layout.params.len();
+        for p in &func.params {
+            self.reject_unsupported_type("parameter", &p.name, &p.ty);
+            if let Type::View(elem, _) = &p.ty {
+                self.view_elem.insert(p.name.clone(), super::kind_of_type(elem));
+            }
         }
-        let mut lets = Vec::new();
-        Self::collect_lets(&func.body, &mut lets);
-        for (j, name) in lets.iter().enumerate() {
-            self.locals
-                .insert(name.clone(), -8 * (nparams as i32 + j as i32 + 1));
+        for (name, off, _) in &layout.params {
+            self.locals.insert(name.clone(), *off);
         }
-        let nslots = nparams + lets.len();
-        // Round the locals area up to a 16-byte multiple (AAPCS64 keeps sp 16-aligned).
-        let frame = (((nslots * 8) + 15) / 16 * 16) as i32;
+        for (name, off) in &layout.locals {
+            self.locals.insert(name.clone(), *off);
+        }
+        // Two branches may each declare an array of the same name; they share the widest region.
+        // Each entry's region runs from its base up to the previous entry's base.
+        self.array_base.clear();
+        let mut lens = Vec::new();
+        super::collect_arrays(&func.body, &mut lens);
+        let mut widest: HashMap<String, i64> = HashMap::new();
+        for ((name, _, base), (_, words)) in layout.arrays.iter().zip(&lens) {
+            if widest.get(name).is_none_or(|w| words > w) {
+                widest.insert(name.clone(), *words);
+                self.array_base.insert(name.clone(), *base);
+            }
+        }
+        let frame = layout.frame;
 
         // A C-ABI export is entered from the host, which owns x28; save and seed it here so the
         // arena allocator (reached via arena_tcb() = x28) has its control block. Private functions
@@ -317,6 +314,132 @@ impl A64 {
             self.line("    ldr x28, [sp], #16"); // restore the host's x28
         }
         self.line("    ret");
+    }
+
+    /// Everything this backend computes is a signed 64-bit word. A binding whose type says otherwise
+    /// (a float, a narrow or unsigned integer, a typed view) would compile to wrong code, so stop.
+    fn reject_unsupported_type(&self, what: &str, name: &str, ty: &Type) {
+        let ok = match ty {
+            Type::Named(_) => super::kind_of_type(ty) == super::Ty::I64,
+            Type::Ptr(_) => true,
+            // A view is a bare address; only indexing needs the element width (see `index_elem`).
+            Type::View(..) => true,
+        };
+        if !ok {
+            todo!("aarch64 codegen: {what} `{name}` of type {ty:?}");
+        }
+    }
+
+    /// `let name: elem[len]`: zeroed storage from the arena, its address in the local's slot.
+    fn reserve_view(&mut self, name: &str, elem: super::Ty, len: &str, value: &Expr) {
+        if elem.is_float() || elem == super::Ty::U64 {
+            todo!("aarch64 codegen: reserving the f64/u64 view `{name}`");
+        }
+        match len.parse::<i64>() {
+            Ok(n) => self.expr(&Expr::Int(n)),
+            Err(_) => self.expr(&Expr::Var(len.to_string())),
+        }
+        self.scale_index(elem);
+        self.line("    bl sond_view_alloc");
+        self.uses_view_alloc = true;
+        let off = self.slot(name);
+        self.store_frame("x0", off);
+        if let Expr::List(items) = value {
+            for (i, item) in items.iter().enumerate() {
+                self.expr(item); // element -> x0
+                self.load_frame("x1", off); // base
+                let byte = i * (elem.bits() as usize / 8);
+                self.line(&format!("    movz x2, #{}", byte & 0xffff));
+                if byte > 0xffff {
+                    self.line(&format!("    movk x2, #{}, lsl #16", byte >> 16));
+                }
+                self.line(match elem.bits() {
+                    8 => "    strb w0, [x1, x2]",
+                    16 => "    strh w0, [x1, x2]",
+                    32 => "    str w0, [x1, x2]",
+                    _ => "    str x0, [x1, x2]",
+                });
+            }
+        }
+    }
+
+    /// The arena bump behind a view reservation: x0 bytes in, address out. The same three-word
+    /// control block (x28) and discipline as `heap_alloc`, so both share one arena. A non-positive
+    /// length gets the current cursor: a negative one must not walk it backwards.
+    fn emit_view_alloc_helper(&mut self) {
+        if !self.uses_view_alloc {
+            return;
+        }
+        for line in [
+            ".text",
+            "sond_view_alloc:",
+            "    cmp x0, #0",
+            "    b.le .Lva_empty",
+            "    add x9, x0, #7",
+            "    and x9, x9, #-8", // x9: the request, rounded to the 8-byte grain
+            "    ldp x0, x2, [x28]", // next free byte, block end
+            "    add x3, x0, x9",
+            "    cmp x3, x2",
+            "    b.ls .Lva_fit",
+            "    mov x1, #0x1000000", // a fresh block: 16 MiB, or the request if larger
+            "    cmp x9, x1",
+            "    csel x1, x9, x1, hi",
+            "    mov x10, x1",
+            "    mov x0, #0",
+            "    mov x2, #3",  // PROT_READ|PROT_WRITE
+            "    mov x3, #34", // MAP_PRIVATE|MAP_ANONYMOUS
+            "    mov x4, #-1",
+            "    mov x5, #0",
+            "    mov x8, #222", // SYS_mmap
+            "    svc #0",
+            "    add x2, x0, x10",
+            "    str x2, [x28, #8]",
+            "    add x3, x0, x9",
+            ".Lva_fit:",
+            "    str x3, [x28]",
+            "    ldr x2, [x28, #16]",
+            "    add x2, x2, x9",
+            "    str x2, [x28, #16]",
+            "    ret",
+            ".Lva_empty:",
+            "    ldr x0, [x28]",
+            "    ret",
+        ] {
+            self.line(line);
+        }
+    }
+
+    /// The element kind an indexed access of `base` uses: the view's own, else a 64-bit word.
+    fn index_elem(&self, base: &Expr) -> super::Ty {
+        let Expr::Var(name) = base else { return super::Ty::I64 };
+        let global_str = !self.locals.contains_key(name)
+            && self.global_str_data.iter().any(|(g, _)| g == name);
+        if global_str || self.string_locals.contains(name) {
+            todo!("aarch64 codegen: indexing the string `{name}`");
+        }
+        let elem = self.view_elem.get(name).copied().unwrap_or(super::Ty::I64);
+        if elem.is_float() || elem == super::Ty::U64 {
+            todo!("aarch64 codegen: indexing the f64/u64 view `{name}`");
+        }
+        elem
+    }
+
+    /// x0 <- x0 scaled from an element index to a byte offset.
+    fn scale_index(&mut self, elem: super::Ty) {
+        match elem.bits() {
+            8 => {}
+            16 => self.line("    lsl x0, x0, #1"),
+            32 => self.line("    lsl x0, x0, #2"),
+            _ => self.line("    lsl x0, x0, #3"),
+        }
+    }
+
+    /// x2 <- the byte offset of word `i`.
+    fn load_word_offset(&mut self, i: usize) {
+        self.line(&format!("    movz x2, #{}", (i * 8) & 0xffff));
+        if i * 8 > 0xffff {
+            self.line(&format!("    movk x2, #{}, lsl #16", (i * 8) >> 16));
+        }
     }
 
     fn slot(&self, name: &str) -> i32 {
@@ -394,7 +517,51 @@ impl A64 {
 
     fn stmt(&mut self, stmt: &Stmt) {
         match stmt {
-            Stmt::Let { name, value, .. } => {
+            // `let a[N]`: the slot holds the address of the reserved words. A list initializer fills
+            // them; with none they are uninitialized, as on x86-64.
+            Stmt::Let { name, value, array_len: Some(_), .. } => {
+                // A struct returned by value arrives in registers; this backend has no such return.
+                if matches!(value, Expr::Call(..)) {
+                    todo!("aarch64 codegen: local `{name}` initialized from a by-value struct call");
+                }
+                let off = self.slot(name);
+                self.materialize_frame_addr(self.array_base[name]);
+                self.line("    mov x0, x9");
+                self.store_frame("x0", off);
+                if let Expr::List(items) = value {
+                    for (i, item) in items.iter().enumerate() {
+                        self.expr(item); // element -> x0
+                        self.load_frame("x1", off); // base
+                        self.load_word_offset(i);
+                        self.line("    str x0, [x1, x2]");
+                    }
+                }
+            }
+            Stmt::Let { name, ty, value, .. } => {
+                if let Some(t) = ty {
+                    self.reject_unsupported_type("local", name, t);
+                    if let Type::View(elem, _) = t {
+                        if matches!(value, Expr::Str(_)) && **elem == Type::Named("u32".into()) {
+                            self.string_locals.insert(name.clone());
+                        }
+                        self.view_elem.insert(name.clone(), super::kind_of_type(elem));
+                    }
+                }
+                // `let ar: u8[n]` (or with a list to its right) RESERVES n elements, as on x86-64.
+                if let (Some(Type::View(elem, Some(len))), Expr::Int(0) | Expr::List(_)) = (ty, value)
+                {
+                    self.reserve_view(name, super::kind_of_type(elem), len, value);
+                    return;
+                }
+                // `let q = v` keeps indexing at v's element width.
+                if let (None, Expr::Var(src)) = (ty, value) {
+                    if let Some(k) = self.view_elem.get(src).copied() {
+                        self.view_elem.insert(name.clone(), k);
+                    }
+                    if self.string_locals.contains(src) {
+                        self.string_locals.insert(name.clone());
+                    }
+                }
                 self.expr(value);
                 let off = self.slot(name);
                 self.store_frame("x0", off);
@@ -418,16 +585,22 @@ impl A64 {
                 // `c[i] = v`: store a word at base + index*8 (word-scaled, matching the indexed
                 // read). The net code fills dns_pkt / resolv_buf this way.
                 Expr::Index(base, index) => {
+                    let elem = self.index_elem(base);
                     self.expr(base);
                     self.line("    str x0, [sp, #-16]!"); // push base
                     self.expr(index);
-                    self.line("    lsl x0, x0, #3"); // index * 8
+                    self.scale_index(elem);
                     self.line("    str x0, [sp, #-16]!"); // push scaled index
                     self.expr(value); // value -> x0
                     self.line("    ldr x1, [sp], #16"); // scaled index -> x1
                     self.line("    ldr x2, [sp], #16"); // base -> x2
                     self.line("    add x1, x2, x1"); // address
-                    self.line("    str x0, [x1]"); // store the value
+                    self.line(match elem.bits() {
+                        8 => "    strb w0, [x1]",
+                        16 => "    strh w0, [x1]",
+                        32 => "    str w0, [x1]",
+                        _ => "    str x0, [x1]",
+                    });
                 }
                 other => todo!("aarch64 codegen: assignment target {other:?}"),
             },
@@ -533,16 +706,24 @@ impl A64 {
             // the pointer. (The pure core binds each string once to a literal, so a local's slot is
             // always a valid bytes pointer — no path-dependent code-point case to reject.)
             Expr::Field(inner, field) if field == "utf8" => self.expr(inner),
-            // `base[index]`: an 8-byte word (the pure core has no typed views, so no element-width
-            // variant). address = base + index*8, then load.
+            // `base[index]`: an 8-byte word, or the element width of a typed view.
             Expr::Index(base, index) => {
+                let elem = self.index_elem(base);
                 self.expr(base);
                 self.line("    str x0, [sp, #-16]!"); // push base
                 self.expr(index);
-                self.line("    lsl x0, x0, #3"); // index * 8
+                self.scale_index(elem);
                 self.line("    ldr x1, [sp], #16"); // base
                 self.line("    add x0, x1, x0");
-                self.line("    ldr x0, [x0]");
+                self.line(match (elem.bits(), elem.is_unsigned()) {
+                    (8, true) => "    ldrb w0, [x0]",
+                    (8, false) => "    ldrsb x0, [x0]",
+                    (16, true) => "    ldrh w0, [x0]",
+                    (16, false) => "    ldrsh x0, [x0]",
+                    (32, true) => "    ldr w0, [x0]",
+                    (32, false) => "    ldrsw x0, [x0]",
+                    _ => "    ldr x0, [x0]",
+                });
             }
             other => todo!("aarch64 codegen for {other:?}"),
         }
@@ -872,7 +1053,7 @@ mod tests {
     use crate::codegen::testutil::parse_and_lower;
 
     // Lower real Sond source through the same pipeline sondc uses, then emit AArch64. The asm is
-    // checked as text (the host has no ARM assembler); running it is Marcelo's NDK job.
+    // checked as text; `run_f` below also runs it where an ARM toolchain is configured.
     fn asm(src: &str) -> String {
         let (funcs, globals, _structs) = parse_and_lower(src, "shared");
         emit_shared_aarch64_g(&globals, &funcs)
@@ -1208,5 +1389,91 @@ pub fn cn_priority(handled: i64, from_lead: i64, urgent: i64, age_sec: i64) -> i
             a.contains("adrp x0, buf") && a.contains("add x0, x0, #:lo12:buf"),
             "the name is the base address, not a load:\n{a}"
         );
+    }
+
+    #[test]
+    fn a_local_array_reserves_its_words_and_its_name_is_their_address() {
+        // `let ts[2]`: emitted as the scalar 0, peek64(ts) read address 0 and now_epoch faulted.
+        let a = asm("pub fn f() -> i64 { let ts[2]\npoke64(ts + 8, 7)\npeek64(ts + 8) }");
+        assert!(a.contains("sub sp, sp, #32"), "pointer slot + 2 words, 16-aligned:\n{a}");
+        assert!(a.contains("sub x9, x29, #24"), "the name is the region's address:\n{a}");
+        assert!(a.contains("mov x0, x9"), "and not the value 0:\n{a}");
+    }
+
+    #[test]
+    #[should_panic(expected = "aarch64 codegen: local `x`")]
+    fn a_local_of_an_unsupported_type_is_rejected_not_miscompiled() {
+        asm("pub fn f() -> i64 { let x: f64 = 1.5\n0 }");
+    }
+
+    #[test]
+    #[should_panic(expected = "reserving the f64/u64 view")]
+    fn reserving_a_float_view_is_rejected() {
+        asm("pub fn f() -> i64 { let a: f64[4]\n0 }");
+    }
+
+    #[test]
+    fn a_byte_view_is_indexed_by_bytes() {
+        // TLS builds the CertificateVerify content from `lbl[i]` over a `.utf8` byte view.
+        let a = asm("pub fn f(v: u8[n], n: i64) -> i64 { if n > 0 { return v[0] }\n0 }");
+        assert!(a.contains("ldrb w0, [x0]"), "byte load:\n{a}");
+        assert!(!a.contains("lsl x0, x0, #3"), "no word scaling:\n{a}");
+    }
+
+    #[test]
+    #[should_panic(expected = "aarch64 codegen: indexing the string `t`")]
+    fn indexing_a_string_is_rejected_because_it_holds_bytes_not_code_points() {
+        asm("pub fn f() -> i64 { let t: string = \"abc\"\nt[1] }");
+    }
+
+    /// Assemble, link and RUN `f()` under qemu: text checks cannot see a silent miscompile. Needs
+    /// SONDC_AARCH64_CC (an ARM64 cc that links a static executable) and SONDC_AARCH64_RUN (qemu);
+    /// returns None when the host has neither, so the caller only has the text checks there.
+    fn run_f(tag: &str, src: &str) -> Option<i64> {
+        let cc = std::env::var("SONDC_AARCH64_CC").ok().filter(|v| !v.is_empty())?;
+        let qemu = std::env::var("SONDC_AARCH64_RUN").ok().filter(|v| !v.is_empty())?;
+        let scratch = crate::scratch::Scratch::new(&format!("a64-{tag}"));
+        let dir = scratch.path();
+        std::fs::write(dir.join("f.s"), asm(src)).unwrap();
+        std::fs::write(
+            dir.join("m.c"),
+            "#include <stdio.h>\nlong f(void);\nint main(void){printf(\"%ld\\n\",f());return 0;}\n",
+        )
+        .unwrap();
+        let ok = std::process::Command::new(&cc)
+            .current_dir(dir)
+            .args(["-static", "f.s", "m.c", "-o", "t"])
+            .status()
+            .unwrap();
+        assert!(ok.success(), "assembling {tag}");
+        let out = std::process::Command::new(&qemu).arg(dir.join("t")).output().unwrap();
+        assert!(out.status.success(), "{tag} crashed: {:?}", out.status);
+        Some(String::from_utf8(out.stdout).unwrap().trim().parse().unwrap())
+    }
+
+    #[test]
+    fn local_arrays_run_correctly() {
+        for (tag, src, want) in [
+            ("rw", "pub fn f() -> i64 { let a[2]\npoke64(a, 40)\npoke64(a + 8, 2)\npeek64(a) + a[1] }", 42),
+            ("list", "pub fn f() -> i64 { let a[3] = [10, 20, 12]\na[0] + a[1] + a[2] }", 42),
+            ("two", "pub fn f() -> i64 { let a[4]\nlet b[4]\na[3] = 40\nb[0] = 1\nb[3] = 1\na[3] + b[0] + b[3] }", 42),
+            ("callee", "fn fill(p: i64) -> i64 { poke64(p + 24, 42)\n0 }\npub fn f() -> i64 { let x = 1\nlet a[4]\nfill(a)\na[3] * x }", 42),
+            ("loop", "pub fn f() -> i64 { let mut s = 0\nlet mut i = 0\nfor i < 4 { let a[2]\na[0] = i\na[1] = 9\ns = s + a[0] + a[1]\ni = i + 1 }\ns }", 42),
+            ("branch", "pub fn f() -> i64 { if 1 == 1 { let a[2]\na[1] = 42\nreturn a[1] } else { let b[9]\nb[8] = 1\nreturn b[8] }\n0 }", 42),
+            ("samename", "pub fn f() -> i64 { let k = 40\nif k == 40 { let a[8]\na[7] = 2\nreturn a[7] + k } else { let a[1]\na[0] = 1\nreturn a[0] }\n0 }", 42),
+            ("bytes", "pub fn f() -> i64 { let t: string = \"abcdefgh*\"\nlet b = t.utf8\nb[8] }", 42),
+            ("i32view", "fn g(v: i32[n], n: i64) -> i64 { if n > 2 { v[1] = 0 - 5\nv[2] = 47\nreturn v[1] + v[2] }\n0 }\npub fn f() -> i64 { let a[2]\na[0] = 0 - 1\na[1] = 0 - 1\ng(a, 4) }", 42),
+            ("reserve", "pub fn f() -> i64 { let a: u8[4]\nlet b: u8[4]\nlet z = a[0] + a[3]\na[3] = 300\nb[0] = 1\nz + a[3] + b[0] - 3 }", 42),
+            ("reserven", "fn g(n: i64) -> i64 { let a: i32[n]\nif n > 8 { a[8] = 0 - 7\nreturn a[0] + a[8] + 49 }\n0 }\npub fn f() -> i64 { g(9) }", 42),
+            ("reservelist", "pub fn f() -> i64 { let a: u16[3] = {1, 2, 65539}\na[0] + a[1] + a[2] + 36 }", 42),
+            ("reservebig", "pub fn f() -> i64 { let a: u8[20000000]\nlet b: u8[8]\na[19999999] = 40\nb[0] = 2\na[19999999] + b[0] }", 42),
+            ("reserveneg", "fn g(n: i64) -> i64 { let a: u8[8]\na[0] = 42\nlet b: u8[n]\nlet c: u8[8]\nc[0] = 1\na[0] }\npub fn f() -> i64 { g(0 - 8) }", 42),
+            ("bigframe", "pub fn f() -> i64 { let a[1000]\nlet b[1000]\na[0] = 20\na[999] = 20\nb[0] = 1\nb[999] = 1\na[0] + a[999] + b[0] + b[999] }", 42),
+            ("recur", "fn r(n: i64) -> i64 { let a[2]\na[0] = n\nif n > 0 { r(n - 1) }\na[0] }\npub fn f() -> i64 { r(42) }", 42),
+        ] {
+            if let Some(got) = run_f(tag, src) {
+                assert_eq!(got, want, "{tag}");
+            }
+        }
     }
 }
