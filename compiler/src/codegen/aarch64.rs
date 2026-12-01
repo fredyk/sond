@@ -18,7 +18,11 @@ use std::collections::{HashMap, HashSet};
 /// Emit a C-ABI shared object's worth of AArch64 assembly for the integer core.
 pub fn emit_shared_aarch64_g(globals: &[Global], funcs: &[Function]) -> String {
     let mut cg = A64::default();
+    cg.shared_arena_boundary = true;
     cg.collect_globals(globals);
+    // The thread-local arena control block [next_free, block_end, total] the allocator bumps
+    // through. Zero-initialized: the first allocation sees an empty block and maps one.
+    cg.global_bss.push(("sond_arena_tcb".to_string(), 24));
     cg.fn_names = funcs.iter().map(|f| f.name.clone()).collect();
     cg.line(".text");
     for f in funcs {
@@ -66,6 +70,10 @@ struct A64 {
     /// Interned string literals: `(rodata label, bytes)`. Equal contents share one label, so a
     /// literal used twice is the same address.
     strings: Vec<(String, String)>,
+    /// `--shared`: seed the reserved arena register (x28) at each `pub fn` boundary. The host
+    /// enters an export with x28 holding ITS value, so a boundary saves it, points it at the
+    /// static `sond_arena_tcb` block, and restores it on return. Mirrors the x86-64 `%r15` path.
+    shared_arena_boundary: bool,
 }
 
 impl A64 {
@@ -190,14 +198,28 @@ impl A64 {
         // Round the locals area up to a 16-byte multiple (AAPCS64 keeps sp 16-aligned).
         let frame = (((nslots * 8) + 15) / 16 * 16) as i32;
 
+        // A C-ABI export is entered from the host, which owns x28; save and seed it here so the
+        // arena allocator (reached via arena_tcb() = x28) has its control block. Private functions
+        // are only called from within the library, where x28 is already the arena, so they inherit
+        // it untouched. All args arrive in x0..x7 (the core's functions take <= 8), so this extra
+        // save does not move any incoming stack argument.
+        let boundary = self.shared_arena_boundary && func.vis == Visibility::Pub;
+
         self.line(".p2align 2");
         self.line(&format!(".globl {}", func.name));
         self.line(&format!("{}:", func.name));
+        if boundary {
+            self.line("    str x28, [sp, #-16]!"); // save the host's x28
+        }
         // Prologue: save FP/LR, set the frame pointer, reserve the locals area.
         self.line("    stp x29, x30, [sp, #-16]!");
         self.line("    mov x29, sp");
         if frame > 0 {
             self.line(&format!("    sub sp, sp, #{frame}"));
+        }
+        if boundary {
+            self.line("    adrp x28, sond_arena_tcb"); // seed the arena pointer
+            self.line("    add x28, x28, #:lo12:sond_arena_tcb");
         }
         // Spill incoming integer args (x0..x7) into their parameter slots.
         for i in 0..nparams {
@@ -209,9 +231,12 @@ impl A64 {
 
         self.line(&format!("{}:", self.ret_label.clone()));
         // Epilogue: drop the locals area (mov sp,x29 also absorbs any unbalanced operand spill),
-        // restore FP/LR, return. Result is already in x0.
+        // restore FP/LR, restore the host's x28 at a boundary, return. Result is already in x0.
         self.line("    mov sp, x29");
         self.line("    ldp x29, x30, [sp], #16");
+        if boundary {
+            self.line("    ldr x28, [sp], #16"); // restore the host's x28
+        }
         self.line("    ret");
     }
 
@@ -513,6 +538,10 @@ impl A64 {
                 self.line("    ldr x1, [sp], #16"); // ptr -> x1
                 self.line("    strb w0, [x1]");
                 self.line("    mov x0, #0"); // the poke yields unit
+            }
+            "arena_tcb" => {
+                assert!(args.is_empty(), "arena_tcb takes no arguments");
+                self.line("    mov x0, x28"); // the reserved thread-local arena pointer
             }
             "peek32" => {
                 assert_eq!(args.len(), 1, "peek32 expects (ptr)");
@@ -825,6 +854,27 @@ pub fn cn_priority(handled: i64, from_lead: i64, urgent: i64, age_sec: i64) -> i
         assert!(
             a.contains("ldr x0,") && a.contains("ldr x1,") && a.contains("ldr x2,"),
             "the first three arguments land in x0..x2:\n{a}"
+        );
+    }
+
+    #[test]
+    fn arena_tcb_reads_x28_and_shared_exports_seed_it() {
+        // The heap allocator reaches its control block through arena_tcb(); on aarch64 the reserved
+        // arena register is x28 (callee-saved, otherwise unused by this backend). A C-ABI --shared
+        // export is entered from the host with x28 holding the host's value, so each pub boundary
+        // saves it, seeds it to the static arena block, and restores it on return.
+        let a = asm("pub fn f() -> i64 { arena_tcb() }");
+        assert!(a.contains("mov x0, x28"), "arena_tcb() reads x28:\n{a}");
+        assert!(a.contains("str x28, [sp, #-16]!"), "the boundary saves the host's x28:\n{a}");
+        assert!(
+            a.contains("adrp x28, sond_arena_tcb")
+                && a.contains("add x28, x28, #:lo12:sond_arena_tcb"),
+            "the boundary seeds x28 to the arena block:\n{a}"
+        );
+        assert!(a.contains("ldr x28, [sp], #16"), "the boundary restores x28:\n{a}");
+        assert!(
+            a.contains("sond_arena_tcb:") && a.contains(".skip 24"),
+            "the arena control block is reserved:\n{a}"
         );
     }
 
