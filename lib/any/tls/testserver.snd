@@ -34,7 +34,13 @@ let mut tlssrv_tr[20000]
 let mut tlssrv_flight[4096]
 let mut tlssrv_scratch[4096]
 let mut tlssrv_sealed[4096]
+let TLSSRV_CV_OMIT = 1
+let TLSSRV_CV_FLIP = 2          // one bit of the signature altered
+let TLSSRV_CV_SCHEME = 3        // labelled ecdsa_secp384r1_sha384, which the client never offered
+let TLSSRV_CV_PKCS1 = 4         // labelled rsa_pkcs1_sha256: offered for certificates, barred here
+let TLSSRV_CV_LENGTH = 5        // the signature claims one byte less than the message carries
 let mut tlssrv_content[256]
+let mut tlssrv_cv_mode = 0      // how to spoil CertificateVerify: TLSSRV_CV_*, 0 to send it sound
 
 fn tlssrv_hx(c: i64) -> i64 {
     if c >= 48 && c <= 57 { return c - 48 }
@@ -186,6 +192,11 @@ fn tlssrv_serve_http(afd: i64, certlen: i64, resp: i64, resplen: i64, split: i64
     hs_put_u16(tlssrv_flight + fl, derlen); fl = fl + 2
     fl = tlssrv_app(tlssrv_flight, fl, der, derlen)
     tlssrv_u24(tlssrv_flight + cvstart + 1, fl - cvbody)
+    if tlssrv_cv_mode == TLSSRV_CV_OMIT { fl = cvstart }
+    if tlssrv_cv_mode == TLSSRV_CV_FLIP { poke8(tlssrv_flight + fl - 1, peek8(tlssrv_flight + fl - 1) ^ 1) }
+    if tlssrv_cv_mode == TLSSRV_CV_SCHEME { hs_put_u16(tlssrv_flight + cvbody, 0x0503) }
+    if tlssrv_cv_mode == TLSSRV_CV_PKCS1 { hs_put_u16(tlssrv_flight + cvbody, 0x0401) }
+    if tlssrv_cv_mode == TLSSRV_CV_LENGTH { hs_put_u16(tlssrv_flight + cvbody + 2, derlen - 1) }
     // server Finished: HMAC(finished_key, transcript-through-CertVerify)
     z = 0
     for z < fl { poke8(tlssrv_tr + trlen + z, peek8(tlssrv_flight + z)); z = z + 1 }

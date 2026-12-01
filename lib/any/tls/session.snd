@@ -150,6 +150,10 @@ fn tls_connect_fd(fd: i64, sni: i64, snilen: i64, alpn: i64, alpnlen: i64, roots
         close_fd(fd); return 0
     }
 
+    // ... and that the peer holds the key of that certificate (tr already holds the flight up to the
+    // Finished). Without this a replayed public certificate passes everything above.
+    if tls_verify_cert_verify(tr, trlen, flight, flen) != 1 { close_fd(fd); return 0 }
+
     // transcript through the server Finished
     i = 0
     for i < finend { poke8(tr + trlen + i, peek8(flight + i)); i = i + 1 }

@@ -40,6 +40,75 @@ fn tls_flight_cert_offset(buf: i64, n: i64) -> i64 {
     0 - 1
 }
 
+// Checks the server CertificateVerify (RFC 8446 4.4.3) in the decrypted `flight` (`flen` bytes)
+// against the leaf key of its Certificate message: the proof that the peer HOLDS the key of the
+// certificate it shows, which anyone can replay. `tr` starts with ClientHello || ServerHello
+// (`trlen` bytes) followed by the flight, at least up to the CertificateVerify. Returns 1 if the
+// signature verifies, 0 otherwise, a missing message or an unsupported scheme or key included.
+fn tls_verify_cert_verify(tr: i64, trlen: i64, flight: i64, flen: i64) -> i64 {
+    let cvoff = tls_flight_cv_offset(flight, flen)
+    if cvoff < 0 { return 0 }
+    let certoff = tls_flight_cert_offset(flight, cvoff)
+    if certoff < 0 { return 0 }
+    let entry[2]
+    tls_cert_entry(flight + certoff, 0, entry)          // out[0]=DER offset, out[1]=len
+    let leaf = flight + certoff + entry[0]
+
+    // transcript hash through Certificate (everything before CertificateVerify)
+    let th[32]
+    sha256_hash(tr, trlen + cvoff, th)
+
+    // the signed content: 64 * 0x20 || "TLS 1.3, server CertificateVerify" || 0x00 || th
+    let content[17]
+    let mut i = 0
+    for i < 64 { poke8(content + i, 0x20); i = i + 1 }
+    let lbl_text: string = "TLS 1.3, server CertificateVerify"
+    let lbl = lbl_text.utf8
+    i = 0
+    for i < 33 { poke8(content + 64 + i, lbl[i]); i = i + 1 }
+    poke8(content + 97, 0)
+    i = 0
+    for i < 32 { poke8(content + 98 + i, peek8(th + i)); i = i + 1 }
+    let ce[32]
+    sha256_hash(content, 130, ce)
+
+    // CertificateVerify body: scheme(2) | sig(uint16 len | signature). The signature must fill it.
+    let cvbody = flight + cvoff + 4
+    let cvlen = (peek8(flight + cvoff + 1) << 16) | (peek8(flight + cvoff + 2) << 8) | peek8(flight + cvoff + 3)
+    if cvlen < 4 { return 0 }
+    let siglen = (peek8(cvbody + 2) << 8) | peek8(cvbody + 3)
+    if siglen + 4 != cvlen { return 0 }
+    let scheme = (peek8(cvbody) << 8) | peek8(cvbody + 1)
+    let sigpos = cvoff + 4 + 4                           // past scheme(2) + sig length(2)
+    // ecdsa_secp256r1_sha256: the signature is a DER SEQUENCE { r, s } over the leaf P-256 key
+    if scheme == 0x0403 {
+        let spki[1]
+        x509_tbs_spki(leaf, 0, spki)
+        let key[2]
+        x509_spki_key(leaf, spki[0], key)
+        if key[1] != 65 || peek8(leaf + key[0]) != 4 { return 0 }
+        let qx[32]
+        let qy[32]
+        x509_p256_pubkey(leaf, 0, qx, qy)
+        let r[32]
+        let s[32]
+        let rpos = der_enter(flight, sigpos)
+        der_int_to_fixed(flight, rpos, r, 32)
+        let t3[3]
+        let spos = der_tlv(flight, rpos, t3)
+        der_int_to_fixed(flight, spos, s, 32)
+        return ecdsa_verify(qx, qy, ce, r, s)
+    }
+    // rsa_pss_rsae_sha256: a raw RSA-PSS block over the leaf's 2048-bit RSA modulus
+    if scheme == 0x0804 {
+        if siglen != 256 || x509_rsa_modbytes(leaf, 0) != 256 { return 0 }
+        let nn[256]
+        if x509_rsa_pubkey_len(leaf, 0, nn, 256) != 65537 { return 0 }
+        return rsa_pss_sha256_verify(nn, flight + sigpos, ce)
+    }
+    0
+}
+
 // Full client handshake through server authentication: connects, exchanges hello, derives
 // the handshake keys, decrypts the server flight, and VERIFIES the server CertificateVerify
 // (RFC 8446 4.4.3) with the leaf certificate's key. Returns 1 if the server proved it holds
@@ -117,63 +186,6 @@ fn tls_handshake_auth(host: i64, port: i64, sni: i64, snilen: i64) -> i64 {
     }
     close_fd(fd)
 
-    // leaf certificate public key (P-256 point) from the Certificate message
-    let certoff = tls_flight_cert_offset(flight, flen)
-    if certoff < 0 { return 0 }
-    let entry[2]
-    tls_cert_entry(flight + certoff, 0, entry)          // out[0]=DER offset, out[1]=len
-    let leaf = flight + certoff + entry[0]
-    let spki[1]
-    x509_tbs_spki(leaf, 0, spki)
-    let key[2]
-    x509_spki_key(leaf, spki[0], key)
-    let qx[32]
-    let qy[32]
-    i = 0
-    for i < 32 { poke8(qx + i, peek8(leaf + key[0] + 1 + i)); i = i + 1 }
-    i = 0
-    for i < 32 { poke8(qy + i, peek8(leaf + key[0] + 33 + i)); i = i + 1 }
-
-    // transcript hash through Certificate (everything before CertificateVerify)
-    i = 0
-    for i < cvoff { poke8(tr + trlen + i, peek8(flight + i)); i = i + 1 }
-    let th[32]
-    sha256_hash(tr, trlen + cvoff, th)
-
-    // the signed content: 64 * 0x20 || "TLS 1.3, server CertificateVerify" || 0x00 || th
-    let content = heap_alloc(256)
-    i = 0
-    for i < 64 { poke8(content + i, 0x20); i = i + 1 }
-    let lbl_text: string = "TLS 1.3, server CertificateVerify"
-    let lbl = lbl_text.utf8
-    i = 0
-    for i < 33 { poke8(content + 64 + i, lbl[i]); i = i + 1 }
-    poke8(content + 97, 0)
-    i = 0
-    for i < 32 { poke8(content + 98 + i, peek8(th + i)); i = i + 1 }
-    let ce[32]
-    sha256_hash(content, 130, ce)
-
-    // CertificateVerify body: scheme(2) | sig(uint16 len | signature)
-    let cvbody = flight + cvoff + 4
-    let scheme = (peek8(cvbody) << 8) | peek8(cvbody + 1)
-    let sigpos = cvoff + 4 + 4                           // past scheme(2) + sig length(2)
-    // ecdsa_secp256r1_sha256: the signature is a DER SEQUENCE { r, s } over the leaf P-256 key
-    if scheme == 0x0403 {
-        let r[32]
-        let s[32]
-        let rpos = der_enter(flight, sigpos)
-        der_int_to_fixed(flight, rpos, r, 32)
-        let t3[3]
-        let spos = der_tlv(flight, rpos, t3)
-        der_int_to_fixed(flight, spos, s, 32)
-        return ecdsa_verify(qx, qy, ce, r, s)
-    }
-    // rsa_pss_rsae_sha256: a raw RSA-PSS block over the leaf's RSA modulus
-    if scheme == 0x0804 {
-        let nn[256]
-        x509_rsa_pubkey_len(leaf, 0, nn, 256)
-        return rsa_pss_sha256_verify(nn, flight + sigpos, ce)
-    }
-    0
+    for i in 0..cvoff { poke8(tr + trlen + i, peek8(flight + i)) }
+    tls_verify_cert_verify(tr, trlen, flight, flen)
 }

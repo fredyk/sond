@@ -95,3 +95,38 @@ test "x509 verify: the self-signed GTS Root R1 verifies under its own key (RSA-4
     vtamper(b_gtsr1)
     assert_eq(x509_verify(b_gtsr1, 0, b_gtsr1, 0), 0)
 }
+
+test "a DER integer that does not fit its field never writes outside it" {
+    // The peer chooses these bytes: a signature's r and s, a key's modulus. An INTEGER longer than
+    // the field used to be copied whole, starting BEFORE the buffer.
+    let der[16]
+    poke8(der, 2); poke8(der + 1, 100)
+    let mut i = 0
+    for i < 100 { poke8(der + 2 + i, 0x41); i = i + 1 }
+    let frame[24]
+    i = 0
+    for i < 24 { frame[i] = 0x5a5a5a5a5a5a5a5a; i = i + 1 }
+    der_int_to_fixed(der, 0, frame + 96, 32)
+    i = 0
+    for i < 24 {
+        if i < 12 || i > 15 { assert_eq(frame[i], 0x5a5a5a5a5a5a5a5a) }
+        else { assert_eq(frame[i], 0) }            // and no value at all: a zero r or s never verifies
+        i = i + 1
+    }
+}
+
+test "a DER integer with a sign octet or leading zeros still lands right-aligned" {
+    let der[8]
+    poke8(der, 2); poke8(der + 1, 33); poke8(der + 2, 0)
+    let mut i = 0
+    for i < 32 { poke8(der + 3 + i, 0x80 + i); i = i + 1 }
+    let out[4]
+    der_int_to_fixed(der, 0, out, 32)
+    assert_eq(peek8(out), 0x80)
+    assert_eq(peek8(out + 31), 0x9f)
+    poke8(der + 1, 2); poke8(der + 2, 0x12); poke8(der + 3, 0x34)
+    der_int_to_fixed(der, 0, out, 32)
+    assert_eq(peek8(out), 0)
+    assert_eq(peek8(out + 30), 0x12)
+    assert_eq(peek8(out + 31), 0x34)
+}

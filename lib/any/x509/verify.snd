@@ -31,6 +31,8 @@ fn der_int_to_fixed(buf: i64, intpos: i64, out: i64, flen: i64) {
     if cl > flen {
         if peek8(buf + cs) == 0 { cs = cs + 1; cl = cl - 1 }
     }
+    // Too long for the field (or a nonsense length): the peer chose it, so write no value at all.
+    if cl > flen || cl < 0 { cl = 0 }
     let pad = flen - cl
     let mut i = 0
     for i < pad { poke8(out + i, 0); i = i + 1 }
