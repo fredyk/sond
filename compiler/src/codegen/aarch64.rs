@@ -46,6 +46,15 @@ struct A64 {
     ret_label: String,
     global_names: HashSet<String>,
     global_data: Vec<(String, i64)>,
+    /// String-literal globals: `(name, rodata label)`. The data word is the ADDRESS of the bytes,
+    /// so a `Var` load of the name yields the pointer (what a `string` binding holds).
+    global_str_data: Vec<(String, String)>,
+    /// Word-array table globals `let NAME[N] = [..]` (the crypto constants): `(name, words, N)`,
+    /// emitted as a `.data` table padded to N words.
+    global_array_data: Vec<(String, Vec<i64>, usize)>,
+    /// Globals whose NAME is an ADDRESS, not a value (the array tables): a `Var` must form the
+    /// address (adrp/add) rather than dereference it.
+    global_addr_names: HashSet<String>,
     fn_names: HashSet<String>,
     /// Enclosing loops, innermost last: `(top label, end label)`. A `continue` branches to the
     /// top (re-tests the condition), a `break` to the end.
@@ -72,8 +81,39 @@ impl A64 {
     fn collect_globals(&mut self, globals: &[Global]) {
         for g in globals {
             self.global_names.insert(g.name.clone());
-            // Fold the initializer to its i64, exactly as the x86-64 backend does. This covers plain
-            // literals AND constant integer expressions like `let HCLI_ERR_DNS = 0 - 1` (a
+            // A string-literal global holds the ADDRESS of its interned .rodata bytes. The parser
+            // lowers `let X: string = ".."` to ty=View(u32,n)+init=Str, so match the init (not the
+            // type), exactly as the x86-64 backend does.
+            if let Expr::Str(s) = &g.init {
+                let label = self.intern_string(s);
+                self.global_str_data.push((g.name.clone(), label));
+                continue;
+            }
+            // A word-array table `let NAME[N] = [c0, c1, ..]` (the crypto constants): a `.data`
+            // table of N words; NAME resolves to the base address so `NAME[i]` indexes it. Elements
+            // are constant integers (hex literals in the crypto tables).
+            if let Some(n) = g.array_len {
+                let words: Vec<i64> = match &g.init {
+                    Expr::List(items) => items
+                        .iter()
+                        .map(|e| {
+                            super::const_eval_i64(e).unwrap_or_else(|| {
+                                todo!(
+                                    "aarch64 codegen: array global `{}` needs constant integer elements",
+                                    g.name
+                                )
+                            })
+                        })
+                        .take(n as usize)
+                        .collect(),
+                    other => todo!("aarch64 codegen: array global `{}` init {other:?}", g.name),
+                };
+                self.global_addr_names.insert(g.name.clone());
+                self.global_array_data.push((g.name.clone(), words, n as usize));
+                continue;
+            }
+            // Fold a scalar initializer to its i64, exactly as the x86-64 backend does. This covers
+            // plain literals AND constant integer expressions like `let HCLI_ERR_DNS = 0 - 1` (a
             // `Binary(Sub, 0, 1)`), which the networking stdlib uses for its error codes.
             match super::const_eval_i64(&g.init) {
                 Some(word) => self.global_data.push((g.name.clone(), word)),
@@ -260,6 +300,10 @@ impl A64 {
                 if self.locals.contains_key(name) {
                     let off = self.slot(name);
                     self.line(&format!("    ldur x0, [x29, #{off}]"));
+                } else if self.global_addr_names.contains(name) {
+                    // An array-table global: the name labels storage, so its value is its ADDRESS.
+                    self.line(&format!("    adrp x0, {name}"));
+                    self.line(&format!("    add x0, x0, #:lo12:{name}"));
                 } else if self.global_names.contains(name) {
                     self.line(&format!("    adrp x0, {name}"));
                     self.line(&format!("    ldr x0, [x0, #:lo12:{name}]"));
@@ -504,7 +548,10 @@ impl A64 {
     }
 
     fn emit_data(&mut self) {
-        if self.global_data.is_empty() {
+        if self.global_data.is_empty()
+            && self.global_str_data.is_empty()
+            && self.global_array_data.is_empty()
+        {
             return;
         }
         self.line(".data");
@@ -512,6 +559,21 @@ impl A64 {
         let data = std::mem::take(&mut self.global_data);
         for (name, value) in data {
             self.line(&format!("{name}: .quad {value}"));
+        }
+        // String globals: the word is the address of the interned rodata bytes.
+        let strs = std::mem::take(&mut self.global_str_data);
+        for (name, label) in strs {
+            self.line(&format!("{name}: .quad {label}"));
+        }
+        // Array tables: N words, padded with zeros past the listed elements (zeros are reserved, not
+        // meaningful) so `NAME[i]` is in bounds for every i < N.
+        let arrays = std::mem::take(&mut self.global_array_data);
+        for (name, words, n) in arrays {
+            let mut cells: Vec<String> = words.iter().map(|w| w.to_string()).collect();
+            while cells.len() < n {
+                cells.push("0".to_string());
+            }
+            self.line(&format!("{name}: .quad {}", cells.join(", ")));
         }
     }
 
