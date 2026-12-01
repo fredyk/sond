@@ -265,15 +265,37 @@ impl A64 {
                 let off = self.slot(name);
                 self.line(&format!("    stur x0, [x29, #{off}]"));
             }
-            Stmt::Assign { target, value } => {
-                if let Expr::Var(name) = target {
+            Stmt::Assign { target, value } => match target {
+                Expr::Var(name) => {
                     self.expr(value);
-                    let off = self.slot(name);
-                    self.line(&format!("    stur x0, [x29, #{off}]"));
-                } else {
-                    todo!("aarch64 codegen: assignment target {target:?}");
+                    if self.locals.contains_key(name) {
+                        let off = self.slot(name);
+                        self.line(&format!("    stur x0, [x29, #{off}]"));
+                    } else if self.global_names.contains(name) {
+                        // A mutable module-level scalar (e.g. the SHA hash state H0..H7): store the
+                        // new value back to its .data word.
+                        self.line(&format!("    adrp x1, {name}"));
+                        self.line(&format!("    str x0, [x1, #:lo12:{name}]"));
+                    } else {
+                        panic!("aarch64 codegen: assignment to unknown variable `{name}`");
+                    }
                 }
-            }
+                // `c[i] = v`: store a word at base + index*8 (word-scaled, matching the indexed
+                // read). The net code fills dns_pkt / resolv_buf this way.
+                Expr::Index(base, index) => {
+                    self.expr(base);
+                    self.line("    str x0, [sp, #-16]!"); // push base
+                    self.expr(index);
+                    self.line("    lsl x0, x0, #3"); // index * 8
+                    self.line("    str x0, [sp, #-16]!"); // push scaled index
+                    self.expr(value); // value -> x0
+                    self.line("    ldr x1, [sp], #16"); // scaled index -> x1
+                    self.line("    ldr x2, [sp], #16"); // base -> x2
+                    self.line("    add x1, x2, x1"); // address
+                    self.line("    str x0, [x1]"); // store the value
+                }
+                other => todo!("aarch64 codegen: assignment target {other:?}"),
+            },
             Stmt::Return(Some(e)) => {
                 self.expr(e);
                 self.line(&format!("    b {}", self.ret_label.clone()));
@@ -855,6 +877,27 @@ pub fn cn_priority(handled: i64, from_lead: i64, urgent: i64, age_sec: i64) -> i
             a.contains("ldr x0,") && a.contains("ldr x1,") && a.contains("ldr x2,"),
             "the first three arguments land in x0..x2:\n{a}"
         );
+    }
+
+    #[test]
+    fn assignment_to_a_mutable_global_scalar_stores_to_its_word() {
+        // `let mut H0 = 0` then `H0 = v` (the SHA hash state): the write stores back to the .data
+        // word (adrp/str), not a frame slot, and the read loads it (adrp/ldr).
+        let a = asm("let mut g = 0\npub fn f(v: i64) -> i64 { g = v; g }");
+        assert!(
+            a.contains("adrp x1, g") && a.contains("str x0, [x1, #:lo12:g]"),
+            "the store writes the global word:\n{a}"
+        );
+        assert!(a.contains("ldr x0, [x0, #:lo12:g]"), "the read loads the global word:\n{a}");
+    }
+
+    #[test]
+    fn indexed_assignment_stores_a_word_at_base_plus_index() {
+        // `c[i] = v` on a buffer (the net code fills dns_pkt / resolv_buf this way): the address is
+        // base + index*8 (word-scaled, matching the indexed read) and the value is stored there.
+        let a = asm("pub fn f(c: i64, i: i64, v: i64) { c[i] = v }");
+        assert!(a.contains("lsl x0, x0, #3"), "the index is word-scaled:\n{a}");
+        assert!(a.contains("str x0, [x1]"), "the value is stored at the computed address:\n{a}");
     }
 
     #[test]
