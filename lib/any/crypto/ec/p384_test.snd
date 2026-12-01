@@ -71,6 +71,100 @@ test "bignum: invmod gives a * a^-1 mod p == 1" {
     assert_eq(bn_cmp(got, one), 0)
 }
 
+// dividend mod m the long way, one bit at a time: the reference for the fast one.
+fn slow_mod(dividend: i64, m: i64, out: i64) {
+    let mut rem[25]
+    bn_zero_n(rem, 25)
+    let mut m25[25]
+    bn_copy_n(m25, m, 24)
+    m25[24] = 0
+    let mut bit = 767
+    for {
+        let mut carry = 0
+        let mut i = 0
+        for i < 25 {
+            let v = (rem[i] << 1) | carry
+            rem[i] = v & BN_MASK16
+            carry = v >>> 16
+            i = i + 1
+        }
+        rem[0] = rem[0] | ((dividend[bit >>> 4] >>> (bit & 15)) & 1)
+        if bn_is_ge_n(rem, m25, 25) != 0 { bn_sub_n(rem, m25, rem, 25) }
+        if bit == 0 { break }
+        bit = bit - 1
+    }
+    bn_copy_n(out, rem, 24)
+}
+
+fn mod_agrees(d: i64, m: i64) -> i64 {
+    let mut want[24]
+    let mut got[24]
+    slow_mod(d, m, want)
+    bn_mod(d, m, got)
+    if bn_cmp(want, got) == 0 { 1 } else { 0 }
+}
+
+test "bignum: one step of the reduction takes a whole limb" {
+    // (p-1) * 2^16 + 0xFFFF, the largest there is: the estimate is too big and has to come back.
+    let mut rem[25]
+    let mut one[24]
+    bn_set_small(one, 1)
+    bn_sub_n(P384_P, one, rem, 24)
+    rem[24] = 0
+    bn_mod_step(rem, 0xFFFF, P384_P)
+    // = -2^16 + 0xFFFF = -1 mod p
+    let mut want[24]
+    bn_sub_n(P384_P, one, want, 24)
+    assert_eq(bn_cmp(rem, want), 0)
+    assert_eq(rem[24], 0)
+}
+
+test "bignum: the reduction agrees with the bit-by-bit one" {
+    let mut d[48]
+    let mut i = 0
+    for i < 48 { d[i] = 0; i = i + 1 }
+    assert_eq(mod_agrees(d, P384_P), 1)                      // zero
+    i = 0
+    for i < 24 { d[i] = P384_P[i]; i = i + 1 }
+    assert_eq(mod_agrees(d, P384_P), 1)                      // the modulus itself
+    assert_eq(mod_agrees(d, P384_N), 1)
+    i = 0
+    for i < 24 { d[i + 24] = P384_N[i]; i = i + 1 }
+    assert_eq(mod_agrees(d, P384_P), 1)
+    assert_eq(mod_agrees(d, P384_N), 1)
+    i = 0
+    for i < 48 { d[i] = 0xFFFF; i = i + 1 }
+    assert_eq(mod_agrees(d, P384_P), 1)                      // every limb full
+    assert_eq(mod_agrees(d, P384_N), 1)
+    // Limbs at the edges and in between, for p, n and the smallest modulus the estimate allows.
+    let mut low[24]
+    i = 0
+    for i < 24 { low[i] = 0xFFFF; i = i + 1 }
+    low[23] = 0x8000
+    let mut x = 88172645463325252
+    let mut round = 0
+    let mut bad = 0
+    for round < 60 {
+        i = 0
+        for i < 48 {
+            x = x ^ (x << 13)
+            x = x ^ (x >>> 7)
+            x = x ^ (x << 17)
+            let pick = x & 7
+            d[i] = (x >>> 24) & 0xFFFF
+            if pick == 0 { d[i] = 0 }
+            if pick == 1 { d[i] = 0xFFFF }
+            if pick == 2 { d[i] = 0x8000 }
+            i = i + 1
+        }
+        if mod_agrees(d, P384_P) == 0 { bad = bad + 1 }
+        if mod_agrees(d, P384_N) == 0 { bad = bad + 1 }
+        if mod_agrees(d, low) == 0 { bad = bad + 1 }
+        round = round + 1
+    }
+    assert_eq(bad, 0)
+}
+
 test "bignum: from_bytes / to_bytes round trip" {
     let mut buf[6]
     let mut i = 0
