@@ -138,3 +138,24 @@ test "tls record: a record with no content type is rejected" {
     aead_seal(r_key, r_nonce, r_record, 5, r_content, 16, r_record + 5, r_record + 21)
     assert_eq(tls_open(r_key, r_iv, 0, r_record, 37, r_plain), 0 - 1)
 }
+
+// A full record: 2^14 bytes of content plus the type byte (RFC 8446 section 5.2). A peer that
+// writes a large response sends exactly these.
+let mut r_full[16384]
+let mut r_full_back[16640]
+let mut r_full_record[16640]
+test "tls record: a record full to 2^14 bytes of content opens" {
+    let mut i = 0
+    for i < 32 { poke8(r_key + i, 0x80 + i); i = i + 1 }
+    i = 0
+    for i < 12 { poke8(r_iv + i, 0x40 + i); i = i + 1 }
+    i = 0
+    for i < 16384 { poke8(r_full + i, 1 + (i % 251)); i = i + 1 }
+    let n = tls_seal(r_key, r_iv, 3, 23, r_full, 16384, r_full_record)
+    assert_eq(n, 5 + 16384 + 1 + 16)
+    assert_eq(tls_open(r_key, r_iv, 3, r_full_record, n, r_full_back), (23 << 32) | 16384)
+    i = 0
+    let mut differ = 0
+    for i < 16384 { if peek8(r_full_back + i) != peek8(r_full + i) { differ = differ + 1 }  i = i + 1 }
+    assert_eq(differ, 0)
+}

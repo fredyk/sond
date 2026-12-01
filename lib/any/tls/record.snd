@@ -21,16 +21,15 @@ include "any/crypto/aead/chacha20poly1305.snd"
 // TLSInnerPlaintext scratch, reused per record; sized for a full 2^14-byte record.
 let mut tls_inner[16640]
 
-// The largest inner plaintext (content + type + padding) a single record carries in
-// this v1, bounded by the AEAD's one-call scratch. TLS caps records at 2^14, but the
-// ChaCha20-Poly1305 helper works one buffer at a time, so records stay well under it.
-let TLS_INNER_MAX = 16384
+// The largest inner plaintext (content + type + padding) one record carries: 2^14 + 1 bytes
+// (RFC 8446 section 5.4). It fits the AEAD one-call scratch.
+let TLS_INNER_MAX = 16385
 
 // The most CONTENT one record can carry: the inner plaintext is the content plus the one byte
 // that says what type it is. Anyone splitting a payload into records has to split on THIS
 // number -- `tls_seal` refuses anything above it -- and not on a 2^14 written out by hand
 // somewhere else, which is a number that stops describing this file the moment it moves.
-let TLS_CONTENT_MAX = 16383
+let TLS_CONTENT_MAX = 16384
 
 // Writes the 12-byte per-record nonce into `out`: iv, with `seq` XORed big-endian
 // into the last 8 bytes (the first 4 bytes are the iv unchanged).
