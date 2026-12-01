@@ -642,4 +642,19 @@ pub fn cn_priority(handled: i64, from_lead: i64, urgent: i64, age_sec: i64) -> i
         assert!(a.contains("adrp x0, .Lstr"), ".utf8 yields the rodata address:\n{a}");
         assert!(a.contains("add x0, x0, #:lo12:.Lstr"), "address completed with the low bits:\n{a}");
     }
+
+    #[test]
+    fn integer_global_initializers_are_const_folded() {
+        // The networking stdlib writes its error codes as `let E = 0 - N` (a `Binary(Sub, 0, N)`,
+        // NOT an `Int` literal), e.g. `let HCLI_ERR_DNS = 0 - 1`. collect_globals must fold the
+        // constant integer expression, exactly as the x86-64 backend does, instead of hitting the
+        // `non-integer global` todo!(). Covers negate, the `0 - N` idiom, and nested arithmetic.
+        let a = asm(
+            "let ERR: i64 = 0 - 1001\nlet SHIFT: i64 = 1 * 60 * 60\nlet NEG: i64 = -7\n\
+             pub fn e() -> i64 { ERR }\npub fn s() -> i64 { SHIFT }\npub fn n() -> i64 { NEG }",
+        );
+        assert!(a.contains("ERR: .quad -1001"), "`0 - 1001` folds to -1001:\n{a}");
+        assert!(a.contains("SHIFT: .quad 3600"), "`1 * 60 * 60` folds to 3600:\n{a}");
+        assert!(a.contains("NEG: .quad -7"), "`-7` folds to -7:\n{a}");
+    }
 }
