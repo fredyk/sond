@@ -3615,6 +3615,7 @@ fn obfuscation_off_is_byte_identical_to_the_plain_emit() {
     let plain = emit_program_g(&globals, &structs, &funcs);
     let via_obf = emit_program_obf_g(&globals, &structs, &funcs, &ObfOptions::default());
     assert_eq!(plain, via_obf, "default ObfOptions must not change a single byte of the emit");
+}
 
 #[test]
 fn a_branch_for_another_target_is_not_a_coverage_point() {
