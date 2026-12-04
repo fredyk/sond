@@ -3615,4 +3615,23 @@ fn obfuscation_off_is_byte_identical_to_the_plain_emit() {
     let plain = emit_program_g(&globals, &structs, &funcs);
     let via_obf = emit_program_obf_g(&globals, &structs, &funcs, &ObfOptions::default());
     assert_eq!(plain, via_obf, "default ObfOptions must not change a single byte of the emit");
+
+#[test]
+fn a_branch_for_another_target_is_not_a_coverage_point() {
+    // `if __target_aarch64__ == 1 { ... }` in poll.snd and time.snd is the aarch64 syscall: on an
+    // x86-64 build the condition folds to 0, so no test run there can ever enter it. Counting it
+    // made those modules unable to reach 80 % on x86 however well they were tested. A branch the
+    // target rules out is not code this build can run; a branch that depends on a value still is.
+    let src = "let __target_aarch64__ = 0\n\
+               fn pick(x: i64) -> i64 {\n\
+               if __target_aarch64__ == 1 { return 7 }\n\
+               if x == 1 { return 2 }\n\
+               1\n\
+               }\n\
+               fn main() -> i64 { pick(0) }";
+    let (funcs, globals, structs) = super::testutil::parse_and_lower(src, "host");
+    let asm = emit_program_coverage_g(&globals, &structs, &funcs, None, &|l| format!("f.snd:{l}"));
+    // pick's body and its `x == 1` branch: two (main is the harness's, not measured). The
+    // aarch64 branch is not one.
+    assert!(asm.contains("__cov_total: .quad 2"), "{}", asm.lines().filter(|l| l.contains("__cov_total")).collect::<Vec<_>>().join("\n"));
 }
