@@ -402,10 +402,24 @@ test "x25519: bytes32_eq detects a difference" {
 // field representation achieves and well below what a quadratic one costs, so it
 // answers one question only -- is the field arithmetic in the right complexity
 // class? -- and does not turn into a flaky benchmark on a slow or loaded machine.
+// Work with no field arithmetic in it, a fixed amount: what it takes says how fast this machine
+// is right now. Thread CPU time alone is not enough on a shared host: in a VM the time the host
+// gives to another guest still lands on this thread (gra-02, two gates at once).
+fn x25_reference() -> i64 {
+    let mut acc = 1
+    let mut i = 0
+    for i < 100000 {
+        acc = acc * 6364136223846793005 + i
+        i = i + 1
+    }
+    acc
+}
+
 // Whether a scalar multiplication that took `op_us` is in budget, on a machine where the
-// reference work (x25_reference) took `ref_us`.
+// reference work (x25_reference) took `ref_us`. Measured quiet: ~3500 us against ~800, a ratio
+// near 4.5; a byte-limb field is ~16x that. 30 is ~7x a correct one and under half a byte-limb one.
 fn x25_within_budget(op_us: i64, ref_us: i64) -> i64 {
-    op_us < 12000
+    op_us < 30 * ref_us
 }
 
 // A loaded gate (gra-02 with another gate at once failed it 5 of 5) makes everything slower, the
@@ -431,17 +445,21 @@ test "x25519: a scalar multiplication stays within budget" {
 
     x25519(scalar, point, out)          // warm, so no one-off cost lands in the measurement
 
-    let t0 = x25_now_us()
+    // The best of several of each, side by side: load only ever adds time, and both pay it alike.
+    let mut best_op = 1000000000
+    let mut best_ref = 1000000000
     let mut n = 0
-    for n < 4 {
+    for n < 8 {
+        let t0 = x25_now_us()
         x25519(scalar, point, out)
+        let t1 = x25_now_us()
+        x25_reference()
+        let t2 = x25_now_us()
+        if t1 - t0 < best_op { best_op = t1 - t0 }
+        if t2 - t1 < best_ref { best_ref = t2 - t1 }
         n = n + 1
     }
-    let per_op_us = (x25_now_us() - t0) / 4
-
-    // 12 ms is ~8x the cost of a correct radix-2^25.5 implementation and ~half the
-    // cost of a byte-limb one, so it separates the two without being tight.
-    assert_eq(per_op_us < 12000, 1)
+    assert_eq(x25_within_budget(best_op, best_ref), 1)
 }
 
 // ── Non-canonical u-coordinates ──
