@@ -1229,6 +1229,10 @@ struct Codegen {
     /// act on: `tls_handshake_auth` is 130 lines, and "not fully covered" over it is a reading
     /// task, not a location. Emitted (resolved to file and line) as `__cov_loc_table`.
     cov_lines: Vec<u32>,
+    /// The compiler-seeded markers (`__target_aarch64__`, `__target_android__`, any `__name__`)
+    /// and their folded values. A branch whose condition folds from these alone is decided by
+    /// the target, not by a value: on this build it either always or never runs.
+    target_consts: HashMap<String, i64>,
     /// The function names coverage is scoped to (the code the entry is responsible for).
     /// `None` = no scope was supplied, so cover every non-skipped function. `Some(empty)` is a
     /// scope like any other and covers NOTHING: an entry whose modules are all measured by gates
@@ -1702,6 +1706,12 @@ impl Codegen {
                 break;
             }
         }
+        self.target_consts = env
+            .iter()
+            .filter(|(k, _)| k.len() > 4 && k.starts_with("__") && k.ends_with("__"))
+            .filter(|(k, _)| !self.mut_globals.contains(*k))
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
         for g in globals {
             if self.global_names.contains(&g.name) {
                 panic!("global `{}` is declared more than once", g.name);
@@ -2651,6 +2661,24 @@ fn emit_lock(&mut self, name: &str, body: &Block) {
         self.cov_lines.push(line);
         self.line("    movq __cov_ptr(%rip), %r11");
         self.line(&format!("    movq $1, {}(%r11)", id * 8));
+    }
+
+    /// Emits a branch the target rules out (see `target_consts`): its code is still emitted, so
+    /// the build is the same, but it is not a coverage point -- no run of this build can enter
+    /// it, and counting it held aarch64-aware modules below the threshold on x86-64.
+    pub(crate) fn unreachable_block(&mut self, block: &Block) {
+        let was = self.cov_active;
+        self.cov_active = false;
+        self.block(block);
+        self.cov_active = was;
+    }
+
+    /// `Some(taken)` when `cond` folds from the target markers alone.
+    pub(crate) fn target_decides(&self, cond: &Expr) -> Option<bool> {
+        if self.target_consts.is_empty() {
+            return None;
+        }
+        const_eval_i64_env(cond, &self.target_consts).map(|v| v != 0)
     }
 
     fn block(&mut self, block: &Block) {
