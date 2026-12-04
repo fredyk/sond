@@ -10,8 +10,8 @@
 //! alongside the backend.
 
 use sondc::codegen::{
-    emit_freestanding_g, emit_program_coverage_g, emit_program_debug_g, emit_program_g,
-    emit_shared_aarch64_g, emit_shared_g, emit_uefi_g, emit_windows_g,
+    ObfOptions, emit_freestanding_obf_g, emit_program_coverage_g, emit_program_debug_g,
+    emit_program_obf_g, emit_shared_aarch64_g, emit_shared_obf_g, emit_uefi_g, emit_windows_g,
 };
 use sondc::lexer::tokenize_located;
 use sondc::parser::Parser;
@@ -83,6 +83,54 @@ fn main() -> ExitCode {
     let emit_header = args.iter().any(|a| a == "--emit-header");
     let debug = args.iter().any(|a| a == "--debug");
 
+    // --- Binary obfuscation (anti-piracy; OFF by default, the default build is byte-identical) ---
+    // `--strip` drops the internal/debug symbol table (`.symtab`/`.strtab`) from the artefact. On a
+    // shared object the exported `pub fn` live in the DYNAMIC symbol table (`.dynsym`), which
+    // `--strip-all` keeps, so the C ABI is untouched: only internal/local names disappear. For a
+    // relocatable `--object`, `--strip-all` would also take the globals a linker needs, so there it
+    // drops only the unneeded (local + debug) symbols and keeps the exported ones.
+    // `--obfuscate[=level]` is the umbrella switch (default level 1). Level 1 turns on the cheap,
+    // always-safe transforms (strip + encrypt-strings + rename-internal); level 2 adds control-flow
+    // flattening. Individual `--strip` / `--encrypt-strings` / `--flatten` / `--rename-internal`
+    // flags compose on top, so a build can ask for exactly one.
+    let obf_level: Option<u32> = args.iter().find_map(|a| {
+        if a == "--obfuscate" {
+            Some(1)
+        } else {
+            a.strip_prefix("--obfuscate=").and_then(|v| v.parse().ok())
+        }
+    });
+    let strip = args.iter().any(|a| a == "--strip") || obf_level.is_some();
+    let encrypt_strings = args.iter().any(|a| a == "--encrypt-strings") || obf_level.is_some();
+    let flatten = args.iter().any(|a| a == "--flatten") || obf_level.is_some_and(|l| l >= 2);
+    let rename_internal =
+        args.iter().any(|a| a == "--rename-internal") || obf_level.is_some();
+    // The linker flag that strips a FINAL link (executable / shared object / freestanding): the
+    // dynamic table (and thus every exported `pub fn`) is preserved.
+    let strip_link_args: &[&str] = if strip { &["-Wl,--strip-all"] } else { &[] };
+    // Any obfuscation at all. The build cache is keyed on the source + target only, so an
+    // obfuscated build must never share an entry with the plain one (and a per-build cipher key
+    // makes its output non-reproducible anyway); obfuscated builds skip the cache entirely.
+    let obfuscated = strip || encrypt_strings || flatten || rename_internal;
+    // The codegen-level obfuscation knobs, with a per-build rotating-XOR key for the strings. A
+    // nonzero key so byte 0 is never left in the clear.
+    let obf = ObfOptions {
+        encrypt_strings,
+        flatten,
+        rename_internal,
+        key: obf_key(),
+    };
+    // --- feature flags (conditional compilation) ------------------------------------------------
+    // Isolated, add-only: every `--feature=NAME` (repeatable) turned on for this build. Kept apart
+    // from the positional/`-o` parsing above. The `=NAME` form is why it does not disturb that loop,
+    // which treats anything starting with `-` as a flag to skip. The names gate top-level items in
+    // the parser and `include`/`import` lines in the resolver; a name no `feature NAME;` declares is
+    // rejected once the declared set is known, just below.
+    let active_features = sondc::feature_flags_from_args(&args);
+    let active_feature_set: std::collections::HashSet<String> =
+        active_features.iter().cloned().collect();
+    // --- end feature flags ----------------------------------------------------------------------
+
     // Resolve `include "lib.snd"` directives (source-level, deduped) so multi-file
     // programs (a reusable library and the code that uses it) compile as one. `cov_scope`
     // is the set of functions coverage should measure (the entry's own code, not its
@@ -94,10 +142,12 @@ fn main() -> ExitCode {
     // the user's. The hook used to be set further down, after this phase.
     std::panic::set_hook(Box::new(|_| {}));
     let input_for_resolve = input.clone();
+    let active_for_resolve = active_feature_set.clone();
     let resolved = match std::panic::catch_unwind(move || {
-        sondc::resolve::resolve_includes_scoped_located(std::path::Path::new(
-            &input_for_resolve,
-        ))
+        sondc::resolve::resolve_includes_scoped_located_with_features(
+            std::path::Path::new(&input_for_resolve),
+            &active_for_resolve,
+        )
     })
     .unwrap_or_else(|e| {
         Err(std::io::Error::other(format!(
@@ -113,6 +163,13 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // Reject a `--feature=NAME` that no `feature NAME;` in the tree declares: the command-line twin
+    // of a gate on an undeclared feature. Checked here, where the declared set is finally known.
+    if let Err(e) = sondc::validate_active_features(&active_features, &resolved.declared_features) {
+        eprintln!("sondc: {e}");
+        return ExitCode::FAILURE;
+    }
+    let declared_features = resolved.declared_features.clone();
     let cov_files = resolved.cov_files.clone();
     let mut src = resolved.src;
     let cov_scope = resolved.cov_scope;
@@ -176,10 +233,10 @@ fn main() -> ExitCode {
     // for `--entry-info` alone, and `--emit-header` -- whose stdout `tools/install.sh` redirects
     // straight into the header it PUBLISHES -- kept returning the cache line as the header.
     let solo_pregunta = args.iter().any(|a| sondc::QUERIES.contains(&a.as_str()));
-    let cache_path = if is_test_build || pic16 || solo_pregunta {
+    let cache_path = if is_test_build || pic16 || solo_pregunta || obfuscated {
         None
     } else {
-        build_cache_path(&src, target_tag)
+        build_cache_path(&src, target_tag, &active_features)
     };
     if let Some(cp) = &cache_path
         && cp.exists()
@@ -195,6 +252,8 @@ fn main() -> ExitCode {
     // backtrace, a good oracle explains the rejection. (The hook is already
     // silenced above, before include resolution, which can panic too.)
     let src_for_parse = src.clone();
+    let features_for_parse = active_feature_set.clone();
+    let declared_for_parse = declared_features.clone();
     let (mut funcs, mut globals, mut structs, externs, enums, ports, providers, uses) =
         match std::panic::catch_unwind(move || {
             let (toks, lines, cols) = tokenize_located(&src_for_parse);
@@ -202,6 +261,10 @@ fn main() -> ExitCode {
             // influence, and comparing the two is what catches a parse that quietly dropped some.
             let declared_tests = toks.clone();
             let mut p = Parser::with_positions(toks, lines, cols);
+            // Gate top-level items: an item marked `#[feature(NAME)]` survives only when NAME is
+            // active (negated: only when it is not). The declared set lets the parser reject a gate
+            // on a feature nothing declares.
+            p.set_features(features_for_parse, declared_for_parse);
             let funcs = p.parse_program();
             let globals = p.take_globals();
             let structs = p.take_structs();
@@ -404,17 +467,17 @@ fn main() -> ExitCode {
         } else if windows {
             emit_windows_g(&globals, &structs, &funcs, &externs)
         } else if freestanding {
-            emit_freestanding_g(&globals, &structs, &funcs)
+            emit_freestanding_obf_g(&globals, &structs, &funcs, &obf)
         } else if (shared || object) && target_aarch64 {
             emit_shared_aarch64_g(&globals, &funcs)
         } else if shared || object {
-            emit_shared_g(&globals, &structs, &funcs)
+            emit_shared_obf_g(&globals, &structs, &funcs, &obf)
         } else if coverage {
             emit_program_coverage_g(&globals, &structs, &funcs, cov_scope_arg, &cov_locate)
         } else if debug {
             emit_program_debug_g(&globals, &structs, &funcs)
         } else {
-            emit_program_g(&globals, &structs, &funcs)
+            emit_program_obf_g(&globals, &structs, &funcs, &obf)
         }
     }) {
         Ok(a) => a,
@@ -514,12 +577,14 @@ fn main() -> ExitCode {
         // A console PE, linked by the same mingw toolchain the UEFI target uses. No `--subsystem`
         // flag: console is mingw's default, and it is what a tool that prints wants.
         Command::new("x86_64-w64-mingw32-gcc")
+            .args(strip_link_args)
             .arg(&asm_path)
             .arg("-o")
             .arg(&output)
             .status()
     } else if uefi {
         Command::new("x86_64-w64-mingw32-gcc")
+            .args(strip_link_args)
             .args(["-nostdlib", "-ffreestanding", "-e", "efi_main"])
             .args(["-Wl,--subsystem,10"])
             // The mingw linker defaults to marking the image DYNAMIC_BASE (ASLR)
@@ -553,6 +618,7 @@ fn main() -> ExitCode {
         // internal calls to the other's copy (tests/shared_objects_bind_their_own_calls.rs).
         Command::new("cc")
             .args(["-shared", "-nostdlib", "-Wl,-Bsymbolic"])
+            .args(strip_link_args)
             .arg(&asm_path)
             .arg("-o")
             .arg(&output)
@@ -562,10 +628,20 @@ fn main() -> ExitCode {
         if freestanding {
             cc.args(["-nostdlib", "-static"]);
         }
-        cc.arg(&asm_path).arg("-o").arg(&output).status()
+        cc.args(strip_link_args)
+            .arg(&asm_path)
+            .arg("-o")
+            .arg(&output)
+            .status()
     };
     match status {
         Ok(s) if s.success() => {
+            // A relocatable `--object` is not linked, so the `--strip-all` above never ran on it;
+            // and `--strip-all` would take the global (exported) symbols a linker still needs. Drop
+            // only the unneeded ones (local + debug), keeping the exported `pub fn` for linking.
+            if strip && object {
+                let _ = Command::new("strip").arg("--strip-unneeded").arg(&output).status();
+            }
             let _ = std::fs::remove_file(&asm_path);
             // Populate the cache so the next identical compile is instant.
             if let Some(cp) = &cache_path {
@@ -589,14 +665,24 @@ fn main() -> ExitCode {
 }
 
 /// The cache path for a compile: `~/.cache/sond/build/<hash>-<target>`, where the
-/// hash covers the resolved source, the target, and a fingerprint of `sondc` itself
-/// (so a newer compiler invalidates stale artifacts).
-fn build_cache_path(src: &str, target: &str) -> Option<std::path::PathBuf> {
+/// hash covers the resolved source, the target, the active feature set, and a
+/// fingerprint of `sondc` itself (so a newer compiler invalidates stale artifacts).
+///
+/// The feature set belongs in the key because two builds of the SAME resolved source can differ
+/// only by `--feature`: feature gating of a top-level item happens in the parser, after resolution,
+/// so the spliced source is identical with and without the feature. Leaving it out let the second
+/// build copy the first one's binary.
+fn build_cache_path(src: &str, target: &str, features: &[String]) -> Option<std::path::PathBuf> {
     use std::hash::{Hash, Hasher};
     let home = std::env::var_os("HOME")?;
     let mut h = std::collections::hash_map::DefaultHasher::new();
     src.hash(&mut h);
     target.hash(&mut h);
+    // Order-independent: `--feature a --feature b` and the reverse are the same build.
+    let mut feats = features.to_vec();
+    feats.sort();
+    feats.dedup();
+    feats.hash(&mut h);
     if let Ok(exe) = std::env::current_exe()
         && let Ok(m) = std::fs::metadata(&exe)
     {
@@ -661,6 +747,25 @@ fn parse_output_flag(args: &[String]) -> Option<String> {
         .position(|a| a == "-o")
         .and_then(|i| args.get(i + 1))
         .cloned()
+}
+
+/// A per-build base byte for the rotating string cipher. Drawn from the OS when it will give it and
+/// from the clock when it will not, so two builds of the same source encrypt differently. Forced
+/// nonzero so the first byte of every literal is actually masked.
+fn obf_key() -> u8 {
+    use std::io::Read;
+    let mut b = [0u8; 1];
+    let raw = if let Ok(mut f) = std::fs::File::open("/dev/urandom")
+        && f.read_exact(&mut b).is_ok()
+    {
+        b[0]
+    } else {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| (d.as_nanos() & 0xff) as u8)
+            .unwrap_or(0x5A)
+    };
+    raw | 1
 }
 
 fn default_output(input: &str) -> String {
