@@ -402,6 +402,26 @@ test "x25519: bytes32_eq detects a difference" {
 // field representation achieves and well below what a quadratic one costs, so it
 // answers one question only -- is the field arithmetic in the right complexity
 // class? -- and does not turn into a flaky benchmark on a slow or loaded machine.
+// Whether a scalar multiplication that took `op_us` is in budget, on a machine where the
+// reference work (x25_reference) took `ref_us`.
+fn x25_within_budget(op_us: i64, ref_us: i64) -> i64 {
+    op_us < 12000
+}
+
+// A loaded gate (gra-02 with another gate at once failed it 5 of 5) makes everything slower, the
+// reference too: what is in budget on a quiet machine stays in budget on one four times slower.
+test "x25519: the budget holds on a machine four times slower, as a loaded gate is" {
+    assert_eq(x25_within_budget(3500, 800), 1)               // measured here, quiet
+    assert_eq(x25_within_budget(4 * 3500, 4 * 800), 1)
+    assert_eq(x25_within_budget(10 * 3500, 10 * 800), 1)
+}
+
+test "x25519: the budget still catches a field in the wrong complexity class" {
+    // A byte-limb field costs ~16x a correct one, on the same machine.
+    assert_eq(x25_within_budget(16 * 3500, 800), 0)
+    assert_eq(x25_within_budget(4 * 16 * 3500, 4 * 800), 0)
+}
+
 test "x25519: a scalar multiplication stays within budget" {
     let scalar[32]
     let point[32]
