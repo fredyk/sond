@@ -18,6 +18,12 @@ let mut at_cert[512]
 // CertificateVerify check, which a P-256 certificate can never reach.
 let RSA_CERT_HEX = "30820309308201f1a00302010202143eb108dc42e62b5b1124959156781ce27cafb74c300d06092a864886f70d01010b050030143112301006035504030c096c6f63616c686f7374301e170d3236303930353037343634315a170d3336303930323037343634315a30143112301006035504030c096c6f63616c686f737430820122300d06092a864886f70d01010105000382010f003082010a0282010100afe8e044c9be7a1167044118d1e3348f741f965a752052e488b42ee8b4755fb9f2403c03047318b6950dcc4a5ee360940ffbf661a1485a4f948e36db270b2b2a78f4e2779cf4d33d5f5f5b4060db6db2ea1e48ee4cd0a9e0e964280c8f4989c848238509559dc0a3cb1a7a08dfd1055bdee0428328cc1fd59dac9d95447fdfc7f969ed81199e0523b54846d0804102d4d21b1136e655cbb2b96cc4ee0fe58ed81b0a3697019959af4b3ab70165c220b6addfe9bf5909afebf310dab161f1f292143792ea2bef533064c19f4a8b02d5bac9c5ea5cb090d5be607b059898c563f92038f67f682df3850f1b313871033c5518bd639bc73e2ae743d7f02e0a0a3b830203010001a3533051301d0603551d0e041604149d0bc750363b014fe1fe50485b0cb3ff70345dc3301f0603551d230418301680149d0bc750363b014fe1fe50485b0cb3ff70345dc3300f0603551d130101ff040530030101ff300d06092a864886f70d01010b0500038201010057cedb495a92adc5fbcea3e9815d0761af6084744df7834d7df6a9710863f715370ddba30c79e58c0475f44f29f88674cb46a3a358629295fa280a343655056fbf202a9edd38da0415e8913d29807b6d204402ec95b88f03e04ef4dd60c0d02c8d8f0d76c7dcf978e4b1fe0729e00af8705c47b58e0e7d62e65741cbe60982cda68dccfb1af68a64fb436a38479c3b31cc8bff169be947eb7f2e0827635344052a3c817c30d0c512fc7935d99b32baf9095735ecdcc0e7be727f54fdbdf5d52681a250dc06ada76ea81c1e68873fe461ef40ee830cada6c6818fdf67c655d4ff17b7a69a27c00859e665cf3f1916690a2a71c79f75466fbd15ca577e13b9d2dc"
 let mut at_rsacert[1024]
+// EncryptedExtensions, a self-signed RSA-2048 Certificate (800 bytes up to here) and a
+// CertificateVerify signed by OpenSSL (rsa_pss_rsae_sha256) over the transcript 01020304 || those
+// 800 bytes. The key was thrown away: this is a vector, not a server.
+let RSA_FLIGHT_HEX = "0800000200000b0003160000031200030d30820309308201f1a00302010202146b41a83deffc84b6a1085cc95b1887eb7391a1c1300d06092a864886f70d01010b050030143112301006035504030c09736f6e642e74657374301e170d3236313230313131333434325a170d3336313132383131333434325a30143112301006035504030c09736f6e642e7465737430820122300d06092a864886f70d01010105000382010f003082010a0282010100c403b0a9bb53b844133ae99fd27ae19595a4d31e9a98631abe1c43ce605b6c56685f0c5a2a2b5092f4c870b7b24a0b57f1e799831f272b8e6ab0f35687b51d337629d4759020b9c3d1c719734da54fc4db8297a19f82f5dd9799a417aeb52f0bcf8716a34876ce0ba449b46dfcb82e4abcbaad0a632e10a21797be2ddf5c5532e32de0c5b7e3c5b2fa212a9e8d3b05bb30f3039f279345143c773e5f42200828f184e41baf8bda7c24acd323694fb7fe0e5a7b619428e54a211ed54bf8442c0facfdd32f8942f7b9861601ea1f5251a4fa9e4da1dc535d6ea6451a7bd2654a0d425ab8d5f123b92a48f27ec549c4c03a3d166840aeeabe05d90a4db1b2ad54970203010001a3533051301d0603551d0e0416041424a04ef71bf2498b15c849c6d713ac953c39c744301f0603551d2304183016801424a04ef71bf2498b15c849c6d713ac953c39c744300f0603551d130101ff040530030101ff300d06092a864886f70d01010b050003820101002915bdc185f293dee5eb0e8a17fb867cbe588fd4ee84166772fcf22ae79e5fee0d1b9072e2387253a429cfd8cd3ba307ba3c8f4460b073c149349ea87c46aac48a14c58cd133090f2f8a197c99c7201d151980d78561f0c7815816eda943e928f548d320a2bf096561b136c9239e5089e1770e9b5e6822312ce89ca9d1467478d398ccda3d04acaa07b9ce9cb6b58241bdb94bd7418e8c2694fe4f31190a7c61ab04407245cd4f40a4699716a98053e2ba8dcc15fc2a8beab0f6cadb1c29c20109fcb600f6c3be7a114a16cf54a3f5e3376dceb95f07052cf14ba0d2858d017f116b17ba4deaf63db32b202d82da69cb7df61a70b6d89e0de91aca59bf11ef0d00000f000104080401009cd2377d2fbd831a27682daf0aff60c9fb6dea47a8b9890cda5b34dec04007f9d8e6ceb1de2be66c1dd04cf8235d6dabd00ce6b081dcb3e3688104e326ad64c61d74ea060244a6369a996f92a3b8f5fccfd613255817a008ce069b997d7cea16a5297defb083533ad1c9b981659cd33fd7e6bb66aa8df044222dc92f63527b1e0456b61e073b58466e5d60bd2eb93b076f1b634416aeea78e778c1585eb76979e8655d73b8a3b6308fe2920fe2e687ed6712927ac8f30ed9264b5188a4a54450c0025138fafdca65d93847c896d3213374211ebc23555da3017feff4f2bba30c78ff79689734340d79bf43d384a6a87ac3a337e5a77d7f8eb289e1a67f367e51"
+let RSA_CV_AT = 800
+let RSA_FLIGHT_LEN = 1064
 let mut at_d[32]
 let mut at_k[32]
 let mut at_sh[512]
@@ -554,4 +560,47 @@ test "tls auth: an RSA-PSS CertificateVerify that does not check out is not auth
     let pid = at_serve_flight(sfd, at_flight, fl)
     assert_eq(at_auth(55489), 0)
     at_reap(sfd, pid)
+}
+
+// Loads the OpenSSL flight, changes the byte at `at` to `v` (nothing if `at` < 0), and checks it.
+fn rsa_cv(at: i64, v: i64) -> i64 {
+    assert_eq(atload(RSA_FLIGHT_HEX, at_flight), RSA_FLIGHT_LEN)
+    if at >= 0 { poke8(at_flight + at, v) }
+    poke8(at_tr, 1); poke8(at_tr + 1, 2); poke8(at_tr + 2, 3); poke8(at_tr + 3, 4)
+    let mut i = 0
+    for i < RSA_CV_AT { poke8(at_tr + 4 + i, peek8(at_flight + i)); i = i + 1 }
+    tls_verify_cert_verify(at_tr, 4, at_flight, RSA_FLIGHT_LEN)
+}
+
+test "CertificateVerify: an RSA-PSS signature made by OpenSSL verifies" {
+    assert_eq(rsa_cv(0 - 1, 0), 1)
+}
+
+test "CertificateVerify: one altered RSA signature byte is refused" {
+    assert_eq(rsa_cv(RSA_FLIGHT_LEN - 1, peek8(at_flight + RSA_FLIGHT_LEN - 1) ^ 1), 0)
+}
+
+test "CertificateVerify: a scheme that does not match the key is refused" {
+    assert_eq(rsa_cv(RSA_CV_AT + 4, 4) + rsa_cv(RSA_CV_AT + 5, 3), 0)   // 0x0404, 0x0803: unknown
+    assert_eq(rsa_cv(RSA_CV_AT + 4, 5), 0)                              // 0x0504
+    assert_eq(atload(RSA_FLIGHT_HEX, at_flight), RSA_FLIGHT_LEN)
+    hs_put_u16(at_flight + RSA_CV_AT + 4, 0x0403)                       // ECDSA over an RSA leaf
+    assert_eq(tls_verify_cert_verify(at_tr, 4, at_flight, RSA_FLIGHT_LEN), 0)
+}
+
+test "CertificateVerify: a length that does not match its signature is refused" {
+    assert_eq(rsa_cv(RSA_CV_AT + 7, 255), 0)                            // signature shorter than the body
+    assert_eq(rsa_cv(RSA_CV_AT + 6, 2), 0)                              // longer than the body
+    assert_eq(atload(RSA_FLIGHT_HEX, at_flight), RSA_FLIGHT_LEN)
+    at_u24(at_flight + RSA_CV_AT + 1, 2)                                // no room for a signature
+    assert_eq(tls_verify_cert_verify(at_tr, 4, at_flight, RSA_FLIGHT_LEN), 0)
+    at_u24(at_flight + RSA_CV_AT + 1, 8)                                // a consistent 4-byte "RSA" signature
+    hs_put_u16(at_flight + RSA_CV_AT + 6, 4)
+    assert_eq(tls_verify_cert_verify(at_tr, 4, at_flight, RSA_FLIGHT_LEN), 0)
+}
+
+test "CertificateVerify: a flight without one, or without a Certificate, is refused" {
+    assert_eq(rsa_cv(0 - 1, 0), 1)
+    assert_eq(tls_verify_cert_verify(at_tr, 4, at_flight, RSA_CV_AT), 0)
+    assert_eq(tls_verify_cert_verify(at_tr, 4, at_flight + RSA_CV_AT, RSA_FLIGHT_LEN - RSA_CV_AT), 0)
 }

@@ -1229,6 +1229,10 @@ struct Codegen {
     /// act on: `tls_handshake_auth` is 130 lines, and "not fully covered" over it is a reading
     /// task, not a location. Emitted (resolved to file and line) as `__cov_loc_table`.
     cov_lines: Vec<u32>,
+    /// The compiler-seeded markers (`__target_aarch64__`, `__target_android__`, any `__name__`)
+    /// and their folded values. A branch whose condition folds from these alone is decided by
+    /// the target, not by a value: on this build it either always or never runs.
+    target_consts: HashMap<String, i64>,
     /// The function names coverage is scoped to (the code the entry is responsible for).
     /// `None` = no scope was supplied, so cover every non-skipped function. `Some(empty)` is a
     /// scope like any other and covers NOTHING: an entry whose modules are all measured by gates
@@ -1484,6 +1488,14 @@ impl Codegen {
         let mut int_i = 0usize;
         let mut sse_i = 0usize;
         let mut stack_i = 0usize;
+        // Bytes pushed BEFORE `pushq %rbp`, which lift every incoming stack argument by that much:
+        // the `--shared` C-ABI boundary saves `%r15` and a padding slot (two 8-byte pushes) ahead of
+        // the frame, so a `pub` function entered from the host finds its 7th+ argument at
+        // 32(%rbp)/40(%rbp), not 16/24. Reading the old 16(%rbp) returned the saved %r15 and the
+        // return address as if they were arguments (a C caller of an 8-arg `pub fn` got garbage and
+        // faulted). A hidden callee has no such preamble, so its base stays 16. (Interrupt handlers
+        // push ISR_SAVED_REGS here too, but they are entered by hardware and take no stack args.)
+        let pre_rbp = if shared_boundary { 16 } else { 0 };
         for p in &func.params {
             let off = self.locals[&p.name];
             let is_f = is_float_type(&p.ty);
@@ -1494,7 +1506,7 @@ impl Codegen {
                 self.line(&format!("    movq {}, {off}(%rbp)", ARG_REGS[int_i]));
                 int_i += 1;
             } else {
-                let stack_off = 16 + stack_i * 8;
+                let stack_off = 16 + pre_rbp + stack_i * 8;
                 stack_i += 1;
                 if is_f {
                     self.line(&format!("    movsd {stack_off}(%rbp), %xmm0"));
@@ -1669,6 +1681,37 @@ impl Codegen {
     /// records its `.data` label. A non-constant initializer is an error.
     fn set_globals(&mut self, globals: &[Global]) {
         self.mut_globals = crate::check::mutable_globals(globals);
+        // Pre-resolve constant scalar globals so a later initializer can read an earlier one —
+        // in particular the compiler-seeded `__target_*__` marker — regardless of source order.
+        // A global whose initializer const-folds (given what is known so far) is a compile-time
+        // constant; iterate to a fixpoint so a constant depending on another resolves once its
+        // dependency is known.
+        let mut env: HashMap<String, i64> = HashMap::new();
+        loop {
+            let mut progress = false;
+            for g in globals {
+                if env.contains_key(&g.name) || matches!(g.init, Expr::Str(_)) || g.array_len.is_some()
+                {
+                    continue;
+                }
+                if let Some(Type::View(_, _)) = &g.ty {
+                    continue;
+                }
+                if let Some(v) = const_eval_i64_env(&g.init, &env) {
+                    env.insert(g.name.clone(), v);
+                    progress = true;
+                }
+            }
+            if !progress {
+                break;
+            }
+        }
+        self.target_consts = env
+            .iter()
+            .filter(|(k, _)| k.len() > 4 && k.starts_with("__") && k.ends_with("__"))
+            .filter(|(k, _)| !self.mut_globals.contains(*k))
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
         for g in globals {
             if self.global_names.contains(&g.name) {
                 panic!("global `{}` is declared more than once", g.name);
@@ -1733,7 +1776,7 @@ impl Codegen {
                         .map(|e| match e {
                             // A string literal contributes the address of its interned bytes.
                             Expr::Str(text) => GlobalWord::Label(self.intern_string(text)),
-                            _ => GlobalWord::Num(self.const_eval(e).unwrap_or_else(|| {
+                            _ => GlobalWord::Num(const_eval_i64_env(e, &env).unwrap_or_else(|| {
                                 panic!("global array `{}` needs constant elements", g.name)
                             })),
                         })
@@ -1762,7 +1805,7 @@ impl Codegen {
                 self.global_data.push((g.name.clone(), bits as i64));
                 continue;
             }
-            let value = self.const_eval(&g.init).unwrap_or_else(|| {
+            let value = const_eval_i64_env(&g.init, &env).unwrap_or_else(|| {
                 panic!(
                     "global `{}` initializer must be a constant: initialize it to 0 \
                      and assign the computed value inside a function (e.g. in efi_main)",
@@ -1789,39 +1832,10 @@ impl Codegen {
         }
     }
 
-    /// Folds a constant integer expression (used for global initializers).
+    /// Folds a constant integer expression (used for global initializers). Delegates to the
+    /// backend-agnostic [`const_eval_i64`] so the x86-64 and AArch64 backends fold identically.
     fn const_eval(&self, e: &Expr) -> Option<i64> {
-        match e {
-            Expr::Int(n) => Some(*n),
-            Expr::Bool(b) => Some(*b as i64),
-            Expr::Unary(op, inner) => {
-                let v = self.const_eval(inner)?;
-                Some(match op {
-                    UnOp::Neg => v.wrapping_neg(),
-                    UnOp::BitNot => !v,
-                    UnOp::Not => (v == 0) as i64,
-                })
-            }
-            Expr::Binary(op, l, r) => {
-                let a = self.const_eval(l)?;
-                let b = self.const_eval(r)?;
-                Some(match op {
-                    BinOp::Add => a.wrapping_add(b),
-                    BinOp::Sub => a.wrapping_sub(b),
-                    BinOp::Mul => a.wrapping_mul(b),
-                    BinOp::Div if b != 0 => a.wrapping_div(b),
-                    BinOp::Mod if b != 0 => a.wrapping_rem(b),
-                    BinOp::BitAnd => a & b,
-                    BinOp::BitOr => a | b,
-                    BinOp::BitXor => a ^ b,
-                    BinOp::Shl => a.wrapping_shl(b as u32),
-                    BinOp::Shr => a.wrapping_shr(b as u32),
-                    BinOp::LShr => (a as u64).wrapping_shr(b as u32) as i64,
-                    _ => return None,
-                })
-            }
-            _ => None,
-        }
+        const_eval_i64(e)
     }
 
     /// Emits `spawn f(args)` (RFC-0010 Layer B): run the call on a real OS thread.
@@ -2649,6 +2663,24 @@ fn emit_lock(&mut self, name: &str, body: &Block) {
         self.line(&format!("    movq $1, {}(%r11)", id * 8));
     }
 
+    /// Emits a branch the target rules out (see `target_consts`): its code is still emitted, so
+    /// the build is the same, but it is not a coverage point -- no run of this build can enter
+    /// it, and counting it held aarch64-aware modules below the threshold on x86-64.
+    pub(crate) fn unreachable_block(&mut self, block: &Block) {
+        let was = self.cov_active;
+        self.cov_active = false;
+        self.block(block);
+        self.cov_active = was;
+    }
+
+    /// `Some(taken)` when `cond` folds from the target markers alone.
+    pub(crate) fn target_decides(&self, cond: &Expr) -> Option<bool> {
+        if self.target_consts.is_empty() {
+            return None;
+        }
+        const_eval_i64_env(cond, &self.target_consts).map(|v| v != 0)
+    }
+
     fn block(&mut self, block: &Block) {
         // One coverage mark per BASIC BLOCK (this block's entry). A block runs all-or-nothing;
         // each `if`/`match` branch is emitted as its own block (recursive `block()` call) and
@@ -3186,6 +3218,8 @@ fn emit_lock(&mut self, name: &str, body: &Block) {
     }
 }
 
+pub mod aarch64;
+pub use aarch64::emit_shared_aarch64_g;
 mod builtins;
 mod expr;
 pub mod pic16;
@@ -3225,5 +3259,72 @@ fn assigned_vars_in_expr(e: &Expr, out: &mut HashSet<String>) {
     crate::check::nested_blocks(e, &mut inner);
     for blk in inner {
         assigned_vars(blk, out);
+    }
+}
+
+/// Folds a constant integer expression to its `i64` value, or `None` if it is not a compile-time
+/// integer constant. Backend-agnostic (no target state), so every backend evaluates a global
+/// initializer like `let HCLI_ERR_DNS = 0 - 1` identically. Arithmetic wraps on overflow, matching
+/// Sond's run-time `i64` semantics; division/modulo by zero is treated as non-constant (`None`).
+pub(crate) fn const_eval_i64(e: &Expr) -> Option<i64> {
+    const_eval_i64_env(e, &HashMap::new())
+}
+
+/// Const-fold an expression to an i64, resolving bare identifiers from `env` (constant globals
+/// evaluated earlier). This is what lets a global initializer read an earlier constant global —
+/// in particular the compiler-seeded target constant — so `let SYS_socket = if __target_aarch64__
+/// == 1 { 198 } else { 41 }` folds to the right syscall number per target at compile time. With an
+/// empty env it is exactly the old literal folder, so no existing constant changes meaning.
+pub(crate) fn const_eval_i64_env(e: &Expr, env: &HashMap<String, i64>) -> Option<i64> {
+    match e {
+        Expr::Int(n) => Some(*n),
+        Expr::Bool(b) => Some(*b as i64),
+        Expr::Var(name) => env.get(name).copied(),
+        Expr::Unary(op, inner) => {
+            let v = const_eval_i64_env(inner, env)?;
+            Some(match op {
+                UnOp::Neg => v.wrapping_neg(),
+                UnOp::BitNot => !v,
+                UnOp::Not => (v == 0) as i64,
+            })
+        }
+        Expr::Binary(op, l, r) => {
+            let a = const_eval_i64_env(l, env)?;
+            let b = const_eval_i64_env(r, env)?;
+            Some(match op {
+                BinOp::Add => a.wrapping_add(b),
+                BinOp::Sub => a.wrapping_sub(b),
+                BinOp::Mul => a.wrapping_mul(b),
+                BinOp::Div if b != 0 => a.wrapping_div(b),
+                BinOp::Mod if b != 0 => a.wrapping_rem(b),
+                BinOp::BitAnd => a & b,
+                BinOp::BitOr => a | b,
+                BinOp::BitXor => a ^ b,
+                BinOp::Shl => a.wrapping_shl(b as u32),
+                BinOp::Shr => a.wrapping_shr(b as u32),
+                BinOp::LShr => (a as u64).wrapping_shr(b as u32) as i64,
+                BinOp::Eq => (a == b) as i64,
+                BinOp::Ne => (a != b) as i64,
+                BinOp::Lt => (a < b) as i64,
+                BinOp::Gt => (a > b) as i64,
+                BinOp::Le => (a <= b) as i64,
+                BinOp::Ge => (a >= b) as i64,
+                BinOp::And => ((a != 0) && (b != 0)) as i64,
+                BinOp::Or => ((a != 0) || (b != 0)) as i64,
+                _ => return None,
+            })
+        }
+        // A const `if`: fold the condition, then const-fold the taken branch's tail. Only a pure
+        // `{ tail }` branch (no statements) is a constant, which is all a target selector needs.
+        Expr::If { cond, then_branch, else_branch } => {
+            let c = const_eval_i64_env(cond, env)?;
+            let branch = if c != 0 { Some(then_branch.as_ref()) } else { else_branch.as_deref() };
+            let block = branch?;
+            if !block.stmts.is_empty() {
+                return None;
+            }
+            const_eval_i64_env(block.tail.as_ref()?, env)
+        }
+        _ => None,
     }
 }

@@ -27,7 +27,20 @@ fn pollfd_revents(arr: i64, i: i64) -> i64 {
 }
 
 // poll(arr, nfds, timeout_ms). Returns # of fds with events, 0 on timeout, <0 on error.
+// The aarch64 generic ABI (Android included) has no poll(2); there it goes through ppoll(2),
+// which takes a `struct timespec*` and a signal mask instead of a millisecond count. A negative
+// timeout means "block indefinitely", which ppoll expresses as a NULL timespec. Same semantics,
+// same return, so every caller (poll_readable, the HTTP relay) is unchanged on both targets.
 fn poll_fds(arr: i64, nfds: i64, timeout_ms: i64) -> i64 {
+    if __target_aarch64__ == 1 {
+        if timeout_ms < 0 {
+            return syscall(SYS_ppoll, arr, nfds, 0, 0, 8)
+        }
+        let ts[2]
+        poke64(ts, timeout_ms / 1000)                   // tv_sec
+        poke64(ts + 8, (timeout_ms % 1000) * 1000000)   // tv_nsec
+        return syscall(SYS_ppoll, arr, nfds, ts, 0, 8)
+    }
     syscall(SYS_poll, arr, nfds, timeout_ms)
 }
 

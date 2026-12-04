@@ -196,3 +196,71 @@ test "rsa pkcs1v15 sha384 4096: real vector verifies to 1, tampered to 0" {
     poke8(t_hash + 47, peek8(t_hash + 47) ^ 0x01)
     assert_eq(rsa_pkcs1v15_sha384_verify_4096(t_n, t_sig, t_hash), 0)
 }
+
+// base^65537 mod n the long way: one bit-by-bit reduction per step. The reference for the fast one.
+fn slow_modexp(base: i64, n: i64, res: i64) {
+    let acc[128]
+    let tmp[128]
+    let b0[128]
+    bn_reduce(base, n, b0)
+    bn_copy(acc, b0)
+    let mut i = 0
+    for i < 16 { bn_mulmod(acc, acc, n, tmp); bn_copy(acc, tmp); i = i + 1 }
+    bn_mulmod(acc, b0, n, res)
+}
+
+fn modexp_agrees(base: i64, n: i64) -> i64 {
+    let want[128]
+    let got[128]
+    slow_modexp(base, n, want)
+    bn_modexp_65537(base, n, got)
+    if bn_cmp(want, got) == 0 { 1 } else { 0 }
+}
+
+test "modexp: the fast path agrees with the bit-by-bit one at the edges" {
+    let n[128]
+    let b[128]
+    let mut x = 88172645463325252
+    let mut i = 0
+    for i < 128 {
+        x = x ^ (x << 13)
+        x = x ^ (x >>> 7)
+        x = x ^ (x << 17)
+        n[i] = x & 0xFFFFFFFF
+        b[i] = (x >>> 32) & 0xFFFFFFFF
+        i = i + 1
+    }
+    n[0] = n[0] | 1
+    n[127] = n[127] | 0x80000000
+    b[127] = b[127] & 0x7FFFFFFF
+    assert_eq(modexp_agrees(b, n), 1)                        // an ordinary base
+    i = 0
+    for i < 128 { b[i] = 0xFFFFFFFF; i = i + 1 }
+    assert_eq(modexp_agrees(b, n), 1)                        // a base above the modulus
+    bn_copy(b, n)
+    b[0] = b[0] - 1
+    assert_eq(modexp_agrees(b, n), 1)                        // n - 1
+    i = 0
+    for i < 128 { b[i] = 0; n[i] = 0xFFFFFFFF; i = i + 1 }
+    assert_eq(modexp_agrees(b, n), 1)                        // zero
+    b[0] = 2
+    assert_eq(modexp_agrees(b, n), 1)                        // every limb of the modulus full
+    b[127] = 0xFFFFFFFF
+    assert_eq(modexp_agrees(b, n), 1)
+    i = 1
+    for i < 128 { n[i] = 0; i = i + 1 }
+    n[0] = 3
+    assert_eq(modexp_agrees(b, n), 1)                        // a tiny modulus
+}
+
+test "modexp: an even modulus is no RSA modulus, and gives zero" {
+    // The modulus comes from the peer's certificate. Zero never encodes a valid signature block.
+    let n[128]
+    let b[128]
+    let res[128]
+    let mut i = 0
+    for i < 128 { n[i] = 0xFFFFFFFE; b[i] = 7; res[i] = 9; i = i + 1 }
+    bn_modexp_65537(b, n, res)
+    i = 0
+    for i < 128 { assert_eq(res[i], 0); i = i + 1 }
+}

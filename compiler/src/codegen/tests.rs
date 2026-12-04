@@ -223,6 +223,34 @@ fn a_shared_pub_function_seeds_the_arena_at_the_c_abi_boundary() {
 }
 
 #[test]
+fn a_shared_pub_function_reads_stack_args_past_the_arena_preamble() {
+    // The `--shared` C-ABI boundary pushes two 8-byte slots (the host's %r15 + padding) BEFORE
+    // `pushq %rbp`, so the incoming 7th/8th arguments sit at 32(%rbp)/40(%rbp), not 16/24. Reading
+    // the un-shifted 16(%rbp) handed the callee the saved %r15 and the return address as if they
+    // were arguments: a C caller of an 8-arg `pub fn` (e.g. net's cn_http_get_auth) got garbage
+    // pointers and faulted. This pins the offset to the post-preamble slots.
+    let mut p = Parser::new(tokenize(
+        "pub fn probe(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64) -> i64 { g + h }",
+    ));
+    let funcs = p.parse_program();
+    let globals = p.take_globals();
+    let structs = p.take_structs();
+    let asm = emit_shared_g(&globals, &structs, &funcs);
+    assert!(
+        asm.contains("movq 32(%rbp), %rax"),
+        "the 7th arg is read past the arena preamble, at 32(%rbp):\n{asm}"
+    );
+    assert!(
+        asm.contains("movq 40(%rbp), %rax"),
+        "the 8th arg is read at 40(%rbp):\n{asm}"
+    );
+    assert!(
+        !asm.contains("movq 16(%rbp), %rax"),
+        "it must NOT read an argument from 16(%rbp) (the saved %r15 slot):\n{asm}"
+    );
+}
+
+#[test]
 fn par_runs_every_peer_on_a_thread_and_joins_before_continuing() {
     // `par w(a,0) ~~ w(a,1) ~~ w(a,2)` spawns each peer on its own OS thread and joins ALL
     // of them before the next statement. Each peer writes 1 into a distinct slot of a shared
@@ -3492,6 +3520,64 @@ fn f64_global_with_a_decimal_is_bit_exact() {
     assert_eq!(compile_and_run(src), 42);
 }
 
+// ---- aarch64 backend: the unified `for` loop (conditional + infinite) and break/continue ----
+// The aarch64 core backend handled only the shape that desugaring happened to avoid; `for <cond>`,
+// `for {}`, `break` and `continue` hit `todo!()`. These assert the loop shape in the emitted
+// assembly — there is no aarch64 assembler or qemu on the host, so the compile+link+run is
+// verified in Roubaix. (`.Lendfor` does not contain the substring `.Lfor`, so the back-edge
+// assertion `b .Lfor` never matches an end-label branch.)
+
+#[test]
+fn aarch64_emits_a_conditional_for_loop() {
+    let funcs = Parser::new(tokenize(
+        "fn f() -> i64 { let mut i = 0\nlet mut s = 0\nfor i < 5 { s = s + i\ni = i + 1 }\ns }",
+    ))
+    .parse_program();
+    let asm = emit_shared_aarch64_g(&[], &funcs);
+    assert!(asm.contains(".Lfor"), "emits a loop-top label:\n{asm}");
+    assert!(asm.contains(".Lendfor"), "emits a loop-end label:\n{asm}");
+    assert!(asm.contains("cbz x0, .Lendfor"), "a false condition exits the loop:\n{asm}");
+    assert!(asm.contains("b .Lfor"), "a back-edge returns to the loop top:\n{asm}");
+}
+
+#[test]
+fn aarch64_emits_an_infinite_for_with_break() {
+    let funcs = Parser::new(tokenize(
+        "fn f() -> i64 { let mut i = 0\nfor { i = i + 1\nif i == 3 { break } }\ni }",
+    ))
+    .parse_program();
+    let asm = emit_shared_aarch64_g(&[], &funcs);
+    assert!(asm.contains(".Lfor"), "emits a loop-top label:\n{asm}");
+    assert!(asm.contains("b .Lendfor"), "break jumps to the loop end:\n{asm}");
+    assert!(asm.contains("b .Lfor"), "a back-edge returns to the loop top:\n{asm}");
+}
+
+#[test]
+fn aarch64_nested_for_loops_allocate_inner_locals() {
+    // The inner `let j` lives in a loop body: the frame must reserve a slot for it or the emitter
+    // panics on an unknown variable. Also exercises nested loops and an inner `break`.
+    let funcs = Parser::new(tokenize(
+        "fn f() -> i64 { let mut i = 0\nlet mut r = 0\nfor i < 3 { let mut j = 0\nfor j < 3 { if j == 1 { break }\nr = r + 1\nj = j + 1 }\ni = i + 1 }\nr }",
+    ))
+    .parse_program();
+    let asm = emit_shared_aarch64_g(&[], &funcs);
+    assert!(asm.matches(".Lfor").count() >= 4, "two loops, each a top label and a back-edge:\n{asm}");
+    assert!(asm.contains("b .Lendfor"), "the inner break targets a loop end:\n{asm}");
+}
+
+#[test]
+fn aarch64_continue_jumps_to_the_loop_top() {
+    // A desugared range-for weaves the counter increment in before every `continue`, so a
+    // `continue` only needs to branch to the loop top (which re-tests the condition).
+    let funcs = Parser::new(tokenize(
+        "fn f() -> i64 { let mut v = 0\nfor i in 0..10 { if i == 4 { continue }\nv = v + 1 }\nv }",
+    ))
+    .parse_program();
+    let asm = emit_shared_aarch64_g(&[], &funcs);
+    assert!(asm.contains(".Lfor"), "emits a loop-top label:\n{asm}");
+    assert!(asm.contains("b .Lfor"), "continue branches to the loop top:\n{asm}");
+}
+
 // --- Binary obfuscation (anti-piracy) codegen-level assertions ---
 
 /// The emitted host-program assembly for `src` under the given obfuscation options.
@@ -3529,4 +3615,24 @@ fn obfuscation_off_is_byte_identical_to_the_plain_emit() {
     let plain = emit_program_g(&globals, &structs, &funcs);
     let via_obf = emit_program_obf_g(&globals, &structs, &funcs, &ObfOptions::default());
     assert_eq!(plain, via_obf, "default ObfOptions must not change a single byte of the emit");
+}
+
+#[test]
+fn a_branch_for_another_target_is_not_a_coverage_point() {
+    // `if __target_aarch64__ == 1 { ... }` in poll.snd and time.snd is the aarch64 syscall: on an
+    // x86-64 build the condition folds to 0, so no test run there can ever enter it. Counting it
+    // made those modules unable to reach 80 % on x86 however well they were tested. A branch the
+    // target rules out is not code this build can run; a branch that depends on a value still is.
+    let src = "let __target_aarch64__ = 0\n\
+               fn pick(x: i64) -> i64 {\n\
+               if __target_aarch64__ == 1 { return 7 }\n\
+               if x == 1 { return 2 }\n\
+               1\n\
+               }\n\
+               fn main() -> i64 { pick(0) }";
+    let (funcs, globals, structs) = super::testutil::parse_and_lower(src, "host");
+    let asm = emit_program_coverage_g(&globals, &structs, &funcs, None, &|l| format!("f.snd:{l}"));
+    // pick's body and its `x == 1` branch: two (main is the harness's, not measured). The
+    // aarch64 branch is not one.
+    assert!(asm.contains("__cov_total: .quad 2"), "{}", asm.lines().filter(|l| l.contains("__cov_total")).collect::<Vec<_>>().join("\n"));
 }

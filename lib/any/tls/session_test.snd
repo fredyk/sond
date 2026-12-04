@@ -288,6 +288,52 @@ test "a handshake against a real server yields a session that carries data both 
     syscall(SYS_wait4, pid, st, 0, 0)
 }
 
+// One handshake against a server that shows the trusted certificate but whose CertificateVerify is
+// spoiled: `wrongkey` signs with another private key, `mode` is a TLSSRV_CV_*. The chain and the
+// Finished stay valid in all of them, so only the proof of possession can refuse the peer.
+fn connect_to_impostor(port: i64, wrongkey: i64, mode: i64) -> i64 {
+    let certlen = tlssrv_setup()
+    roots[0] = tlssrv_cert()
+    if wrongkey == 1 { poke8(tlssrv_d + 31, peek8(tlssrv_d + 31) ^ 1) }
+    tlssrv_cv_mode = mode
+    let both = serve_one(port, certlen)
+    let pid = both >> 32
+    let sfd = both & 0xffffffff
+    tlssrv_cv_mode = 0
+    let host: string = "127.0.0.1"
+    let sni: string = "sond.test"
+    let now: string = "20270101000000"
+    let sess = tls_connect(host.utf8, port, sni.utf8, 9, 0, 0, roots, 1, now.utf8)
+    if sess != 0 { tls_close(sess) }
+    close_fd(sfd)
+    let st[1]
+    syscall(SYS_wait4, pid, st, 0, 0)
+    sess
+}
+
+test "a server that shows a trusted certificate without holding its key gives no session" {
+    // A certificate is public: anyone on the path can replay it. The Finished only proves the peer
+    // ran the key exchange, so without this check the impostor gets the request and its token.
+    assert_eq(connect_to_impostor(55511, 1, 0), 0)
+}
+
+test "a server that skips CertificateVerify gives no session" {
+    assert_eq(connect_to_impostor(55512, 0, TLSSRV_CV_OMIT), 0)
+}
+
+test "an altered CertificateVerify signature gives no session" {
+    assert_eq(connect_to_impostor(55513, 0, TLSSRV_CV_FLIP), 0)
+}
+
+test "a CertificateVerify under a scheme the client did not offer gives no session" {
+    assert_eq(connect_to_impostor(55514, 0, TLSSRV_CV_SCHEME), 0)
+    assert_eq(connect_to_impostor(55515, 0, TLSSRV_CV_PKCS1), 0)
+}
+
+test "a CertificateVerify whose signature length disagrees with the message gives no session" {
+    assert_eq(connect_to_impostor(55516, 0, TLSSRV_CV_LENGTH), 0)
+}
+
 test "an upgrade on a socket the caller connected refuses a chain that names another host" {
     // The STARTTLS shape: the TCP connection is already up (a PostgreSQL SSLRequest has just
     // been answered on it) and only the handshake is asked for. The certificate says sond.test,

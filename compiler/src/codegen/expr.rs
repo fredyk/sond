@@ -494,8 +494,9 @@ impl Codegen {
 
         // Save string-literal state before either branch runs.
         let pre_if = self.save_string_state();
+        let decided = self.target_decides(cond);
 
-        self.block(then_b);
+        if decided == Some(false) { self.unreachable_block(then_b) } else { self.block(then_b) }
         // State after then branch is now in self.*
         let post_then = self.save_string_state();
 
@@ -503,7 +504,7 @@ impl Codegen {
         self.line(&format!("{else_l}:"));
         match else_b {
             Some(eb) => {
-                self.block(eb);
+                if decided == Some(true) { self.unreachable_block(eb) } else { self.block(eb) }
                 // State after else branch is in self.*
                 let post_else = self.save_string_state();
                 self.merge_string_branches(

@@ -24,6 +24,12 @@ let O_APPEND = 1024
 let EFBIG = 27
 
 fn open_file(path: i64, flags: i64, mode: i64) -> i64 {
+    // The aarch64 generic ABI (Android included) has no open(2); it has openat(2), which takes a
+    // directory fd first. AT_FDCWD resolves a relative path against the current directory, so
+    // openat(AT_FDCWD, path, flags, mode) is exactly open(path, flags, mode).
+    if __target_aarch64__ == 1 {
+        return syscall(SYS_openat, AT_FDCWD, path, flags, mode)
+    }
     syscall(SYS_open, path, flags, mode)
 }
 

@@ -11,7 +11,7 @@
 
 use sondc::codegen::{
     ObfOptions, emit_freestanding_obf_g, emit_program_coverage_g, emit_program_debug_g,
-    emit_program_obf_g, emit_shared_obf_g, emit_uefi_g, emit_windows_g,
+    emit_program_obf_g, emit_shared_aarch64_g, emit_shared_obf_g, emit_uefi_g, emit_windows_g,
 };
 use sondc::lexer::tokenize_located;
 use sondc::parser::Parser;
@@ -66,6 +66,20 @@ fn main() -> ExitCode {
     // The PIC16 target (16F684): emit MPASM/gpasm assembly and assemble it into a flashable
     // Intel HEX, the smallest target profile, an 8-bit microcontroller.
     let pic16 = args.iter().any(|a| a == "--pic16");
+    // `--target <arch>`: the code-generation target. Default x86-64 (the host). `aarch64` emits
+    // ARM64 for the C-ABI library path (`--shared`/`--object`), so a Sond core can be linked into
+    // an Android/arm64 app. The host has no ARM assembler, so the `.s` is written for a cross/NDK
+    // `cc` unless one is named in `SONDC_AARCH64_CC`.
+    // `--target android` is `aarch64` plus the bionic runtime: Android's kernel is Linux, so the
+    // aarch64 syscall numbers apply, but there is no `/etc/resolv.conf`, so DNS falls back to a
+    // default resolver. Both facts reach the stdlib as compiler-seeded constants below.
+    let target = args
+        .iter()
+        .position(|a| a == "--target")
+        .and_then(|i| args.get(i + 1))
+        .map(String::as_str);
+    let target_android = target == Some("android");
+    let target_aarch64 = target_android || target == Some("aarch64");
     let emit_header = args.iter().any(|a| a == "--emit-header");
     let debug = args.iter().any(|a| a == "--debug");
 
@@ -169,6 +183,17 @@ fn main() -> ExitCode {
     if debug {
         src.push_str(sondc::debug_agent::SOURCE);
     }
+
+    // Seed the target as two constant globals so the stdlib can select per-target at compile time
+    // (the const-fold pre-pass resolves them regardless of source order): `__target_aarch64__`
+    // picks the aarch64 syscall numbers in syscall-nums.snd, and `__target_android__` switches the
+    // bionic paths (DNS fallback, openat/ppoll). Appended after the spans are captured, so error
+    // positions in the user's own source are unaffected. Present (as 0) in every build, which also
+    // makes the compilation cache distinguish an aarch64/android build from the host one.
+    src.push_str(&format!(
+        "\nlet __target_aarch64__ = {}\nlet __target_android__ = {}\n",
+        target_aarch64 as i32, target_android as i32
+    ));
 
     // Compilation cache: keyed on the resolved source, the target, and a
     // fingerprint of the compiler itself. On a hit, copy the cached binary and
@@ -443,6 +468,8 @@ fn main() -> ExitCode {
             emit_windows_g(&globals, &structs, &funcs, &externs)
         } else if freestanding {
             emit_freestanding_obf_g(&globals, &structs, &funcs, &obf)
+        } else if (shared || object) && target_aarch64 {
+            emit_shared_aarch64_g(&globals, &funcs)
         } else if shared || object {
             emit_shared_obf_g(&globals, &structs, &funcs, &obf)
         } else if coverage {
@@ -497,6 +524,51 @@ fn main() -> ExitCode {
     if let Err(e) = std::fs::write(&asm_path, &asm) {
         eprintln!("sondc: cannot write {asm_path}: {e}");
         return ExitCode::FAILURE;
+    }
+
+    // AArch64 target: the host has no ARM assembler, so link only when a cross/NDK `cc` is named
+    // in `SONDC_AARCH64_CC` (e.g. the NDK's `aarch64-linux-android31-clang`). Otherwise keep the
+    // `.s` and tell the caller to assemble it on the Android toolchain. Same C ABI as `--shared`.
+    if target_aarch64 {
+        match std::env::var("SONDC_AARCH64_CC") {
+            Ok(cc) if !cc.is_empty() => {
+                let args: Vec<String> = if object {
+                    vec!["-c".into(), asm_path.clone(), "-o".into(), output.clone()]
+                } else {
+                    vec![
+                        "-shared".into(),
+                        "-nostdlib".into(),
+                        "-Wl,-Bsymbolic".into(),
+                        asm_path.clone(),
+                        "-o".into(),
+                        output.clone(),
+                    ]
+                };
+                match Command::new(&cc).args(&args).status() {
+                    Ok(s) if s.success() => {
+                        let _ = std::fs::remove_file(&asm_path);
+                        println!("sondc: wrote aarch64 binary `{output}` (via {cc})");
+                        return ExitCode::SUCCESS;
+                    }
+                    Ok(_) => {
+                        eprintln!("sondc: aarch64 assembler/linker ({cc}) failed");
+                        return ExitCode::FAILURE;
+                    }
+                    Err(e) => {
+                        eprintln!("sondc: could not run {cc}: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            _ => {
+                println!(
+                    "sondc: wrote aarch64 assembly `{asm_path}` \
+                     (set SONDC_AARCH64_CC to an ARM64 cc to assemble+link, \
+                     or assemble it on the Android/NDK toolchain)"
+                );
+                return ExitCode::SUCCESS;
+            }
+        }
     }
 
     // UEFI apps are PE32+/EFI (Microsoft ABI), linked with a PE toolchain;

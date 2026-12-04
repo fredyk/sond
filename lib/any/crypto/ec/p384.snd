@@ -7,8 +7,7 @@
 // limbs (little-endian) stored one per i64 word. A 384-bit value uses 24
 // limbs; a 768-bit product uses 48 limbs. Every limb product is 16x16 = 32
 // bits and a full multiply column accumulates at most 24 of them, so nothing
-// overflows a signed i64. Modular reduction is plain binary long division
-// (shift and conditional subtract), which is simple and exact. Curve points
+// overflows a signed i64. Modular reduction is long division, a limb at a time. Curve points
 // use Jacobian coordinates so a scalar multiply needs a single field
 // inversion at the very end.
 
@@ -110,34 +109,39 @@ fn bn_mul(a: i64, b: i64, out: i64) {
     }
 }
 
-// out (24 limbs) = dividend (48 limbs) mod m (24 limbs), binary long division.
+// rem (25 limbs, the last one zero, below m) = (rem * 2^16 + limb) mod m, for an m whose top limb
+// is at least 0x8000. The quotient limb is estimated from the top two limbs of what is divided and
+// the top one of m, which is then never too small and at most two too big (Knuth, algorithm D).
+fn bn_mod_step(rem: i64, limb: i64, m: i64) {
+    let mut i = 24
+    for i > 0 { rem[i] = rem[i - 1]; i = i - 1 }
+    rem[0] = limb
+    let mut q = ((rem[24] << 16) | rem[23]) / m[23]
+    if q > BN_MASK16 { q = BN_MASK16 }
+    let mut borrow = 0
+    i = 0
+    for i < 24 {
+        let t = rem[i] - q * m[i] - borrow
+        let low = t & BN_MASK16
+        rem[i] = low
+        borrow = (low - t) >>> 16
+        i = i + 1
+    }
+    let mut top = rem[24] - borrow
+    for top < 0 { top = top + bn_add_n(rem, m, rem, 24) }
+    rem[24] = top
+}
+
+// out (24 limbs) = dividend (48 limbs) mod m (24 limbs, the top one at least 0x8000), a limb at a
+// time: a verification does thousands of these, and a bit at a time each took 768 compares.
 fn bn_mod(dividend: i64, m: i64, out: i64) {
     let mut rem[25]
     bn_zero_n(rem, 25)
-    let mut m25[25]
-    bn_copy_n(m25, m, 24)
-    m25[24] = 0
-    let mut bit = 767
+    let mut i = 47
     for {
-        // rem <<= 1
-        let mut carry = 0
-        let mut i = 0
-        for i < 25 {
-            let v = (rem[i] << 1) | carry
-            rem[i] = v & BN_MASK16
-            carry = v >>> 16
-            i = i + 1
-        }
-        // bring in bit `bit` of the dividend
-        let limb = bit >>> 4
-        let bp = bit & 15
-        let db = (dividend[limb] >>> bp) & 1
-        rem[0] = rem[0] | db
-        if bn_is_ge_n(rem, m25, 25) != 0 {
-            bn_sub_n(rem, m25, rem, 25)
-        }
-        if bit == 0 { break }
-        bit = bit - 1
+        bn_mod_step(rem, dividend[i], m)
+        if i == 0 { break }
+        i = i - 1
     }
     bn_copy_n(out, rem, 24)
 }

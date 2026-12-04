@@ -14,23 +14,23 @@
 // Values come from the kernel's own table (asm/unistd_64.h), never from memory: a wrong number
 // does not fail to compile, it calls a DIFFERENT syscall.
 
-let SYS_read = 0
-let SYS_write = 1
+let SYS_read = if __target_aarch64__ == 1 { 63 } else { 0 }
+let SYS_write = if __target_aarch64__ == 1 { 64 } else { 1 }
 let SYS_open = 2
-let SYS_close = 3
+let SYS_close = if __target_aarch64__ == 1 { 57 } else { 3 }
 let SYS_stat = 4
 let SYS_fstat = 5
 let SYS_lstat = 6
 let SYS_poll = 7
-let SYS_lseek = 8
-let SYS_mmap = 9
+let SYS_lseek = if __target_aarch64__ == 1 { 62 } else { 8 }
+let SYS_mmap = if __target_aarch64__ == 1 { 222 } else { 9 }
 let SYS_mprotect = 10
 let SYS_munmap = 11
 let SYS_brk = 12
 let SYS_rt_sigaction = 13
 let SYS_rt_sigprocmask = 14
 let SYS_rt_sigreturn = 15
-let SYS_ioctl = 16
+let SYS_ioctl = if __target_aarch64__ == 1 { 29 } else { 16 }
 let SYS_pread64 = 17
 let SYS_pwrite64 = 18
 let SYS_readv = 19
@@ -47,23 +47,23 @@ let SYS_dup = 32
 let SYS_dup2 = 33
 let SYS_readlink = 89
 let SYS_getuid = 102
-let SYS_nanosleep = 35
+let SYS_nanosleep = if __target_aarch64__ == 1 { 101 } else { 35 }
 let SYS_getpid = 39
-let SYS_socket = 41
-let SYS_connect = 42
-let SYS_accept = 43
-let SYS_sendto = 44
-let SYS_recvfrom = 45
-let SYS_sendmsg = 46
-let SYS_recvmsg = 47
-let SYS_shutdown = 48
-let SYS_bind = 49
-let SYS_listen = 50
-let SYS_getsockname = 51
+let SYS_socket = if __target_aarch64__ == 1 { 198 } else { 41 }
+let SYS_connect = if __target_aarch64__ == 1 { 203 } else { 42 }
+let SYS_accept = if __target_aarch64__ == 1 { 202 } else { 43 }
+let SYS_sendto = if __target_aarch64__ == 1 { 206 } else { 44 }
+let SYS_recvfrom = if __target_aarch64__ == 1 { 207 } else { 45 }
+let SYS_sendmsg = if __target_aarch64__ == 1 { 211 } else { 46 }
+let SYS_recvmsg = if __target_aarch64__ == 1 { 212 } else { 47 }
+let SYS_shutdown = if __target_aarch64__ == 1 { 210 } else { 48 }
+let SYS_bind = if __target_aarch64__ == 1 { 200 } else { 49 }
+let SYS_listen = if __target_aarch64__ == 1 { 201 } else { 50 }
+let SYS_getsockname = if __target_aarch64__ == 1 { 204 } else { 51 }
 let SYS_getpeername = 52
 let SYS_socketpair = 53
-let SYS_setsockopt = 54
-let SYS_getsockopt = 55
+let SYS_setsockopt = if __target_aarch64__ == 1 { 208 } else { 54 }
+let SYS_getsockopt = if __target_aarch64__ == 1 { 209 } else { 55 }
 let SYS_clone = 56
 let SYS_fork = 57
 let SYS_vfork = 58
@@ -72,7 +72,7 @@ let SYS_exit = 60
 let SYS_wait4 = 61
 let SYS_kill = 62
 let SYS_uname = 63
-let SYS_fcntl = 72
+let SYS_fcntl = if __target_aarch64__ == 1 { 25 } else { 72 }
 let SYS_truncate = 76
 let SYS_getcwd = 79
 let SYS_chdir = 80
@@ -92,7 +92,15 @@ let SYS_time = 201
 let SYS_futex = 202
 let SYS_getdents64 = 217
 let SYS_set_tid_address = 218
-let SYS_clock_gettime = 228
+let SYS_clock_gettime = if __target_aarch64__ == 1 { 113 } else { 228 }
 let SYS_set_robust_list = 273
-let SYS_splice = 275
-let SYS_getrandom = 318
+let SYS_splice = if __target_aarch64__ == 1 { 76 } else { 275 }
+let SYS_getrandom = if __target_aarch64__ == 1 { 278 } else { 318 }
+
+// Per-target syscalls whose ARGUMENTS also differ, so the call sites (io.snd, net.snd) branch on
+// __target_aarch64__ to use these when targeting aarch64/Android. x86-64 has `open`/`poll`; the
+// aarch64 generic ABI has only `openat`/`ppoll`, which take an extra dirfd / a timespec+sigmask.
+let SYS_openat = if __target_aarch64__ == 1 { 56 } else { 257 }
+let SYS_ppoll = if __target_aarch64__ == 1 { 73 } else { 271 }
+// `openat` resolves a relative path against the current directory with this special dirfd.
+let AT_FDCWD = 0 - 100

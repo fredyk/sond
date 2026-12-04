@@ -321,3 +321,15 @@ test "a name that cannot be encoded never reaches the network through dns_resolv
     // being built, before any socket is used.
     assert(dns_resolve(HOST_LONGLABEL.utf8) < 0)
 }
+
+test "an injected resolver is stored and takes priority, and clears back to none" {
+    // The host shell injects the resolver the app should use (on Android, read from
+    // ConnectivityManager). dns_set_server stores it, and a 0 clears it so normal resolution
+    // (resolv.conf, then the Android reserve) applies again. Left at 0 so later tests that read an
+    // empty resolv.conf still see "no server".
+    assert_eq(dns_injected_server, 0)
+    dns_set_server(dns_parse_ipv4("9.9.9.9".utf8))
+    assert_eq(dns_injected_server, dns_parse_ipv4("9.9.9.9".utf8))
+    dns_set_server(0)
+    assert_eq(dns_injected_server, 0)
+}

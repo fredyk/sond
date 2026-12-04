@@ -190,22 +190,81 @@ fn bn_reduce(a: i64, n: i64, out: i64) {
     bn_mod(prod, n, out)
 }
 
-// out (128 limbs) = base^65537 mod n.  65537 = 2^16 + 1, so this is
-// ((((base^2)^2)...^2) with 16 squarings) * base, all mod n.
-fn bn_modexp_65537(base: i64, n: i64, out: i64) {
-    let mut acc[128]
-    let mut tmp[128]
-    let mut b0[128]
-    bn_reduce(base, n, b0)           // b0 = base mod n
-    bn_copy(acc, b0)
+// -n^-1 mod 2^32 for an odd n, by Newton: each step doubles the bits that are right (an odd n is
+// its own inverse mod 8, so 3 -> 6 -> 12 -> 24 -> 48).
+fn bn_mont_n0inv(n: i64) -> i64 {
+    let n0 = n[0] & RSA_LOWMASK
+    let mut x = n0
     let mut i = 0
+    for i < 4 { x = (x * (2 - n0 * x)) & RSA_LOWMASK; i = i + 1 }
+    (0 - x) & RSA_LOWMASK
+}
+
+// out = a * b * 2^-4096 mod n (Montgomery, one word of `b` at a time), for an odd n and a * b below
+// n * 2^4096. Reducing word by word is what makes a verification fast: the binary long division
+// of bn_mod takes a compare and a subtract of the whole number for every single bit.
+fn bn_montmul(a: i64, b: i64, n: i64, n0inv: i64, out: i64) {
+    let mut t[130]
+    let mut i = 0
+    for i < 130 { t[i] = 0; i = i + 1 }
+    i = 0
+    for i < 128 {
+        let bi = b[i] & RSA_LOWMASK
+        let mut carry = 0
+        let mut j = 0
+        for j < 128 {
+            let s = t[j] + a[j] * bi + carry
+            t[j] = s & RSA_LOWMASK
+            carry = s >>> 32
+            j = j + 1
+        }
+        let top = t[128] + carry
+        t[128] = top & RSA_LOWMASK
+        t[129] = top >>> 32
+
+        let m = (t[0] * n0inv) & RSA_LOWMASK
+        carry = (t[0] + m * n[0]) >>> 32            // the low word is zero by the choice of m
+        j = 1
+        for j < 128 {
+            let s = t[j] + m * n[j] + carry
+            t[j - 1] = s & RSA_LOWMASK
+            carry = s >>> 32
+            j = j + 1
+        }
+        let top2 = t[128] + carry
+        t[127] = top2 & RSA_LOWMASK
+        t[128] = t[129] + (top2 >>> 32)
+        i = i + 1
+    }
+    if bn_ge_65(t, n) == 1 { bn_sub_65(t, n) }
+    bn_copy(out, t)
+}
+
+// out (128 limbs) = base^65537 mod n.  65537 = 2^16 + 1: sixteen squarings and one multiply. An even n
+// is no RSA modulus (and has no Montgomery form): it gives zero, which verifies nothing.
+fn bn_modexp_65537(base: i64, n: i64, out: i64) {
+    let mut i = 0
+    if (n[0] & 1) == 0 {
+        for i < 128 { out[i] = 0; i = i + 1 }
+        return 0
+    }
+    let n0inv = bn_mont_n0inv(n)
+    let mut b0[128]
+    bn_copy(b0, base)
+    // acc = base * 2^4096 mod n: the one long division left
+    let mut prod[256]
+    i = 0
+    for i < 128 { prod[i] = 0; prod[i + 128] = b0[i]; i = i + 1 }
+    let mut acc[128]
+    bn_mod(prod, n, acc)
+    let mut tmp[128]
+    i = 0
     for i < 16 {
-        bn_mulmod(acc, acc, n, tmp)  // acc = acc^2 mod n
+        bn_montmul(acc, acc, n, n0inv, tmp)
         bn_copy(acc, tmp)
         i = i + 1
     }
-    bn_mulmod(acc, b0, n, tmp)       // result = acc * base mod n, in tmp
-    bn_copy(out, tmp)
+    bn_montmul(acc, b0, n, n0inv, out)  // acc carries 2^4096 and the multiply takes it away
 }
 
 // ── PKCS#1 v1.5 SHA-256 verification ─────────────────────────────────────────
