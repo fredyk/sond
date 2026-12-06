@@ -1,0 +1,412 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// lib/any/crypto/pqc/mlkem.snd: ML-KEM-768 (FIPS 203), the module-lattice KEM that the
+// TLS 1.3 hybrid group X25519MLKEM768 pairs with x25519.
+//
+// Public API (byte buffers; sizes in the constants below):
+//   mlkem768_keygen_internal(d32, z32, ek, dk)   FIPS 203 Algorithm 16
+//   mlkem768_encaps_internal(ek, m32, ss32, ct)  Algorithm 17
+//   mlkem768_decaps(dk, ct, ss32)                Algorithms 18 and 21
+//   mlkem768_ek_check(ek) -> 1|0                 section 7.2, modulus check
+//   mlkem768_dk_check(dk) -> 1|0                 section 7.3, hash check
+// The randomness of KeyGen (d, z) and Encaps (m) is the caller's: 32 bytes each from a
+// CSPRNG.
+//
+// Arithmetic is the specification's own, in plain integers mod q = 3329: every coefficient
+// is kept in [0, q), so a product fits easily in i64 and no reduction trick (Montgomery,
+// Barrett) is needed for correctness. Polynomials are 256 i64 words. The scratch space is
+// module-level, so one KEM operation runs at a time per process (Sond servers fork per
+// connection).
+//
+// Decaps compares the re-encrypted ciphertext with the received one without branching on
+// the result and picks the real or the rejection key with a mask (implicit rejection,
+// Algorithm 18 step 9-10).
+
+include "any/crypto/hash/sha3.snd"
+
+let MLKEM768_EK_BYTES = 1184
+let MLKEM768_DK_BYTES = 2400
+let MLKEM768_CT_BYTES = 1088
+let MLKEM768_SS_BYTES = 32
+
+let MK_Q = 3329
+let MK_K = 3
+let MK_DU = 10
+let MK_DV = 4
+let MK_POLY_BYTES = 384          // 256 coefficients of 12 bits
+let MK_PKE_EK_BYTES = 1184       // 384 * k + 32
+let MK_PKE_DK_BYTES = 1152       // 384 * k
+let MK_C1_BYTES = 960            // 32 * du * k
+let MK_SAMPLE_BYTES = 1008       // 6 SHAKE128 blocks: almost always enough for SampleNTT
+let MK_XOF_MAX = 3192             // 19 blocks, inside mk_xof's 3200 bytes
+
+let mut mk_ready = 0
+let mut mk_zetas[128]            // 17^BitRev7(i) mod q
+let mut mk_gammas[128]           // 17^(2 BitRev7(i) + 1) mod q
+
+let mut mk_A[2304]               // the k x k matrix A_hat, row-major, 256 words per entry
+let mut mk_s[768]                // s_hat / y_hat / the decoded secret
+let mut mk_e[768]                // e / e1
+let mut mk_t[768]                // t_hat
+let mut mk_u[768]                // u
+let mut mk_p[256]                // one polynomial of scratch
+let mut mk_q[256]                // another one
+let mut mk_v[256]                // v
+let mut mk_xof[400]              // SampleNTT stream: MK_SAMPLE_BYTES and its regrowth, up to MK_XOF_MAX
+let mut mk_prf[24]               // PRF output, 64 * eta = 128 bytes
+let mut mk_seed[8]               // rho || j || i, sigma || N
+let mut mk_g[16]                 // G output, 64 bytes
+let mut mk_gin[8]                // G input, up to 64 bytes
+let mut mk_m[8]                  // decrypted message
+let mut mk_ct2[140]              // re-encrypted ciphertext, 1088 bytes
+let mut mk_jin[140]              // z || c for J, 1120 bytes
+let mut mk_kbar[4]               // rejection key
+let mut mk_ekbuf[150]            // re-encoded ek for the modulus check
+let mut mk_h[4]                  // H(ek)
+
+fn mk_bitrev7(x: i64) -> i64 {
+    let mut r = 0
+    for b in 0..7 {
+        r = r | (((x >>> b) & 1) << (6 - b))
+    }
+    r
+}
+
+fn mk_pow17(e: i64) -> i64 {
+    let mut r = 1
+    for k in 0..e { r = (r * 17) % MK_Q }
+    r
+}
+
+fn mk_init() {
+    if mk_ready == 1 { return }
+    for i in 0..128 {
+        mk_zetas[i] = mk_pow17(mk_bitrev7(i))
+        mk_gammas[i] = mk_pow17(2 * mk_bitrev7(i) + 1)
+    }
+    mk_ready = 1
+}
+
+fn mk_poly(base: i64, i: i64) -> i64 { base + i * 256 * 8 }
+
+// Algorithm 9: NTT, in place.
+fn mk_ntt(f: i64) {
+    let mut i = 1
+    let mut len = 128
+    for len >= 2 {
+        let mut start = 0
+        for start < 256 {
+            let zeta = mk_zetas[i & 127]
+            i = i + 1
+            let mut j = start
+            for j < start + len {
+                let t = (zeta * f[j + len]) % MK_Q
+                f[j + len] = (f[j] + MK_Q - t) % MK_Q
+                f[j] = (f[j] + t) % MK_Q
+                j = j + 1
+            }
+            start = start + 2 * len
+        }
+        len = len / 2
+    }
+}
+
+// Algorithm 10: NTT^-1, in place.
+fn mk_intt(f: i64) {
+    let mut i = 127
+    let mut len = 2
+    for len <= 128 {
+        let mut start = 0
+        for start < 256 {
+            let zeta = mk_zetas[i & 127]
+            i = i - 1
+            let mut j = start
+            for j < start + len {
+                let t = f[j]
+                f[j] = (t + f[j + len]) % MK_Q
+                f[j + len] = (zeta * (f[j + len] + MK_Q - t)) % MK_Q
+                j = j + 1
+            }
+            start = start + 2 * len
+        }
+        len = len * 2
+    }
+    for j in 0..256 { f[j] = (f[j] * 3303) % MK_Q }
+}
+
+// Algorithms 11 and 12: h += f * g in the NTT domain.
+fn mk_mul_acc(h: i64, f: i64, g: i64) {
+    for i in 0..128 {
+        let a0 = f[2 * i]
+        let a1 = f[2 * i + 1]
+        let b0 = g[2 * i]
+        let b1 = g[2 * i + 1]
+        let c0 = (a0 * b0 + ((a1 * b1) % MK_Q) * mk_gammas[i]) % MK_Q
+        let c1 = (a0 * b1 + a1 * b0) % MK_Q
+        h[2 * i] = (h[2 * i] + c0) % MK_Q
+        h[2 * i + 1] = (h[2 * i + 1] + c1) % MK_Q
+    }
+}
+
+fn mk_zero(f: i64) {
+    for j in 0..256 { f[j] = 0 }
+}
+
+fn mk_add(f: i64, g: i64) {
+    for j in 0..256 { f[j] = (f[j] + g[j]) % MK_Q }
+}
+
+// Algorithm 5 (d < 12) and its d = 12 case: 256 d-bit little-endian values.
+fn mk_encode(out: i64, f: i64, d: i64) {
+    let nbytes = 32 * d
+    for b in 0..nbytes { poke8(out + b, 0) }
+    let mut bit = 0
+    for i in 0..256 {
+        let v = f[i]
+        for j in 0..d {
+            let byte = out + (bit >>> 3)
+            poke8(byte, peek8(byte) | (((v >>> j) & 1) << (bit & 7)))
+            bit = bit + 1
+        }
+    }
+}
+
+// Algorithm 6: the inverse of mk_encode; for d = 12 the value is taken mod q.
+fn mk_decode(f: i64, inp: i64, d: i64) {
+    let mut bit = 0
+    for i in 0..256 {
+        let mut v = 0
+        for j in 0..d {
+            v = v | (((peek8(inp + (bit >>> 3)) >>> (bit & 7)) & 1) << j)
+            bit = bit + 1
+        }
+        f[i] = if d == 12 { v % MK_Q } else { v }
+    }
+}
+
+// Compress_d (4.7): round(2^d / q * x) mod 2^d, for x in [0, q).
+fn mk_compress(f: i64, d: i64) {
+    for i in 0..256 {
+        f[i] = (((f[i] << d) + 1664) / MK_Q) & ((1 << d) - 1)
+    }
+}
+
+// Decompress_d (4.8): round(q / 2^d * y).
+fn mk_decompress(f: i64, d: i64) {
+    for i in 0..256 {
+        f[i] = (f[i] * MK_Q + (1 << (d - 1))) >>> d
+    }
+}
+
+// Algorithm 7: SampleNTT from SHAKE128(rho || j || i). The stream is squeezed in one go;
+// in the rare case it runs out the whole squeeze is redone longer (a SHAKE output is a
+// prefix of every longer one, so the result is the same as an incremental squeeze).
+fn mk_sample_ntt(f: i64, rho: i64, j: i64, i: i64) {
+    for b in 0..32 { poke8(mk_seed + b, peek8(rho + b)) }
+    poke8(mk_seed + 32, j)
+    poke8(mk_seed + 33, i)
+    let mut have = MK_SAMPLE_BYTES
+    for {
+        shake128(mk_seed, 34, mk_xof, have)
+        let mut n = 0
+        let mut pos = 0
+        for n < 256 && pos + 3 <= have {
+            let c0 = peek8(mk_xof + pos)
+            let c1 = peek8(mk_xof + pos + 1)
+            let c2 = peek8(mk_xof + pos + 2)
+            let d1 = c0 + 256 * (c1 & 15)
+            let d2 = (c1 >>> 4) + 16 * c2
+            if d1 < MK_Q { f[n] = d1; n = n + 1 }
+            if d2 < MK_Q && n < 256 { f[n] = d2; n = n + 1 }
+            pos = pos + 3
+        }
+        if n == 256 { return }
+        if have + 168 > MK_XOF_MAX { return }
+        have = have + 168
+    }
+}
+
+// Algorithm 8 with eta = 2, from PRF_2(seed, nonce) = SHAKE256(seed || nonce, 128).
+fn mk_sample_cbd(f: i64, seed: i64, nonce: i64) {
+    for b in 0..32 { poke8(mk_seed + b, peek8(seed + b)) }
+    poke8(mk_seed + 32, nonce)
+    shake256(mk_seed, 33, mk_prf, 128)
+    for i in 0..256 {
+        let bits = (peek8(mk_prf + (i >>> 1)) >>> ((i & 1) * 4)) & 15
+        let x = (bits & 1) + ((bits >>> 1) & 1)
+        let y = ((bits >>> 2) & 1) + ((bits >>> 3) & 1)
+        f[i] = (x + MK_Q - y) % MK_Q
+    }
+}
+
+fn mk_expand_a(rho: i64) {
+    for i in 0..MK_K {
+        for j in 0..MK_K {
+            mk_sample_ntt(mk_poly(mk_A, i * MK_K + j), rho, j, i)
+        }
+    }
+}
+
+// Algorithm 13: K-PKE.KeyGen from (rho, sigma) = G(d || k); writes ek_pke and dk_pke.
+fn mk_pke_keygen(d: i64, ek: i64, dkpke: i64) {
+    for b in 0..32 { poke8(mk_gin + b, peek8(d + b)) }
+    poke8(mk_gin + 32, MK_K)
+    sha3_512_hash(mk_gin, 33, mk_g)
+    let rho = mk_g
+    let sigma = mk_g + 32
+    mk_expand_a(rho)
+    let mut nonce = 0
+    for i in 0..MK_K {
+        mk_sample_cbd(mk_poly(mk_s, i), sigma, nonce)
+        nonce = nonce + 1
+    }
+    for i in 0..MK_K {
+        mk_sample_cbd(mk_poly(mk_e, i), sigma, nonce)
+        nonce = nonce + 1
+    }
+    for i in 0..MK_K {
+        mk_ntt(mk_poly(mk_s, i))
+        mk_ntt(mk_poly(mk_e, i))
+    }
+    for i in 0..MK_K {
+        let t = mk_poly(mk_t, i)
+        mk_zero(t)
+        for j in 0..MK_K {
+            mk_mul_acc(t, mk_poly(mk_A, i * MK_K + j), mk_poly(mk_s, j))
+        }
+        mk_add(t, mk_poly(mk_e, i))
+        mk_encode(ek + i * MK_POLY_BYTES, t, 12)
+        mk_encode(dkpke + i * MK_POLY_BYTES, mk_poly(mk_s, i), 12)
+    }
+    for b in 0..32 { poke8(ek + MK_PKE_DK_BYTES + b, peek8(rho + b)) }
+}
+
+// Algorithm 14: K-PKE.Encrypt(ek_pke, m, r) into ct.
+fn mk_pke_encrypt(ek: i64, m: i64, r: i64, ct: i64) {
+    for i in 0..MK_K {
+        mk_decode(mk_poly(mk_t, i), ek + i * MK_POLY_BYTES, 12)
+    }
+    mk_expand_a(ek + MK_PKE_DK_BYTES)
+    let mut nonce = 0
+    for i in 0..MK_K {
+        mk_sample_cbd(mk_poly(mk_s, i), r, nonce)
+        nonce = nonce + 1
+    }
+    for i in 0..MK_K {
+        mk_sample_cbd(mk_poly(mk_e, i), r, nonce)
+        nonce = nonce + 1
+    }
+    mk_sample_cbd(mk_q, r, nonce)
+    for i in 0..MK_K { mk_ntt(mk_poly(mk_s, i)) }
+    for i in 0..MK_K {
+        let u = mk_poly(mk_u, i)
+        mk_zero(u)
+        for j in 0..MK_K {
+            mk_mul_acc(u, mk_poly(mk_A, j * MK_K + i), mk_poly(mk_s, j))
+        }
+        mk_intt(u)
+        mk_add(u, mk_poly(mk_e, i))
+        mk_compress(u, MK_DU)
+        mk_encode(ct + i * 32 * MK_DU, u, MK_DU)
+    }
+    mk_zero(mk_v)
+    for j in 0..MK_K {
+        mk_mul_acc(mk_v, mk_poly(mk_t, j), mk_poly(mk_s, j))
+    }
+    mk_intt(mk_v)
+    mk_add(mk_v, mk_q)
+    mk_decode(mk_p, m, 1)
+    mk_decompress(mk_p, 1)
+    mk_add(mk_v, mk_p)
+    mk_compress(mk_v, MK_DV)
+    mk_encode(ct + MK_C1_BYTES, mk_v, MK_DV)
+}
+
+// Algorithm 15: K-PKE.Decrypt(dk_pke, ct) into m (32 bytes).
+fn mk_pke_decrypt(dkpke: i64, ct: i64, m: i64) {
+    mk_zero(mk_p)
+    for i in 0..MK_K {
+        let u = mk_poly(mk_u, i)
+        mk_decode(u, ct + i * 32 * MK_DU, MK_DU)
+        mk_decompress(u, MK_DU)
+        mk_ntt(u)
+        mk_decode(mk_poly(mk_s, i), dkpke + i * MK_POLY_BYTES, 12)
+        mk_mul_acc(mk_p, mk_poly(mk_s, i), u)
+    }
+    mk_intt(mk_p)
+    mk_decode(mk_v, ct + MK_C1_BYTES, MK_DV)
+    mk_decompress(mk_v, MK_DV)
+    for j in 0..256 { mk_v[j] = (mk_v[j] + MK_Q - mk_p[j]) % MK_Q }
+    mk_compress(mk_v, 1)
+    mk_encode(m, mk_v, 1)
+}
+
+// Algorithm 16: ek = ek_pke; dk = dk_pke || ek || H(ek) || z.
+fn mlkem768_keygen_internal(d: i64, z: i64, ek: i64, dk: i64) {
+    mk_init()
+    mk_pke_keygen(d, ek, dk)
+    for b in 0..MLKEM768_EK_BYTES { poke8(dk + MK_PKE_DK_BYTES + b, peek8(ek + b)) }
+    let hoff = MK_PKE_DK_BYTES + MLKEM768_EK_BYTES
+    sha3_256_hash(ek, MLKEM768_EK_BYTES, dk + hoff)
+    for b in 0..32 { poke8(dk + hoff + 32 + b, peek8(z + b)) }
+}
+
+// Algorithm 17: (K, r) = G(m || H(ek)); ct = K-PKE.Encrypt(ek, m, r).
+fn mlkem768_encaps_internal(ek: i64, m: i64, ss: i64, ct: i64) {
+    mk_init()
+    for b in 0..32 { poke8(mk_gin + b, peek8(m + b)) }
+    sha3_256_hash(ek, MLKEM768_EK_BYTES, mk_gin + 32)
+    sha3_512_hash(mk_gin, 64, mk_g)
+    for b in 0..32 { poke8(ss + b, peek8(mk_g + b)) }
+    mk_pke_encrypt(ek, m, mk_g + 32, ct)
+}
+
+// Algorithm 18: decrypts, re-encrypts and, if the ciphertexts differ, answers the
+// rejection key J(z || c) instead, without branching on the comparison.
+fn mlkem768_decaps(dk: i64, ct: i64, ss: i64) {
+    mk_init()
+    let ekpke = dk + MK_PKE_DK_BYTES
+    let h = ekpke + MLKEM768_EK_BYTES
+    let z = h + 32
+    mk_pke_decrypt(dk, ct, mk_m)
+    for b in 0..32 {
+        poke8(mk_gin + b, peek8(mk_m + b))
+        poke8(mk_gin + 32 + b, peek8(h + b))
+    }
+    sha3_512_hash(mk_gin, 64, mk_g)
+    for b in 0..32 { poke8(mk_jin + b, peek8(z + b)) }
+    for b in 0..MLKEM768_CT_BYTES { poke8(mk_jin + 32 + b, peek8(ct + b)) }
+    shake256(mk_jin, 32 + MLKEM768_CT_BYTES, mk_kbar, 32)
+    mk_pke_encrypt(ekpke, mk_m, mk_g + 32, mk_ct2)
+    let mut diff = 0
+    for b in 0..MLKEM768_CT_BYTES { diff = diff | (peek8(ct + b) ^ peek8(mk_ct2 + b)) }
+    // mask = 0xff when the ciphertexts are equal, 0 otherwise.
+    let mask = ((diff - 1) >>> 8) & 0xff
+    for b in 0..32 {
+        poke8(ss + b, (peek8(mk_g + b) & mask) | (peek8(mk_kbar + b) & (mask ^ 0xff)))
+    }
+}
+
+// Section 7.2: every 12-bit value of ek's polynomial part is below q, i.e. decoding
+// and re-encoding gives back the same bytes.
+fn mlkem768_ek_check(ek: i64) -> i64 {
+    for i in 0..MK_K {
+        mk_decode(mk_p, ek + i * MK_POLY_BYTES, 12)
+        mk_encode(mk_ekbuf + i * MK_POLY_BYTES, mk_p, 12)
+    }
+    for b in 0..MK_PKE_DK_BYTES {
+        if peek8(mk_ekbuf + b) != peek8(ek + b) { return 0 }
+    }
+    1
+}
+
+// Section 7.3: the H(ek) stored in dk is the hash of the ek stored in dk.
+fn mlkem768_dk_check(dk: i64) -> i64 {
+    let ekpke = dk + MK_PKE_DK_BYTES
+    sha3_256_hash(ekpke, MLKEM768_EK_BYTES, mk_h)
+    for b in 0..32 {
+        if peek8(mk_h + b) != peek8(ekpke + MLKEM768_EK_BYTES + b) { return 0 }
+    }
+    1
+}

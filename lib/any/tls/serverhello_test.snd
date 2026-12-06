@@ -105,3 +105,31 @@ test "serverhello: no extensions -> default version and absent key_share" {
     assert_eq(tls_sh_version(sh_out), 0x0303)        // absent -> default TLS 1.2 marker
     assert_eq(tls_sh_key_share(sh_out, sh_key), 0 - 1)
 }
+
+test "serverhello: the bounded key share copy takes the key and its length" {
+    th_build_sh(sh_out, 0, 0)
+    let klen[1]
+    assert_eq(tls_sh_key_share_into(sh_out, sh_key, 64, klen), 0x001d)
+    assert_eq(peek64(klen), 32)
+    assert_eq(peek8(sh_key + 31), 0x55)
+}
+
+test "serverhello: the bounded copy refuses a key over its room, a group alone and a length that disagrees" {
+    let klen[1]
+    th_build_sh(sh_out, 0, 0)
+    assert_eq(tls_sh_key_share_into(sh_out, sh_key, 31, klen), 0 - 1)   // 32 bytes, room for 31
+    let d = tls_sh_find_ext(sh_out, 51)
+    th_put_u16(d - 2, 2)                                                 // HelloRetryRequest shape
+    assert_eq(tls_sh_key_share_into(sh_out, sh_key, 64, klen), 0 - 1)
+    th_put_u16(d - 2, 36)
+    th_put_u16(d + 2, 30)                                                // key length != ext length
+    assert_eq(tls_sh_key_share_into(sh_out, sh_key, 64, klen), 0 - 1)
+}
+
+test "serverhello: no key share for the bounded copy either" {
+    let klen[1]
+    th_build_sh(sh_out, 0, 0)
+    let d = tls_sh_find_ext(sh_out, 51)
+    th_put_u16(d - 4, 52)                                                // the extension is now 52
+    assert_eq(tls_sh_key_share_into(sh_out, sh_key, 64, klen), 0 - 1)
+}

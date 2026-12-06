@@ -64,3 +64,19 @@ fn tls_sh_key_share(msg: i64, out: i64) -> i64 {
     for i < klen { poke8(out + i, peek8(d + 4 + i)); i = i + 1 }
     group
 }
+
+// Like tls_sh_key_share, but never writes more than `cap` bytes: copies the server's key share
+// into `out`, stores its length at `outlen` and returns the named group. Returns -1 if the
+// extension is absent, carries only a group (the shape of a HelloRetryRequest) or a key
+// longer than `cap`.
+fn tls_sh_key_share_into(msg: i64, out: i64, cap: i64, outlen: i64) -> i64 {
+    let d = tls_sh_find_ext(msg, 51)
+    if d == 0 { return 0 - 1 }
+    let elen = sh_get_u16(d - 2)
+    if elen < 4 { return 0 - 1 }
+    let klen = sh_get_u16(d + 2)
+    if klen > cap || 4 + klen != elen { return 0 - 1 }
+    for i in 0..klen { poke8(out + i, peek8(d + 4 + i)) }
+    poke64(outlen, klen)
+    sh_get_u16(d)
+}
