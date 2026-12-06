@@ -100,3 +100,7 @@ fn tls_build_client_hello(random: i64, pubkey: i64, sni: i64, snilen: i64,
     hs_put_u24(out + 1, o)                           // back-patch handshake body length
     4 + o
 }
+
+fn tls_build_client_hello_kx(random: i64, group: i64, share: i64, sharelen: i64, sni: i64, snilen: i64,
+                             alpn: i64, alpnlen: i64, out: i64) -> i64 { 0 }
+fn tls_ch_key_share(msg: i64, msglen: i64, group: i64, outlen: i64) -> i64 { 0 }

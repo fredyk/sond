@@ -1,0 +1,125 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Tests for tls/hybrid.snd: the TLS 1.3 key exchange by named group, x25519 (0x001d) and the
+// hybrid X25519MLKEM768 (0x11ec, draft-ietf-tls-ecdhe-mlkem). The client share is the ML-KEM-768
+// encapsulation key followed by the x25519 public key, the server share the ML-KEM ciphertext
+// followed by the server's x25519 public key, and the shared secret the ML-KEM shared secret
+// followed by the x25519 one. The inputs are known vectors: d and z of NIST ACVP ML-KEM-768
+// keyGen tcId 26 (its ek is the expected first 1184 bytes) and the RFC 7748 section 6.1
+// Alice/Bob keys (their shared secret is the expected last 32 bytes).
+//   sond test lib/any/tls/hybrid_test.snd
+
+include "any/tls/hybrid.snd"
+include "any/encoding/hex.snd"
+include "x86_64/linux/testing.snd"
+
+let mut hy_rnd[16]
+let mut hy_srnd[16]
+let mut hy_state[310]
+let mut hy_cshare[160]
+let mut hy_sshare[160]
+let mut hy_csec[8]
+let mut hy_ssec[8]
+let mut hy_want[160]
+let mut hy_ss[4]
+
+fn hy_hex(s: string, out: i64, n: i64) {
+    assert_eq(hex_decode(s.utf8, 2 * n, out, n), n)
+}
+
+fn hy_same(a: i64, b: i64, n: i64) -> i64 {
+    for i in 0..n {
+        if peek8(a + i) != peek8(b + i) { return 0 }
+    }
+    1
+}
+
+// Client randomness: x25519 private (Alice) || d || z (ACVP tcId 26).
+fn hy_client_rnd() {
+    let a: string = "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a"
+    let d: string = "662F991D44C84D2580DD89393968EC2DDD33B905195C3596EC5293CD714F78CB"
+    let z: string = "C843F5583D31B7593C28859DA3A127764D124352B6A7CC5B87D74FFC22894E05"
+    hy_hex(a, hy_rnd, 32)
+    hy_hex(d, hy_rnd + 32, 32)
+    hy_hex(z, hy_rnd + 64, 32)
+}
+
+// Server randomness: x25519 private (Bob) || the ML-KEM message m.
+fn hy_server_rnd() {
+    let b: string = "5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb"
+    let m: string = "0101010101010101010101010101010101010101010101010101010101010101"
+    hy_hex(b, hy_srnd, 32)
+    hy_hex(m, hy_srnd + 32, 32)
+}
+
+test "tls hybrid: the X25519MLKEM768 client share is the ML-KEM-768 ek followed by the x25519 public key" {
+    hy_client_rnd()
+    let n = tls_kx_client_share(TLS_GROUP_X25519MLKEM768, hy_rnd, hy_state, hy_cshare)
+    assert_eq(n, 1216)
+    let ek: string = "7CA3A46E7B9AC463825E3C21A1D15A8044536999C8150218A945C7E9E3B8FE5BA8C55946BE5B3AA071B80B362907738258436ECF311139A4906AF6A1BD304B9CC34C45191D877642DF538DC1048D0909A7A7006C48684881B255FA5C3345288E1D2B66E2432D4BEC25732222B4944B5C0270B5009476366C3390A920300104C6BB6C19BCB8893EDBE90958FB8390EB7831007936C0378B619DC057BB8D8A69C0C6340B2101EDF26EEF0987106CB5F0B68341780C6BF605A6922CF5116283E838E4121CCF01CFB6E89E9F1C72B43CC193E89CD715C06D34CD9E0135835132D064A09D016D9D18BAE629CC66CA8F7452A62DD52DE78960499A3D49F1B202A529C2C731041996AF9882679955DDA014733A05D294B26350348FD622C6174EC576630E37403D068C77542870D8777B247811D99FF9B16C34AA1506DB88CE25CDE10561ABA87C74649157173441D565E097157CBB8C87174DC8979DF99A4092D6A8A32C86FB0C53806330DDB719D590C7B62380F992027728A691597C093B423A601F077040B94626BB362FDB0319E77A2086638487273BC733AE81AA87F7961D7485181C08A8E24C1F3180BD2C0A14CBA47EA31B728C23887847BB8B0A2015D1B93DAC436CA925FFD49EBEBBC9F8C18CDA35784A37A018F68FE4B51479B51EB5A1A9EB030BFA1124972746193B27BF3A9A937C3D9BD8727333C4BE70B5FF9838F9AB5FB23ABA54B3AC3A6A3965CC8208614A57116E61439F25265AD0023E38F8C8568C5D24C372F649506351AAB814028A82016A2C8FBC8C018DFB0CC8703A18D8238A43A58D68A82B5489A5031A84C5AAD81BB6386435C8255041DB2DF1C891133434C7D09BD276B773A436AA548D4815665F388D65F15426D76FDAA454D675B634D253CB7BC18292717A4720E0FB221231A65AE01B6D311E9332C1DF98A6B96C85191753374721135B04D9A65B5F3C35F432235C25CC4F59502DEB322378B5AB6733BC581478D00B3FC06FE3E47AAE48CE12F02495D82A9C115B0E1291354A074B9232D72B2AA886C082B08C93955559AC28354470B71251F74644F36683A0384ABD317FC95A4412D52C56613E3125B7A5A89CEECAB59CD480E2D7A15C1273B259156D461BBA1A17B2AC30C6A7A97ABAA7F0C51908559A10430766712185683541B769E6739BA0B56606266E64A31A94995A02B75A39B0AB8A5A51E718978EF28989A85F49C2AAE3877389E34346E1220E463437A62E2DF879C529315E31AFA85C788928109A13A30FFB7BD29C5D89F67B878946EF39AC4191550A52B75013150E5349229805273A85D404246CC7397194516BB13362029D422A522E237C6776ACA512B489408EA9D8B71BA00903A08EB4B548F75B1524CB4D6219799533AF29A6ADBBA33EC07C7056539D3B135695C51AF7182F80CA6B6DE922D2B2C5FFB34C2DA5AADAAAB6A4DCB34125AF5F186828D35F5CCAB6D793A6AA355F9F3351074771BE70BFCB07371E2316BA411170344F8C9BB861D754FD61B5FA198F35ECB33DA58B3D231D602BC6D3A50E0DB380F134513E2CB66655616914870A6C7B7A357F6F6B73DC8C208BAB99057B1EB7EB6F00D57813C34ACC88B4A353B8308CC2790C4FC6C1338D98A84C6295B0E93DFF4E20E74771130BD4BE793164992E1B51E46C07"
+    hy_hex(ek, hy_want, 1184)
+    assert_eq(hy_same(hy_cshare, hy_want, 1184), 1)
+    let ap: string = "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+    hy_hex(ap, hy_want, 32)
+    assert_eq(hy_same(hy_cshare + 1184, hy_want, 32), 1)
+}
+
+test "tls hybrid: client and server agree on 64 bytes, the ML-KEM secret first and the x25519 one last" {
+    hy_client_rnd()
+    hy_server_rnd()
+    let cn = tls_kx_client_share(TLS_GROUP_X25519MLKEM768, hy_rnd, hy_state, hy_cshare)
+    let sn = tls_kx_server(TLS_GROUP_X25519MLKEM768, hy_srnd, hy_cshare, cn, hy_sshare, hy_ssec)
+    assert_eq(sn, 1120)
+    let bp: string = "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f"
+    hy_hex(bp, hy_want, 32)
+    assert_eq(hy_same(hy_sshare + 1088, hy_want, 32), 1)
+    assert_eq(tls_kx_client_secret(TLS_GROUP_X25519MLKEM768, hy_state, hy_sshare, sn, hy_csec), 64)
+    assert_eq(hy_same(hy_csec, hy_ssec, 64), 1)
+    let sh: string = "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742"
+    hy_hex(sh, hy_want, 32)
+    assert_eq(hy_same(hy_csec + 32, hy_want, 32), 1)
+    // The first half is what ML-KEM-768 encapsulation to the client's ek with m gives.
+    mlkem768_encaps_internal(hy_cshare, hy_srnd + 32, hy_ss, hy_want)
+    assert_eq(hy_same(hy_csec, hy_ss, 32), 1)
+    assert_eq(hy_same(hy_sshare, hy_want, 1088), 1)
+}
+
+test "tls hybrid: a server share that is not ciphertext plus x25519 key is refused" {
+    hy_client_rnd()
+    tls_kx_client_share(TLS_GROUP_X25519MLKEM768, hy_rnd, hy_state, hy_cshare)
+    assert_eq(tls_kx_client_secret(TLS_GROUP_X25519MLKEM768, hy_state, hy_sshare, 32, hy_csec), 0 - 1)
+    assert_eq(tls_kx_client_secret(TLS_GROUP_X25519MLKEM768, hy_state, hy_sshare, 1121, hy_csec), 0 - 1)
+}
+
+test "tls hybrid: a client share of the wrong size gets no server share" {
+    hy_server_rnd()
+    assert_eq(tls_kx_server(TLS_GROUP_X25519MLKEM768, hy_srnd, hy_cshare, 32, hy_sshare, hy_ssec), 0 - 1)
+}
+
+test "tls hybrid: an ek whose coefficients are not below q gets no server share" {
+    hy_client_rnd()
+    hy_server_rnd()
+    tls_kx_client_share(TLS_GROUP_X25519MLKEM768, hy_rnd, hy_state, hy_cshare)
+    poke8(hy_cshare, 0xff)
+    poke8(hy_cshare + 1, 0xff)
+    assert_eq(tls_kx_server(TLS_GROUP_X25519MLKEM768, hy_srnd, hy_cshare, 1216, hy_sshare, hy_ssec), 0 - 1)
+}
+
+test "tls hybrid: x25519 alone still agrees on the RFC 7748 secret" {
+    hy_client_rnd()
+    hy_server_rnd()
+    assert_eq(tls_kx_client_share(TLS_GROUP_X25519, hy_rnd, hy_state, hy_cshare), 32)
+    assert_eq(tls_kx_server(TLS_GROUP_X25519, hy_srnd, hy_cshare, 32, hy_sshare, hy_ssec), 32)
+    assert_eq(tls_kx_client_secret(TLS_GROUP_X25519, hy_state, hy_sshare, 32, hy_csec), 32)
+    let sh: string = "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742"
+    hy_hex(sh, hy_want, 32)
+    assert_eq(hy_same(hy_csec, hy_want, 32), 1)
+    assert_eq(hy_same(hy_ssec, hy_want, 32), 1)
+}
+
+test "tls hybrid: an unknown group has no share" {
+    hy_client_rnd()
+    assert_eq(tls_kx_client_share(0x0017, hy_rnd, hy_state, hy_cshare), 0 - 1)
+    assert_eq(tls_kx_secret_len(0x0017), 0 - 1)
+}

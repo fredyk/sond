@@ -1,0 +1,16 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// lib/any/tls/hybrid.snd: the TLS 1.3 key exchange by named group.
+
+include "any/crypto/dh/x25519.snd"
+include "any/crypto/pqc/mlkem.snd"
+
+let TLS_GROUP_X25519 = 0x001d
+let TLS_GROUP_X25519MLKEM768 = 0x11ec
+
+fn tls_kx_x25519_pub(sk: i64, pk: i64) { }
+fn tls_kx_secret_len(group: i64) -> i64 { 0 }
+fn tls_kx_client_share(group: i64, rnd: i64, state: i64, share: i64) -> i64 { 0 }
+fn tls_kx_client_secret(group: i64, state: i64, sshare: i64, sshare_len: i64, secret: i64) -> i64 { 0 }
+fn tls_kx_server(group: i64, rnd: i64, cshare: i64, cshare_len: i64, sshare: i64, secret: i64) -> i64 { 0 }

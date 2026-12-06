@@ -1,0 +1,15 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// lib/any/crypto/pqc/mlkem.snd: ML-KEM-768 (FIPS 203).
+
+let MLKEM768_EK_BYTES = 1184
+let MLKEM768_DK_BYTES = 2400
+let MLKEM768_CT_BYTES = 1088
+let MLKEM768_SS_BYTES = 32
+
+fn mlkem768_keygen_internal(d: i64, z: i64, ek: i64, dk: i64) { }
+fn mlkem768_encaps_internal(ek: i64, m: i64, ss: i64, ct: i64) { }
+fn mlkem768_decaps(dk: i64, ct: i64, ss: i64) { }
+fn mlkem768_ek_check(ek: i64) -> i64 { 0 - 1 }
+fn mlkem768_dk_check(dk: i64) -> i64 { 0 - 1 }
