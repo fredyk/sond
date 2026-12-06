@@ -109,3 +109,34 @@ test "tls handshake: the x25519 ClientHello is the one it always was" {
     assert_eq(peek64(klen), 32)
     assert_eq(peek8(k), 0x22)
 }
+
+test "tls handshake: a cut ClientHello never yields a key share past its end" {
+    for i in 0..32 { poke8(h_random + i, 0x11) }
+    for i in 0..32 { poke8(h_pub + i, 0x22) }
+    let sni: string = "a.com"
+    let alpn: string = "http/1.1"
+    let n = tls_build_client_hello_kx(h_random, 0x001d, h_pub, 32, sni.utf8, 5, alpn.utf8, 8, h_big)
+    let klen[1]
+    for cut in 0..n {
+        let k = tls_ch_key_share(h_big, cut, 0x001d, klen)
+        if k != 0 { assert_eq(k + peek64(klen) <= h_big + cut, 1) }
+    }
+}
+
+test "tls handshake: a key share entry longer than its extension is refused" {
+    for i in 0..32 { poke8(h_random + i, 0x11) }
+    for i in 0..32 { poke8(h_pub + i, 0x22) }
+    let sni: string = "a.com"
+    let alpn: string = "http/1.1"
+    let n = tls_build_client_hello_kx(h_random, 0x001d, h_pub, 32, sni.utf8, 5, alpn.utf8, 8, h_big)
+    let klen[1]
+    let k = tls_ch_key_share(h_big, n, 0x001d, klen)
+    assert_ne(k, 0)
+    // The entry's length field sits just before the share: claim 0x0100 bytes.
+    poke8(k - 2, 0x01)
+    poke8(k - 1, 0x00)
+    assert_eq(tls_ch_key_share(h_big, n, 0x001d, klen), 0)
+    // An extension whose length runs past the message is refused too.
+    poke8(k - 7, 0xff)
+    assert_eq(tls_ch_key_share(h_big, n, 0x001d, klen), 0)
+}

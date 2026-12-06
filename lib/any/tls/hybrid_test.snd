@@ -123,3 +123,42 @@ test "tls hybrid: an unknown group has no share" {
     assert_eq(tls_kx_client_share(0x0017, hy_rnd, hy_state, hy_cshare), 0 - 1)
     assert_eq(tls_kx_secret_len(0x0017), 0 - 1)
 }
+
+test "tls hybrid: each group names the length of its secret" {
+    assert_eq(tls_kx_secret_len(TLS_GROUP_X25519), 32)
+    assert_eq(tls_kx_secret_len(TLS_GROUP_X25519MLKEM768), 64)
+}
+
+test "tls hybrid: an x25519 share that is not 32 bytes is refused on both sides" {
+    hy_client_rnd()
+    hy_server_rnd()
+    tls_kx_client_share(TLS_GROUP_X25519, hy_rnd, hy_state, hy_cshare)
+    assert_eq(tls_kx_server(TLS_GROUP_X25519, hy_srnd, hy_cshare, 31, hy_sshare, hy_ssec), 0 - 1)
+    assert_eq(tls_kx_client_secret(TLS_GROUP_X25519, hy_state, hy_sshare, 33, hy_csec), 0 - 1)
+}
+
+test "tls hybrid: an all-zero x25519 key, alone or inside the hybrid share, is refused" {
+    hy_client_rnd()
+    hy_server_rnd()
+    for i in 0..32 { poke8(hy_sshare + i, 0) }
+    tls_kx_client_share(TLS_GROUP_X25519, hy_rnd, hy_state, hy_cshare)
+    assert_eq(tls_kx_client_secret(TLS_GROUP_X25519, hy_state, hy_sshare, 32, hy_csec), 0 - 1)
+    for i in 0..32 { poke8(hy_cshare + i, 0) }
+    assert_eq(tls_kx_server(TLS_GROUP_X25519, hy_srnd, hy_cshare, 32, hy_sshare, hy_ssec), 0 - 1)
+
+    tls_kx_client_share(TLS_GROUP_X25519MLKEM768, hy_rnd, hy_state, hy_cshare)
+    for i in 0..32 { poke8(hy_cshare + MLKEM768_EK_BYTES + i, 0) }
+    assert_eq(tls_kx_server(TLS_GROUP_X25519MLKEM768, hy_srnd, hy_cshare, 1216, hy_sshare, hy_ssec), 0 - 1)
+
+    tls_kx_client_share(TLS_GROUP_X25519MLKEM768, hy_rnd, hy_state, hy_cshare)
+    assert_eq(tls_kx_server(TLS_GROUP_X25519MLKEM768, hy_srnd, hy_cshare, 1216, hy_sshare, hy_ssec), 1120)
+    for i in 0..32 { poke8(hy_sshare + MLKEM768_CT_BYTES + i, 0) }
+    assert_eq(tls_kx_client_secret(TLS_GROUP_X25519MLKEM768, hy_state, hy_sshare, 1120, hy_csec), 0 - 1)
+}
+
+test "tls hybrid: an unknown group gets neither a server share nor a secret" {
+    hy_client_rnd()
+    hy_server_rnd()
+    assert_eq(tls_kx_server(0x0017, hy_srnd, hy_cshare, 65, hy_sshare, hy_ssec), 0 - 1)
+    assert_eq(tls_kx_client_secret(0x0017, hy_state, hy_sshare, 65, hy_csec), 0 - 1)
+}

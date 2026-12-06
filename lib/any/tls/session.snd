@@ -19,6 +19,7 @@
 
 include "any/tls/auth.snd"
 include "any/tls/chain.snd"
+include "any/tls/hybrid.snd"
 
 let TLS_SESS_REC = 136          // 20000 bytes: one record off the wire, header included
 let TLS_SESS_PLAIN = 20136      // 16640 bytes: the decrypted record, kept across calls
@@ -61,19 +62,27 @@ fn tls_connect(host: i64, port: i64, sni: i64, snilen: i64, alpn: i64, alpnlen: 
 // SSLRequest where the plaintext negotiation happens before TLS on the same socket. Returns a
 // session handle, or 0 (closing `fd`) on handshake failure or an untrusted chain.
 fn tls_connect_fd(fd: i64, sni: i64, snilen: i64, alpn: i64, alpnlen: i64, roots: i64, nroots: i64, now14: i64) -> i64 {
-    let cpriv[32]
-    if tls_random(cpriv, 32) == 0 { close_fd(fd); return 0 }
-    let base9[32]
-    poke8(base9, 9)
-    let mut i = 0
-    for i < 31 { poke8(base9 + 1 + i, 0); i = i + 1 }
-    let cpub[32]
-    x25519(cpriv, base9, cpub)
+    tls_connect_fd_group(fd, TLS_GROUP_X25519, sni, snilen, alpn, alpnlen, roots, nroots, now14)
+}
+
+// Like tls_connect_fd, but the key exchange is the named `group` and nothing else: the
+// ClientHello offers that group alone, and a ServerHello with another group, a share that
+// does not fit it or a HelloRetryRequest ends the handshake (0, `fd` closed). With
+// TLS_GROUP_X25519MLKEM768 this is the post-quantum hybrid of hybrid.snd; there is no
+// fallback to x25519 or to plaintext.
+fn tls_connect_fd_group(fd: i64, group: i64, sni: i64, snilen: i64, alpn: i64, alpnlen: i64, roots: i64, nroots: i64, now14: i64) -> i64 {
+    let rnd[12]
+    if tls_random(rnd, 96) == 0 { close_fd(fd); return 0 }
+    let kx = heap_alloc(TLS_KX_STATE_BYTES)
+    let share = heap_alloc(TLS_KX_SHARE_MAX)
+    let sharelen = tls_kx_client_share(group, rnd, kx, share)
+    if sharelen < 0 { close_fd(fd); return 0 }
     let random[32]
     if tls_random(random, 32) == 0 { close_fd(fd); return 0 }
-    let ch = heap_alloc(1024)
-    let chlen = tls_build_client_hello(random, cpub, sni, snilen, alpn, alpnlen, ch)
-    let scratch = heap_alloc(4096)
+    let chcap = 160 + sharelen + snilen + alpnlen
+    let ch = heap_alloc(chcap)
+    let chlen = tls_build_client_hello_kx(random, group, share, sharelen, sni, snilen, alpn, alpnlen, ch)
+    let scratch = heap_alloc(chcap + 5)
     tls_send_plain_handshake(fd, ch, chlen, scratch)
 
     let rec = heap_alloc(20000)
@@ -81,22 +90,24 @@ fn tls_connect_fd(fd: i64, sni: i64, snilen: i64, alpn: i64, alpnlen: i64, roots
     if rl <= 0 { close_fd(fd); return 0 }
     if peek8(rec) != 22 { close_fd(fd); return 0 }
     let shlen = rl - 5
-    let spub[32]
-    if tls_sh_key_share(rec + 5, spub) != 0x001d { close_fd(fd); return 0 }
+    let sshare = heap_alloc(TLS_KX_SHARE_MAX)
+    let sslen[1]
+    if tls_sh_key_share_into(rec + 5, sshare, TLS_KX_SHARE_MAX, sslen) != group { close_fd(fd); return 0 }
 
     let tr = heap_alloc(20000)
-    i = 0
+    let mut i = 0
     for i < chlen { poke8(tr + i, peek8(ch + i)); i = i + 1 }
     i = 0
     for i < shlen { poke8(tr + chlen + i, peek8(rec + 5 + i)); i = i + 1 }
     let trlen = chlen + shlen
 
-    let ecdhe[32]
-    x25519(cpriv, spub, ecdhe)
+    let secret[8]
+    let seclen = tls_kx_client_secret(group, kx, sshare, peek64(sslen), secret)
+    if seclen < 0 { close_fd(fd); return 0 }
     let early[32]
     tls_early_secret(early, 0, early)
     let hs[32]
-    tls_derive_handshake_secret(early, ecdhe, 32, hs)
+    tls_derive_handshake_secret(early, secret, seclen, hs)
     let s_hs[32]
     tls_server_hs_traffic(hs, tr, trlen, s_hs)
     let c_hs[32]
