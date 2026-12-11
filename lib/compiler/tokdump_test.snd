@@ -1,0 +1,51 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Tests for lib/compiler/tokdump.snd: the dump text of RFC-0020 §6.1. The same expected texts
+// are pinned on the Rust side in compiler/tests/selfhost_lexer.rs.
+
+include "tokdump.snd"
+include "x86_64/linux/testing.snd"
+
+fn dump_is(src: string, want: string) -> i64 {
+    let b: *Bytes = bytes_from_str(src)
+    let got: *Bytes = tok_dump(b)
+    bytes_is(got, want)
+}
+
+test "one line per token, payloads in their canonical form, then the count" {
+    assert_eq(dump_is("let x = \"a\\n\" 1.50 true false -7", "1:1 Let\n1:5 Ident x\n1:7 Eq\n1:9 Str \"a\\x0a\"\n1:15 Decimal 1.50\n1:20 Bool true\n1:25 Bool false\n1:31 Minus\n1:32 Int 7\nend 9\n"), 1)
+}
+
+test "the 64-bit mask prints as the negative number it is" {
+    assert_eq(dump_is("0x8000000000000000 0xFFFFFFFFFFFFFFFF 0", "1:1 Int -9223372036854775808\n1:20 Int -1\n1:39 Int 0\nend 3\n"), 1)
+}
+
+test "errors print alone" {
+    assert_eq(dump_is("let a = 1 $ 2", "error 1:11\n"), 1)
+    assert_eq(dump_is("let a = 0x", "error panic\n"), 1)
+}
+
+test "every kind has its Rust name" {
+    assert_eq(dump_is("+ - * / % ^ ~~ ~ << >>> >> <= < >= > == != -> => && & || | .. . ( ) { } [ ] , : ; # ! =", "1:1 Plus\n1:3 Minus\n1:5 Star\n1:7 Slash\n1:9 Percent\n1:11 Caret\n1:13 TildeTilde\n1:16 Tilde\n1:18 Shl\n1:21 LShr\n1:25 Shr\n1:28 Le\n1:31 Lt\n1:33 Ge\n1:36 Gt\n1:38 EqEq\n1:41 Ne\n1:44 Arrow\n1:47 FatArrow\n1:50 AmpAmp\n1:53 Amp\n1:55 PipePipe\n1:58 Pipe\n1:60 DotDot\n1:63 Dot\n1:65 LParen\n1:67 RParen\n1:69 LBrace\n1:71 RBrace\n1:73 LBracket\n1:75 RBracket\n1:77 Comma\n1:79 Colon\n1:81 Semicolon\n1:83 Hash\n1:85 Not\n1:87 Eq\nend 37\n"), 1)
+    assert_eq(dump_is("test \"t\" fn interrupt wrapping struct spawn par graph enum use as match impl pub priv requires where ensures invariant effects return if else for while break continue implies in", "1:1 Test\n1:6 Str \"t\"\n1:10 Fn\n1:13 Interrupt\n1:23 Wrapping\n1:32 Struct\n1:39 Spawn\n1:45 Par\n1:49 Graph\n1:55 Enum\n1:60 Use\n1:64 As\n1:67 Match\n1:73 Impl\n1:78 Pub\n1:82 Priv\n1:87 Requires\n1:96 Where\n1:102 Ensures\n1:110 Invariant\n1:120 Effects\n1:128 Return\n1:135 If\n1:138 Else\n1:143 For\n1:147 While\n1:153 Break\n1:159 Continue\n1:168 Implies\n1:176 In\nend 30\n"), 1)
+}
+
+test "++ and ? have their Rust names" {
+    assert_eq(dump_is("a ++ b?", "1:1 Ident a\n1:3 PlusPlus\n1:6 Ident b\n1:7 Question\nend 4\n"), 1)
+}
+
+test "fork is a keyword, as the Rust lexer reads it" {
+    assert_eq(dump_is("let p = fork(fd) { }", "1:1 Let\n1:5 Ident p\n1:7 Eq\n1:9 Fork\n1:13 LParen\n1:14 Ident fd\n1:16 RParen\n1:18 LBrace\n1:20 RBrace\nend 9\n"), 1)
+}
+
+test "bytes outside printable ASCII are escaped, quotes and backslashes too" {
+    let s: *Bytes = bytes_new()
+    bytes_push(s, 34)
+    bytes_push(s, 92)
+    bytes_push(s, 200)
+    bytes_push(s, 65)
+    let out: *Bytes = bytes_new()
+    put_quoted(out, s)
+    assert_eq(bytes_is(out, "\"\\x22\\x5c\\xc8A\""), 1)
+}

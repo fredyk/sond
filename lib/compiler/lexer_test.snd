@@ -1,0 +1,321 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Tests for lib/compiler/lexer.snd. Equality with the Rust lexer over the whole corpus is the
+// job of compiler/tests/selfhost_lexer.rs; these pin each rule on its own, so a failure names it.
+
+include "lexer.snd"
+include "x86_64/linux/testing.snd"
+
+fn lex(s: string) -> *Toks {
+    let b: *Bytes = bytes_from_str(s)
+    let t: *Toks = tokenize(b)
+    t
+}
+
+// The lexer after running over `s`, for the error tests.
+fn run_lexer(s: string) -> *Lexer {
+    let b: *Bytes = bytes_from_str(s)
+    let l: *Lexer = lexer_new(b)
+    lexer_run(l)
+    l
+}
+
+fn text_is(t: Toks, i: i64, s: string) -> i64 {
+    let b: *Bytes = tok_text(t, i)
+    bytes_is(b, s)
+}
+
+test "integers, hex in both cases, and the 64-bit mask that reads as -1" {
+    let t: *Toks = lex("42 0x3F 0Xab 0xFFFFFFFFFFFFFFFF 9223372036854775807")
+    assert_eq(tok_count(t), 5)
+    assert_eq(tok_kind(t, 0), TK_INT)
+    assert_eq(tok_val(t, 0), 42)
+    assert_eq(tok_val(t, 1), 63)
+    assert_eq(tok_val(t, 2), 171)
+    assert_eq(tok_val(t, 3), 0 - 1)
+    assert_eq(tok_val(t, 4), 9223372036854775807)
+}
+
+test "a decimal keeps its lexeme; a dot not followed by a digit is a dot" {
+    let t: *Toks = lex("1.50 42.foo 7.")
+    assert_eq(tok_kind(t, 0), TK_DECIMAL)
+    assert_eq(text_is(t, 0, "1.50"), 1)
+    assert_eq(tok_kind(t, 1), TK_INT)
+    assert_eq(tok_kind(t, 2), TK_DOT)
+    assert_eq(tok_kind(t, 3), TK_IDENT)
+    assert_eq(tok_kind(t, 4), TK_INT)
+    assert_eq(tok_kind(t, 5), TK_DOT)
+}
+
+test "string escapes, and an escaped character that stands for itself" {
+    let t: *Toks = lex("\"a\\n\\t\\r\\0\\\\\\\"\\q\"")
+    assert_eq(tok_count(t), 1)
+    assert_eq(tok_kind(t, 0), TK_STR)
+    let s: *Bytes = tok_text(t, 0)
+    assert_eq(bytes_len(s), 8)
+    assert_eq(bytes_get(s, 1), 10)
+    assert_eq(bytes_get(s, 2), 9)
+    assert_eq(bytes_get(s, 3), 13)
+    assert_eq(bytes_get(s, 4), 0)
+    assert_eq(bytes_get(s, 5), 92)
+    assert_eq(bytes_get(s, 6), 34)
+    assert_eq(bytes_get(s, 7), 113)
+}
+
+test "an unterminated string runs to the end, a trailing backslash stays" {
+    let t: *Toks = lex("\"ab\\")
+    assert_eq(tok_count(t), 1)
+    let s: *Bytes = tok_text(t, 0)
+    assert_eq(bytes_len(s), 3)
+    assert_eq(bytes_get(s, 2), 92)
+}
+
+test "character literals are integers, a non-ASCII one is its code point" {
+    let t: *Toks = lex("'A' '\\n' '\\0' '\\'' '\\q' 'é' '\\t' '\\r'")
+    assert_eq(tok_count(t), 8)
+    assert_eq(tok_val(t, 0), 65)
+    assert_eq(tok_val(t, 1), 10)
+    assert_eq(tok_val(t, 2), 0)
+    assert_eq(tok_val(t, 3), 39)
+    assert_eq(tok_val(t, 4), 113)
+    assert_eq(tok_val(t, 5), 233)
+    assert_eq(tok_val(t, 6), 9)
+    assert_eq(tok_val(t, 7), 13)
+}
+
+test "true and false are booleans with their value" {
+    let t: *Toks = lex("true false")
+    assert_eq(tok_kind(t, 0), TK_BOOL)
+    assert_eq(tok_val(t, 0), 1)
+    assert_eq(tok_kind(t, 1), TK_BOOL)
+    assert_eq(tok_val(t, 1), 0)
+}
+
+test "identifiers carry their name, accents and ñ included" {
+    let t: *Toks = lex("tax_base tâche ñ _x9 letter")
+    assert_eq(tok_count(t), 5)
+    assert_eq(tok_kind(t, 0), TK_IDENT)
+    assert_eq(text_is(t, 0, "tax_base"), 1)
+    assert_eq(text_is(t, 1, "tâche"), 1)
+    assert_eq(text_is(t, 2, "ñ"), 1)
+    assert_eq(text_is(t, 3, "_x9"), 1)
+    assert_eq(text_is(t, 4, "letter"), 1)
+}
+
+test "every keyword" {
+    let t: *Toks = lex("let fn interrupt wrapping struct enum use match as impl pub priv requires where ensures invariant effects return if else for while break continue spawn par graph implies in")
+    assert_eq(tok_count(t), 29)
+    assert_eq(tok_kind(t, 0), TK_LET_KW)
+    assert_eq(tok_kind(t, 1), TK_FN_KW)
+    assert_eq(tok_kind(t, 2), TK_INTERRUPT_KW)
+    assert_eq(tok_kind(t, 3), TK_WRAPPING_KW)
+    assert_eq(tok_kind(t, 4), TK_STRUCT_KW)
+    assert_eq(tok_kind(t, 5), TK_ENUM_KW)
+    assert_eq(tok_kind(t, 6), TK_USE_KW)
+    assert_eq(tok_kind(t, 7), TK_MATCH_KW)
+    assert_eq(tok_kind(t, 8), TK_AS_KW)
+    assert_eq(tok_kind(t, 9), TK_IMPL_KW)
+    assert_eq(tok_kind(t, 10), TK_PUB_KW)
+    assert_eq(tok_kind(t, 11), TK_PRIV_KW)
+    assert_eq(tok_kind(t, 12), TK_REQUIRES_KW)
+    assert_eq(tok_kind(t, 13), TK_WHERE_KW)
+    assert_eq(tok_kind(t, 14), TK_ENSURES_KW)
+    assert_eq(tok_kind(t, 15), TK_INVARIANT_KW)
+    assert_eq(tok_kind(t, 16), TK_EFFECTS_KW)
+    assert_eq(tok_kind(t, 17), TK_RETURN_KW)
+    assert_eq(tok_kind(t, 18), TK_IF_KW)
+    assert_eq(tok_kind(t, 19), TK_ELSE_KW)
+    assert_eq(tok_kind(t, 20), TK_FOR_KW)
+    assert_eq(tok_kind(t, 21), TK_WHILE_KW)
+    assert_eq(tok_kind(t, 22), TK_BREAK_KW)
+    assert_eq(tok_kind(t, 23), TK_CONTINUE_KW)
+    assert_eq(tok_kind(t, 24), TK_SPAWN_KW)
+    assert_eq(tok_kind(t, 25), TK_PAR_KW)
+    assert_eq(tok_kind(t, 26), TK_GRAPH_KW)
+    assert_eq(tok_kind(t, 27), TK_IMPLIES_KW)
+    assert_eq(tok_kind(t, 28), TK_IN_KW)
+}
+
+test "iface and port are names: a port declaration is recognised by the parser" {
+    let t: *Toks = lex("iface port")
+    assert_eq(tok_count(t), 2)
+    assert_eq(tok_kind(t, 0), TK_IDENT)
+    assert_eq(text_is(t, 0, "iface"), 1)
+    assert_eq(tok_kind(t, 1), TK_IDENT)
+    assert_eq(text_is(t, 1, "port"), 1)
+}
+
+test "and and or are names: the operators are && and ||" {
+    let t: *Toks = lex("and or")
+    assert_eq(tok_count(t), 2)
+    assert_eq(tok_kind(t, 0), TK_IDENT)
+    assert_eq(text_is(t, 0, "and"), 1)
+    assert_eq(tok_kind(t, 1), TK_IDENT)
+    assert_eq(text_is(t, 1, "or"), 1)
+}
+
+test "operators, longest match first" {
+    let t: *Toks = lex("-> - == => = != ! <= << < >= >>> >> > && & || | ~~ ~ .. . / + * % ^ ( ) { } [ ] # , : ;")
+    assert_eq(tok_count(t), 37)
+    assert_eq(tok_kind(t, 36), TK_SEMICOLON)
+    assert_eq(tok_kind(t, 0), TK_ARROW)
+    assert_eq(tok_kind(t, 1), TK_MINUS)
+    assert_eq(tok_kind(t, 2), TK_EQEQ)
+    assert_eq(tok_kind(t, 3), TK_FAT_ARROW)
+    assert_eq(tok_kind(t, 4), TK_EQ)
+    assert_eq(tok_kind(t, 5), TK_NE)
+    assert_eq(tok_kind(t, 6), TK_NOT_KW)
+    assert_eq(tok_kind(t, 7), TK_LE)
+    assert_eq(tok_kind(t, 8), TK_SHL)
+    assert_eq(tok_kind(t, 9), TK_LT)
+    assert_eq(tok_kind(t, 10), TK_GE)
+    assert_eq(tok_kind(t, 11), TK_LSHR)
+    assert_eq(tok_kind(t, 12), TK_SHR)
+    assert_eq(tok_kind(t, 13), TK_GT)
+    assert_eq(tok_kind(t, 14), TK_AMP_AMP)
+    assert_eq(tok_kind(t, 15), TK_AMP)
+    assert_eq(tok_kind(t, 16), TK_PIPE_PIPE)
+    assert_eq(tok_kind(t, 17), TK_PIPE)
+    assert_eq(tok_kind(t, 18), TK_TILDE_TILDE)
+    assert_eq(tok_kind(t, 19), TK_TILDE)
+    assert_eq(tok_kind(t, 20), TK_DOT_DOT)
+    assert_eq(tok_kind(t, 21), TK_DOT)
+    assert_eq(tok_kind(t, 22), TK_SLASH)
+    assert_eq(tok_kind(t, 23), TK_PLUS)
+    assert_eq(tok_kind(t, 24), TK_STAR)
+    assert_eq(tok_kind(t, 25), TK_PERCENT)
+    assert_eq(tok_kind(t, 26), TK_CARET)
+    assert_eq(tok_kind(t, 27), TK_LPAREN)
+    assert_eq(tok_kind(t, 28), TK_RPAREN)
+    assert_eq(tok_kind(t, 29), TK_LBRACE)
+    assert_eq(tok_kind(t, 30), TK_RBRACE)
+    assert_eq(tok_kind(t, 31), TK_LBRACKET)
+    assert_eq(tok_kind(t, 32), TK_RBRACKET)
+    assert_eq(tok_kind(t, 33), TK_HASH)
+    assert_eq(tok_kind(t, 34), TK_COMMA)
+}
+
+test "a newline ends a statement only after a token that can end one" {
+    let t: *Toks = lex("x\n+\n)\n]\n}\nreturn\nbreak\ncontinue\n(\n")
+    assert_eq(tok_count(t), 16)
+    assert_eq(tok_kind(t, 1), TK_SEMICOLON)
+    assert_eq(tok_kind(t, 2), TK_PLUS)
+    assert_eq(tok_kind(t, 3), TK_RPAREN)
+    assert_eq(tok_kind(t, 4), TK_SEMICOLON)
+    assert_eq(tok_kind(t, 15), TK_LPAREN)
+}
+
+test "positions are 1-based, columns count characters, a semicolon sits on its newline" {
+    let t: *Toks = lex("fn f() {\n  é = 1 // c\n}")
+    assert_eq(tok_line(t, 0), 1)
+    assert_eq(tok_col(t, 0), 1)
+    assert_eq(tok_col(t, 1), 4)
+    assert_eq(tok_kind(t, 5), TK_IDENT)
+    assert_eq(tok_line(t, 5), 2)
+    assert_eq(tok_col(t, 5), 3)
+    assert_eq(tok_col(t, 6), 5)
+    assert_eq(tok_col(t, 7), 7)
+    assert_eq(tok_kind(t, 8), TK_SEMICOLON)
+    assert_eq(tok_line(t, 8), 2)
+    assert_eq(tok_col(t, 8), 13)
+    assert_eq(tok_line(t, 9), 3)
+}
+
+test "test is a keyword only before a string" {
+    let t: *Toks = lex("test \"a\" fn test() test")
+    assert_eq(tok_kind(t, 0), TK_TEST)
+    assert_eq(tok_kind(t, 3), TK_IDENT)
+    assert_eq(text_is(t, 3, "test"), 1)
+    assert_eq(tok_kind(t, 6), TK_IDENT)
+}
+
+test "whitespace, Unicode spaces and comments are skipped" {
+    let t: *Toks = lex("a\t\r b c // x y z")
+    assert_eq(tok_count(t), 3)
+}
+
+test "block comments are skipped; one across lines ends the line it opened on" {
+    let t: *Toks = lex("a /* x */ b")
+    assert_eq(tok_count(t), 2)
+    let u: *Toks = lex("a /* x\n y */ b")
+    assert_eq(tok_count(u), 3)
+    assert_eq(tok_kind(u, 1), TK_SEMICOLON)
+    let l: *Lexer = run_lexer("a\n /* never")
+    assert_eq(l.err, LX_ERR_CHAR)
+    assert_eq(l.err_line, 2)
+    assert_eq(l.err_col, 2)
+}
+
+test "a triple-quoted string is raw and may span lines" {
+    let t: *Toks = lex("\"\"\"a\"b\nc\"\"\"")
+    assert_eq(tok_count(t), 1)
+    assert_eq(tok_kind(t, 0), TK_STR)
+    let l: *Lexer = run_lexer("x \"\"\"open")
+    assert_eq(l.err, LX_ERR_CHAR)
+    assert_eq(l.err_col, 3)
+}
+
+test "++ is one token, ? ends a statement" {
+    let t: *Toks = lex("a ++ b?\nc")
+    assert_eq(tok_count(t), 6)
+    assert_eq(tok_kind(t, 1), TK_PLUS_PLUS)
+    assert_eq(tok_kind(t, 3), TK_QUESTION)
+    assert_eq(tok_kind(t, 4), TK_SEMICOLON)
+}
+
+test "a character with no meaning stops the lexer at its position" {
+    let l: *Lexer = run_lexer("let a\n  = 1 $ 2")
+    assert_eq(l.err, LX_ERR_CHAR)
+    assert_eq(l.err_line, 2)
+    assert_eq(l.err_col, 7)
+    let m: *Lexer = run_lexer("x → y")
+    assert_eq(m.err, LX_ERR_CHAR)
+    assert_eq(m.err_col, 3)
+}
+
+test "an integer that does not fit, or 0x with no digit, is an error" {
+    let a: *Lexer = run_lexer("9223372036854775808")
+    assert_eq(a.err, LX_ERR_NUMBER)
+    let b: *Lexer = run_lexer("0x")
+    assert_eq(b.err, LX_ERR_NUMBER)
+    let c: *Lexer = run_lexer("0x10000000000000000")
+    assert_eq(c.err, LX_ERR_NUMBER)
+    let d: *Lexer = run_lexer("99999999999999999999.5")
+    assert_eq(d.err, LX_OK)
+}
+
+test "character classes" {
+    assert_eq(lx_is_alpha(65), 1)
+    assert_eq(lx_is_alpha(48), 0)
+    assert_eq(lx_is_alpha(233), 1)
+    assert_eq(lx_is_alpha(215), 0)
+    assert_eq(lx_is_alpha(955), 1)
+    assert_eq(lx_is_alpha(885), 0)
+    assert_eq(lx_is_alpha(1078), 1)
+    assert_eq(lx_is_alpha(1500), 1)
+    assert_eq(lx_is_alpha(1600), 1)
+    assert_eq(lx_is_alpha(1340), 1)
+    assert_eq(lx_is_alpha(1400), 1)
+    assert_eq(lx_is_alpha(1200), 1)
+    assert_eq(lx_is_alpha(7700), 1)
+    assert_eq(lx_is_alpha(20013), 1)
+    assert_eq(lx_is_alpha(44032), 1)
+    assert_eq(lx_is_alpha(8594), 0)
+    assert_eq(lx_is_alpha(170), 1)
+    assert_eq(lx_is_space(12288), 1)
+    assert_eq(lx_is_space(8200), 1)
+    assert_eq(lx_is_space(160), 1)
+    assert_eq(lx_is_space(8232), 1)
+    assert_eq(lx_is_space(65), 0)
+    assert_eq(ends_stmt(TK_BREAK_KW), 1)
+    assert_eq(ends_stmt(TK_PLUS), 0)
+}
+
+test "four-byte characters advance one column" {
+    let t: *Toks = lex("\"😀\" x")
+    assert_eq(tok_count(t), 2)
+    let s: *Bytes = tok_text(t, 0)
+    assert_eq(bytes_len(s), 4)
+    assert_eq(tok_col(t, 1), 5)
+}

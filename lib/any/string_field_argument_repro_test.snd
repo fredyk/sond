@@ -1,0 +1,30 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Minimal repro for a compiler refusal: a struct field declared `string`, read through a pointer
+// and passed to a `string` parameter, is reported as "a number". docker.snd docker_open passes
+// DockerClient.path (declared `string`, set from a string) to unix_connect.
+
+include "any/strings.snd"
+include "x86_64/linux/heap.snd"
+include "x86_64/linux/testing.snd"
+
+struct Client {
+    kind: i64,
+    path: string,
+}
+
+fn take(s: string) -> i64 {
+    strlen(s.utf8)
+}
+
+fn path_len(c: Client) -> i64 {
+    take(c.path)
+}
+
+test "a string field of a pointer is passed to a string parameter with its text" {
+    let c = heap_alloc(16) as *Client
+    c.kind = 0
+    c.path = "abc"
+    assert_eq(path_len(c), 3)
+}

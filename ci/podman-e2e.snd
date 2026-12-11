@@ -1,0 +1,32 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// End-to-end tests of lib/any/cloud/podman.snd against a real Podman API socket (rootless
+// $XDG_RUNTIME_DIR/podman/podman.sock or rootful /run/podman/podman.sock, or CONTAINER_HOST).
+// Run by ci/podman-e2e.sh only when such a socket exists; it creates one pod and removes it.
+//   sond test ci/podman-e2e.snd
+
+include "any/cloud/podman.snd"
+include "x86_64/linux/testing.snd"
+
+test "the podman socket answers ping with OK" {
+    let r = docker_ping(podman_connect_default())
+    assert_eq(docker_ok(r), 1)
+    assert_eq(bytes_eq(r.body, bytes_from_str("OK")), 1)
+}
+
+test "libpod info reports the engine's version" {
+    let r = podman_info(podman_connect_default())
+    assert_eq(docker_ok(r), 1)
+    assert(bytes_len(docker_json_string(r.body, "version")) > 0 || bytes_len(docker_json_string(r.body, "Version")) > 0)
+}
+
+test "a pod is created, inspected and removed" {
+    let c = podman_connect_default()
+    let made = podman_pod_create(c, "sond-e2e-pod")
+    assert_eq(docker_ok(made), 1)
+    let id = podman_pod_id(made)
+    assert(bytes_len(id) > 0)
+    assert_eq(docker_ok(podman_pod_inspect(c, id)), 1)
+    assert_eq(docker_ok(podman_pod_rm(c, id, 1)), 1)
+}

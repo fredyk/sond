@@ -1,0 +1,82 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+include "../../lib/x86_64/linux/testing.snd"
+
+struct Point { x: i64, y: i64 }
+
+fn dirty_stack() -> i64 {
+    let mut junk: i64[256]
+    let mut i = 0
+    for i in 0..256 {
+        junk[i] = 0x1111111111111111
+    }
+    junk[255]
+}
+
+fn sum_words() -> i64 {
+    let mut b: i64[256]
+    let mut s = 0
+    for i in 0..256 {
+        s = s + b[i]
+    }
+    s
+}
+
+fn sum_bytes() -> i64 {
+    let mut b: u8[512]
+    let mut s = 0
+    for i in 0..512 {
+        s = s + b[i]
+    }
+    s
+}
+
+fn point_sum() -> i64 {
+    let p: Point
+    p.x + p.y
+}
+
+fn scalar_value() -> i64 {
+    let mut x: i64
+    x
+}
+
+fn loop_arrays() -> i64 {
+    let mut total = 0
+    for r in 0..4 {
+        let mut b: i64[16]
+        for i in 0..16 {
+            total = total + b[i]
+            b[i] = 0x2222222222222222
+        }
+    }
+    total
+}
+
+test "a word array declared with no value is zero after the stack was dirtied" {
+    let d = dirty_stack()
+    assert_eq(d, 0x1111111111111111)
+    assert_eq(sum_words(), 0)
+}
+
+test "a byte array declared with no value is zero after the stack was dirtied" {
+    let d = dirty_stack()
+    assert_eq(d, 0x1111111111111111)
+    assert_eq(sum_bytes(), 0)
+}
+
+test "a struct declared with no value is zero after the stack was dirtied" {
+    let d = dirty_stack()
+    assert_eq(d, 0x1111111111111111)
+    assert_eq(point_sum(), 0)
+}
+
+test "a scalar declared with no value is zero after the stack was dirtied" {
+    let d = dirty_stack()
+    assert_eq(d, 0x1111111111111111)
+    assert_eq(scalar_value(), 0)
+}
+
+test "an array declared inside a loop is zero on every turn" {
+    assert_eq(loop_arrays(), 0)
+}

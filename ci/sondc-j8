@@ -1,0 +1,3 @@
+#!/bin/sh
+# sondc with -j 8, for ci/sondc-diff.sh
+exec "$(dirname "$0")/../compiler/target/release/sondc" -j 8 "$@"

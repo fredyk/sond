@@ -1,0 +1,31 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Minimal repro for a slice field set from a call that copies its parameter: `e.text = copy(key)`
+// then `e.text.len` read back 0, where the copy has the length of key.
+
+include "x86_64/linux/heap.snd"
+include "x86_64/linux/testing.snd"
+
+struct E {
+    text: u8[],
+    n: i64,
+}
+
+fn mk() -> *E {
+    heap_alloc(24) as *E
+}
+
+fn copy(s: u8[]) -> u8[] {
+    heap_alloc(s.len)
+}
+
+fn f(key: u8[]) -> i64 {
+    let e = mk()
+    e.text = copy(key)
+    e.text.len
+}
+
+test "a slice field set from a copying call reads back the copy's length" {
+    assert_eq(f(heap_alloc(2)), 2)
+}

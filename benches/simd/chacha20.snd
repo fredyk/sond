@@ -1,0 +1,554 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// benches/simd/chacha20.snd: ChaCha20 keystream XOR over a 16 KiB buffer, three ways:
+// scalar (one block at a time in general registers), SSE (4 blocks in u32x4, one state word
+// per vector) and AVX2 (8 blocks in u32x8). Every variant must reproduce the scalar output and
+// the scalar one the RFC 8439 section 2.4.2 ciphertext before anything is timed.
+//
+// Output: one line per variant, `chacha20 <variant> <MB/s>`.
+
+include "bench_clock.snd"
+
+// One 64-byte block of keystream XORed into `dst` at block `blk` (16 words per block).
+fn cc_scalar(key: u32[8], nonce: u32[3], ctr0: i64, src: u32[4096], dst: u32[4096], nblk: i64) -> i64
+    requires { nblk >= 0 && nblk <= 256 }
+{
+    let mut blk = 0
+    for blk < nblk {
+        let ctr = (ctr0 + blk) & 0xffffffff
+        let mut x0 = 0x61707865
+        let mut x1 = 0x3320646e
+        let mut x2 = 0x79622d32
+        let mut x3 = 0x6b206574
+        let mut x4 = key[0]
+        let mut x5 = key[1]
+        let mut x6 = key[2]
+        let mut x7 = key[3]
+        let mut x8 = key[4]
+        let mut x9 = key[5]
+        let mut x10 = key[6]
+        let mut x11 = key[7]
+        let mut x12 = ctr
+        let mut x13 = nonce[0]
+        let mut x14 = nonce[1]
+        let mut x15 = nonce[2]
+        let mut r = 0
+        for r < 10 {
+            x0 = (x0 + x4) & 0xffffffff
+            x12 = rotl32(x12 ^ x0, 16)
+            x8 = (x8 + x12) & 0xffffffff
+            x4 = rotl32(x4 ^ x8, 12)
+            x0 = (x0 + x4) & 0xffffffff
+            x12 = rotl32(x12 ^ x0, 8)
+            x8 = (x8 + x12) & 0xffffffff
+            x4 = rotl32(x4 ^ x8, 7)
+            x1 = (x1 + x5) & 0xffffffff
+            x13 = rotl32(x13 ^ x1, 16)
+            x9 = (x9 + x13) & 0xffffffff
+            x5 = rotl32(x5 ^ x9, 12)
+            x1 = (x1 + x5) & 0xffffffff
+            x13 = rotl32(x13 ^ x1, 8)
+            x9 = (x9 + x13) & 0xffffffff
+            x5 = rotl32(x5 ^ x9, 7)
+            x2 = (x2 + x6) & 0xffffffff
+            x14 = rotl32(x14 ^ x2, 16)
+            x10 = (x10 + x14) & 0xffffffff
+            x6 = rotl32(x6 ^ x10, 12)
+            x2 = (x2 + x6) & 0xffffffff
+            x14 = rotl32(x14 ^ x2, 8)
+            x10 = (x10 + x14) & 0xffffffff
+            x6 = rotl32(x6 ^ x10, 7)
+            x3 = (x3 + x7) & 0xffffffff
+            x15 = rotl32(x15 ^ x3, 16)
+            x11 = (x11 + x15) & 0xffffffff
+            x7 = rotl32(x7 ^ x11, 12)
+            x3 = (x3 + x7) & 0xffffffff
+            x15 = rotl32(x15 ^ x3, 8)
+            x11 = (x11 + x15) & 0xffffffff
+            x7 = rotl32(x7 ^ x11, 7)
+            x0 = (x0 + x5) & 0xffffffff
+            x15 = rotl32(x15 ^ x0, 16)
+            x10 = (x10 + x15) & 0xffffffff
+            x5 = rotl32(x5 ^ x10, 12)
+            x0 = (x0 + x5) & 0xffffffff
+            x15 = rotl32(x15 ^ x0, 8)
+            x10 = (x10 + x15) & 0xffffffff
+            x5 = rotl32(x5 ^ x10, 7)
+            x1 = (x1 + x6) & 0xffffffff
+            x12 = rotl32(x12 ^ x1, 16)
+            x11 = (x11 + x12) & 0xffffffff
+            x6 = rotl32(x6 ^ x11, 12)
+            x1 = (x1 + x6) & 0xffffffff
+            x12 = rotl32(x12 ^ x1, 8)
+            x11 = (x11 + x12) & 0xffffffff
+            x6 = rotl32(x6 ^ x11, 7)
+            x2 = (x2 + x7) & 0xffffffff
+            x13 = rotl32(x13 ^ x2, 16)
+            x8 = (x8 + x13) & 0xffffffff
+            x7 = rotl32(x7 ^ x8, 12)
+            x2 = (x2 + x7) & 0xffffffff
+            x13 = rotl32(x13 ^ x2, 8)
+            x8 = (x8 + x13) & 0xffffffff
+            x7 = rotl32(x7 ^ x8, 7)
+            x3 = (x3 + x4) & 0xffffffff
+            x14 = rotl32(x14 ^ x3, 16)
+            x9 = (x9 + x14) & 0xffffffff
+            x4 = rotl32(x4 ^ x9, 12)
+            x3 = (x3 + x4) & 0xffffffff
+            x14 = rotl32(x14 ^ x3, 8)
+            x9 = (x9 + x14) & 0xffffffff
+            x4 = rotl32(x4 ^ x9, 7)
+            r = r + 1
+        }
+        x0 = (x0 + 0x61707865) & 0xffffffff
+        x1 = (x1 + 0x3320646e) & 0xffffffff
+        x2 = (x2 + 0x79622d32) & 0xffffffff
+        x3 = (x3 + 0x6b206574) & 0xffffffff
+        x4 = (x4 + key[0]) & 0xffffffff
+        x5 = (x5 + key[1]) & 0xffffffff
+        x6 = (x6 + key[2]) & 0xffffffff
+        x7 = (x7 + key[3]) & 0xffffffff
+        x8 = (x8 + key[4]) & 0xffffffff
+        x9 = (x9 + key[5]) & 0xffffffff
+        x10 = (x10 + key[6]) & 0xffffffff
+        x11 = (x11 + key[7]) & 0xffffffff
+        x12 = (x12 + ctr) & 0xffffffff
+        x13 = (x13 + nonce[0]) & 0xffffffff
+        x14 = (x14 + nonce[1]) & 0xffffffff
+        x15 = (x15 + nonce[2]) & 0xffffffff
+        let base = blk * 16
+        dst[base + 0] = src[base + 0] ^ x0
+        dst[base + 1] = src[base + 1] ^ x1
+        dst[base + 2] = src[base + 2] ^ x2
+        dst[base + 3] = src[base + 3] ^ x3
+        dst[base + 4] = src[base + 4] ^ x4
+        dst[base + 5] = src[base + 5] ^ x5
+        dst[base + 6] = src[base + 6] ^ x6
+        dst[base + 7] = src[base + 7] ^ x7
+        dst[base + 8] = src[base + 8] ^ x8
+        dst[base + 9] = src[base + 9] ^ x9
+        dst[base + 10] = src[base + 10] ^ x10
+        dst[base + 11] = src[base + 11] ^ x11
+        dst[base + 12] = src[base + 12] ^ x12
+        dst[base + 13] = src[base + 13] ^ x13
+        dst[base + 14] = src[base + 14] ^ x14
+        dst[base + 15] = src[base + 15] ^ x15
+        blk = blk + 1
+    }
+    0
+}
+
+// Four blocks at once: lane j of every vector belongs to block 4g + j.
+fn cc_sse(key: u32[8], nonce: u32[3], ctr0: i64, src: u32[4096], dst: u32[4096]) -> i64 {
+    let mut g = 0
+    for g < 64 {
+        let ctr = u32x4_splat(ctr0 + g * 4) + u32x4(0, 1, 2, 3)
+        let mut x0 = u32x4_splat(0x61707865)
+        let mut x1 = u32x4_splat(0x3320646e)
+        let mut x2 = u32x4_splat(0x79622d32)
+        let mut x3 = u32x4_splat(0x6b206574)
+        let mut x4 = u32x4_splat(key[0])
+        let mut x5 = u32x4_splat(key[1])
+        let mut x6 = u32x4_splat(key[2])
+        let mut x7 = u32x4_splat(key[3])
+        let mut x8 = u32x4_splat(key[4])
+        let mut x9 = u32x4_splat(key[5])
+        let mut x10 = u32x4_splat(key[6])
+        let mut x11 = u32x4_splat(key[7])
+        let mut x12 = ctr
+        let mut x13 = u32x4_splat(nonce[0])
+        let mut x14 = u32x4_splat(nonce[1])
+        let mut x15 = u32x4_splat(nonce[2])
+        let mut r = 0
+        for r < 10 {
+            x0 = x0 + x4
+            x12 = vrotl(x12 ^ x0, 16)
+            x8 = x8 + x12
+            x4 = vrotl(x4 ^ x8, 12)
+            x0 = x0 + x4
+            x12 = vrotl(x12 ^ x0, 8)
+            x8 = x8 + x12
+            x4 = vrotl(x4 ^ x8, 7)
+            x1 = x1 + x5
+            x13 = vrotl(x13 ^ x1, 16)
+            x9 = x9 + x13
+            x5 = vrotl(x5 ^ x9, 12)
+            x1 = x1 + x5
+            x13 = vrotl(x13 ^ x1, 8)
+            x9 = x9 + x13
+            x5 = vrotl(x5 ^ x9, 7)
+            x2 = x2 + x6
+            x14 = vrotl(x14 ^ x2, 16)
+            x10 = x10 + x14
+            x6 = vrotl(x6 ^ x10, 12)
+            x2 = x2 + x6
+            x14 = vrotl(x14 ^ x2, 8)
+            x10 = x10 + x14
+            x6 = vrotl(x6 ^ x10, 7)
+            x3 = x3 + x7
+            x15 = vrotl(x15 ^ x3, 16)
+            x11 = x11 + x15
+            x7 = vrotl(x7 ^ x11, 12)
+            x3 = x3 + x7
+            x15 = vrotl(x15 ^ x3, 8)
+            x11 = x11 + x15
+            x7 = vrotl(x7 ^ x11, 7)
+            x0 = x0 + x5
+            x15 = vrotl(x15 ^ x0, 16)
+            x10 = x10 + x15
+            x5 = vrotl(x5 ^ x10, 12)
+            x0 = x0 + x5
+            x15 = vrotl(x15 ^ x0, 8)
+            x10 = x10 + x15
+            x5 = vrotl(x5 ^ x10, 7)
+            x1 = x1 + x6
+            x12 = vrotl(x12 ^ x1, 16)
+            x11 = x11 + x12
+            x6 = vrotl(x6 ^ x11, 12)
+            x1 = x1 + x6
+            x12 = vrotl(x12 ^ x1, 8)
+            x11 = x11 + x12
+            x6 = vrotl(x6 ^ x11, 7)
+            x2 = x2 + x7
+            x13 = vrotl(x13 ^ x2, 16)
+            x8 = x8 + x13
+            x7 = vrotl(x7 ^ x8, 12)
+            x2 = x2 + x7
+            x13 = vrotl(x13 ^ x2, 8)
+            x8 = x8 + x13
+            x7 = vrotl(x7 ^ x8, 7)
+            x3 = x3 + x4
+            x14 = vrotl(x14 ^ x3, 16)
+            x9 = x9 + x14
+            x4 = vrotl(x4 ^ x9, 12)
+            x3 = x3 + x4
+            x14 = vrotl(x14 ^ x3, 8)
+            x9 = x9 + x14
+            x4 = vrotl(x4 ^ x9, 7)
+            r = r + 1
+        }
+        x0 = x0 + u32x4_splat(0x61707865)
+        x1 = x1 + u32x4_splat(0x3320646e)
+        x2 = x2 + u32x4_splat(0x79622d32)
+        x3 = x3 + u32x4_splat(0x6b206574)
+        x4 = x4 + u32x4_splat(key[0])
+        x5 = x5 + u32x4_splat(key[1])
+        x6 = x6 + u32x4_splat(key[2])
+        x7 = x7 + u32x4_splat(key[3])
+        x8 = x8 + u32x4_splat(key[4])
+        x9 = x9 + u32x4_splat(key[5])
+        x10 = x10 + u32x4_splat(key[6])
+        x11 = x11 + u32x4_splat(key[7])
+        x12 = x12 + ctr
+        x13 = x13 + u32x4_splat(nonce[0])
+        x14 = x14 + u32x4_splat(nonce[1])
+        x15 = x15 + u32x4_splat(nonce[2])
+        let base = g * 64
+        let t00a = vunpacklo(x0, x1) as u64x2
+        let t00b = vunpacklo(x2, x3) as u64x2
+        let t00c = vunpackhi(x0, x1) as u64x2
+        let t00d = vunpackhi(x2, x3) as u64x2
+        let t00 = vunpacklo(t00a, t00b) as u32x4
+        let t01 = vunpackhi(t00a, t00b) as u32x4
+        let t02 = vunpacklo(t00c, t00d) as u32x4
+        let t03 = vunpackhi(t00c, t00d) as u32x4
+        let t10a = vunpacklo(x4, x5) as u64x2
+        let t10b = vunpacklo(x6, x7) as u64x2
+        let t10c = vunpackhi(x4, x5) as u64x2
+        let t10d = vunpackhi(x6, x7) as u64x2
+        let t10 = vunpacklo(t10a, t10b) as u32x4
+        let t11 = vunpackhi(t10a, t10b) as u32x4
+        let t12 = vunpacklo(t10c, t10d) as u32x4
+        let t13 = vunpackhi(t10c, t10d) as u32x4
+        let t20a = vunpacklo(x8, x9) as u64x2
+        let t20b = vunpacklo(x10, x11) as u64x2
+        let t20c = vunpackhi(x8, x9) as u64x2
+        let t20d = vunpackhi(x10, x11) as u64x2
+        let t20 = vunpacklo(t20a, t20b) as u32x4
+        let t21 = vunpackhi(t20a, t20b) as u32x4
+        let t22 = vunpacklo(t20c, t20d) as u32x4
+        let t23 = vunpackhi(t20c, t20d) as u32x4
+        let t30a = vunpacklo(x12, x13) as u64x2
+        let t30b = vunpacklo(x14, x15) as u64x2
+        let t30c = vunpackhi(x12, x13) as u64x2
+        let t30d = vunpackhi(x14, x15) as u64x2
+        let t30 = vunpacklo(t30a, t30b) as u32x4
+        let t31 = vunpackhi(t30a, t30b) as u32x4
+        let t32 = vunpacklo(t30c, t30d) as u32x4
+        let t33 = vunpackhi(t30c, t30d) as u32x4
+        vstore(dst, base + 0, u32x4_load(src, base + 0) ^ t00)
+        vstore(dst, base + 4, u32x4_load(src, base + 4) ^ t10)
+        vstore(dst, base + 8, u32x4_load(src, base + 8) ^ t20)
+        vstore(dst, base + 12, u32x4_load(src, base + 12) ^ t30)
+        vstore(dst, base + 16, u32x4_load(src, base + 16) ^ t01)
+        vstore(dst, base + 20, u32x4_load(src, base + 20) ^ t11)
+        vstore(dst, base + 24, u32x4_load(src, base + 24) ^ t21)
+        vstore(dst, base + 28, u32x4_load(src, base + 28) ^ t31)
+        vstore(dst, base + 32, u32x4_load(src, base + 32) ^ t02)
+        vstore(dst, base + 36, u32x4_load(src, base + 36) ^ t12)
+        vstore(dst, base + 40, u32x4_load(src, base + 40) ^ t22)
+        vstore(dst, base + 44, u32x4_load(src, base + 44) ^ t32)
+        vstore(dst, base + 48, u32x4_load(src, base + 48) ^ t03)
+        vstore(dst, base + 52, u32x4_load(src, base + 52) ^ t13)
+        vstore(dst, base + 56, u32x4_load(src, base + 56) ^ t23)
+        vstore(dst, base + 60, u32x4_load(src, base + 60) ^ t33)
+        g = g + 1
+    }
+    0
+}
+
+// Eight blocks at once in u32x8: after the in-lane transpose the low 128-bit half holds block j
+// of a group of four and the high half block j + 4; `vperm128` pairs the halves into the 32
+// contiguous bytes of one block.
+#[target_feature(avx2)]
+fn cc_avx2(key: u32[8], nonce: u32[3], ctr0: i64, src: u32[4096], dst: u32[4096]) -> i64 {
+    let mut g = 0
+    for g < 32 {
+        let ctr = u32x8_splat(ctr0 + g * 8) + u32x8(0, 1, 2, 3, 4, 5, 6, 7)
+        let mut x0 = u32x8_splat(0x61707865)
+        let mut x1 = u32x8_splat(0x3320646e)
+        let mut x2 = u32x8_splat(0x79622d32)
+        let mut x3 = u32x8_splat(0x6b206574)
+        let mut x4 = u32x8_splat(key[0])
+        let mut x5 = u32x8_splat(key[1])
+        let mut x6 = u32x8_splat(key[2])
+        let mut x7 = u32x8_splat(key[3])
+        let mut x8 = u32x8_splat(key[4])
+        let mut x9 = u32x8_splat(key[5])
+        let mut x10 = u32x8_splat(key[6])
+        let mut x11 = u32x8_splat(key[7])
+        let mut x12 = ctr
+        let mut x13 = u32x8_splat(nonce[0])
+        let mut x14 = u32x8_splat(nonce[1])
+        let mut x15 = u32x8_splat(nonce[2])
+        let mut r = 0
+        for r < 10 {
+            x0 = x0 + x4
+            x12 = vrotl(x12 ^ x0, 16)
+            x8 = x8 + x12
+            x4 = vrotl(x4 ^ x8, 12)
+            x0 = x0 + x4
+            x12 = vrotl(x12 ^ x0, 8)
+            x8 = x8 + x12
+            x4 = vrotl(x4 ^ x8, 7)
+            x1 = x1 + x5
+            x13 = vrotl(x13 ^ x1, 16)
+            x9 = x9 + x13
+            x5 = vrotl(x5 ^ x9, 12)
+            x1 = x1 + x5
+            x13 = vrotl(x13 ^ x1, 8)
+            x9 = x9 + x13
+            x5 = vrotl(x5 ^ x9, 7)
+            x2 = x2 + x6
+            x14 = vrotl(x14 ^ x2, 16)
+            x10 = x10 + x14
+            x6 = vrotl(x6 ^ x10, 12)
+            x2 = x2 + x6
+            x14 = vrotl(x14 ^ x2, 8)
+            x10 = x10 + x14
+            x6 = vrotl(x6 ^ x10, 7)
+            x3 = x3 + x7
+            x15 = vrotl(x15 ^ x3, 16)
+            x11 = x11 + x15
+            x7 = vrotl(x7 ^ x11, 12)
+            x3 = x3 + x7
+            x15 = vrotl(x15 ^ x3, 8)
+            x11 = x11 + x15
+            x7 = vrotl(x7 ^ x11, 7)
+            x0 = x0 + x5
+            x15 = vrotl(x15 ^ x0, 16)
+            x10 = x10 + x15
+            x5 = vrotl(x5 ^ x10, 12)
+            x0 = x0 + x5
+            x15 = vrotl(x15 ^ x0, 8)
+            x10 = x10 + x15
+            x5 = vrotl(x5 ^ x10, 7)
+            x1 = x1 + x6
+            x12 = vrotl(x12 ^ x1, 16)
+            x11 = x11 + x12
+            x6 = vrotl(x6 ^ x11, 12)
+            x1 = x1 + x6
+            x12 = vrotl(x12 ^ x1, 8)
+            x11 = x11 + x12
+            x6 = vrotl(x6 ^ x11, 7)
+            x2 = x2 + x7
+            x13 = vrotl(x13 ^ x2, 16)
+            x8 = x8 + x13
+            x7 = vrotl(x7 ^ x8, 12)
+            x2 = x2 + x7
+            x13 = vrotl(x13 ^ x2, 8)
+            x8 = x8 + x13
+            x7 = vrotl(x7 ^ x8, 7)
+            x3 = x3 + x4
+            x14 = vrotl(x14 ^ x3, 16)
+            x9 = x9 + x14
+            x4 = vrotl(x4 ^ x9, 12)
+            x3 = x3 + x4
+            x14 = vrotl(x14 ^ x3, 8)
+            x9 = x9 + x14
+            x4 = vrotl(x4 ^ x9, 7)
+            r = r + 1
+        }
+        x0 = x0 + u32x8_splat(0x61707865)
+        x1 = x1 + u32x8_splat(0x3320646e)
+        x2 = x2 + u32x8_splat(0x79622d32)
+        x3 = x3 + u32x8_splat(0x6b206574)
+        x4 = x4 + u32x8_splat(key[0])
+        x5 = x5 + u32x8_splat(key[1])
+        x6 = x6 + u32x8_splat(key[2])
+        x7 = x7 + u32x8_splat(key[3])
+        x8 = x8 + u32x8_splat(key[4])
+        x9 = x9 + u32x8_splat(key[5])
+        x10 = x10 + u32x8_splat(key[6])
+        x11 = x11 + u32x8_splat(key[7])
+        x12 = x12 + ctr
+        x13 = x13 + u32x8_splat(nonce[0])
+        x14 = x14 + u32x8_splat(nonce[1])
+        x15 = x15 + u32x8_splat(nonce[2])
+        let base = g * 128
+        let t00a = vunpacklo(x0, x1) as u64x4
+        let t00b = vunpacklo(x2, x3) as u64x4
+        let t00c = vunpackhi(x0, x1) as u64x4
+        let t00d = vunpackhi(x2, x3) as u64x4
+        let t00 = vunpacklo(t00a, t00b) as u32x8
+        let t01 = vunpackhi(t00a, t00b) as u32x8
+        let t02 = vunpacklo(t00c, t00d) as u32x8
+        let t03 = vunpackhi(t00c, t00d) as u32x8
+        let t10a = vunpacklo(x4, x5) as u64x4
+        let t10b = vunpacklo(x6, x7) as u64x4
+        let t10c = vunpackhi(x4, x5) as u64x4
+        let t10d = vunpackhi(x6, x7) as u64x4
+        let t10 = vunpacklo(t10a, t10b) as u32x8
+        let t11 = vunpackhi(t10a, t10b) as u32x8
+        let t12 = vunpacklo(t10c, t10d) as u32x8
+        let t13 = vunpackhi(t10c, t10d) as u32x8
+        let t20a = vunpacklo(x8, x9) as u64x4
+        let t20b = vunpacklo(x10, x11) as u64x4
+        let t20c = vunpackhi(x8, x9) as u64x4
+        let t20d = vunpackhi(x10, x11) as u64x4
+        let t20 = vunpacklo(t20a, t20b) as u32x8
+        let t21 = vunpackhi(t20a, t20b) as u32x8
+        let t22 = vunpacklo(t20c, t20d) as u32x8
+        let t23 = vunpackhi(t20c, t20d) as u32x8
+        let t30a = vunpacklo(x12, x13) as u64x4
+        let t30b = vunpacklo(x14, x15) as u64x4
+        let t30c = vunpackhi(x12, x13) as u64x4
+        let t30d = vunpackhi(x14, x15) as u64x4
+        let t30 = vunpacklo(t30a, t30b) as u32x8
+        let t31 = vunpackhi(t30a, t30b) as u32x8
+        let t32 = vunpacklo(t30c, t30d) as u32x8
+        let t33 = vunpackhi(t30c, t30d) as u32x8
+        vstore(dst, base + 0, u32x8_load(src, base + 0) ^ vperm128(t00, t10, 0, 2))
+        vstore(dst, base + 8, u32x8_load(src, base + 8) ^ vperm128(t20, t30, 0, 2))
+        vstore(dst, base + 16, u32x8_load(src, base + 16) ^ vperm128(t01, t11, 0, 2))
+        vstore(dst, base + 24, u32x8_load(src, base + 24) ^ vperm128(t21, t31, 0, 2))
+        vstore(dst, base + 32, u32x8_load(src, base + 32) ^ vperm128(t02, t12, 0, 2))
+        vstore(dst, base + 40, u32x8_load(src, base + 40) ^ vperm128(t22, t32, 0, 2))
+        vstore(dst, base + 48, u32x8_load(src, base + 48) ^ vperm128(t03, t13, 0, 2))
+        vstore(dst, base + 56, u32x8_load(src, base + 56) ^ vperm128(t23, t33, 0, 2))
+        vstore(dst, base + 64, u32x8_load(src, base + 64) ^ vperm128(t00, t10, 1, 3))
+        vstore(dst, base + 72, u32x8_load(src, base + 72) ^ vperm128(t20, t30, 1, 3))
+        vstore(dst, base + 80, u32x8_load(src, base + 80) ^ vperm128(t01, t11, 1, 3))
+        vstore(dst, base + 88, u32x8_load(src, base + 88) ^ vperm128(t21, t31, 1, 3))
+        vstore(dst, base + 96, u32x8_load(src, base + 96) ^ vperm128(t02, t12, 1, 3))
+        vstore(dst, base + 104, u32x8_load(src, base + 104) ^ vperm128(t22, t32, 1, 3))
+        vstore(dst, base + 112, u32x8_load(src, base + 112) ^ vperm128(t03, t13, 1, 3))
+        vstore(dst, base + 120, u32x8_load(src, base + 120) ^ vperm128(t23, t33, 1, 3))
+        g = g + 1
+    }
+    0
+}
+
+fn fill(src: u32[4096]) -> i64 {
+    let mut i = 0
+    let mut s = 0x9E3779B9
+    for i < 4096 {
+        s = (s * 1103515245 + 12345) & 0xffffffff
+        src[i] = s
+        i = i + 1
+    }
+    0
+}
+
+fn same(a: u32[4096], b: u32[4096]) -> i64 {
+    let mut i = 0
+    let mut d = 0
+    for i < 4096 {
+        d = d | (a[i] ^ b[i])
+        i = i + 1
+    }
+    if d == 0 { 1 } else { 0 }
+}
+
+// MB/s of `bytes` in `ns` nanoseconds, then a newline.
+fn rate(ns: i64, bytes: i64) -> i64 {
+    print_int(bytes * 1000 / ns)
+    print("\n")
+    0
+}
+
+fn main() -> i64 {
+    let key: u32[8] = 0
+    let nonce: u32[3] = 0
+    let src: u32[4096] = 0
+    let ref: u32[4096] = 0
+    let out: u32[4096] = 0
+    // RFC 8439 2.4.2: key 00..1f, nonce 00:00:00:00:00:00:00:4a:00:00:00:00, counter 1.
+    let mut i = 0
+    for i < 8 {
+        key[i] = (4 * i) | ((4 * i + 1) << 8) | ((4 * i + 2) << 16) | ((4 * i + 3) << 24)
+        i = i + 1
+    }
+    nonce[1] = 0x4a000000
+    cc_scalar(key, nonce, 1, src, ref, 1)
+    // The first keystream words of the RFC's encryption (plaintext XOR ciphertext).
+    if ref[0] != 0xf3514f22 || ref[1] != 0xe1d91b40 || ref[15] != 0xb7417df0 {
+        print("chacha20 scalar WRONG\n")
+        return 1
+    }
+    fill(src)
+    cc_scalar(key, nonce, 7, src, ref, 256)
+    cc_sse(key, nonce, 7, src, out)
+    if same(ref, out) == 0 {
+        print("chacha20 sse WRONG\n")
+        return 1
+    }
+    let avx2 = cpu_has_avx2()
+    if cpu_has_avx2() {
+        cc_avx2(key, nonce, 7, src, out)
+        if same(ref, out) == 0 {
+            print("chacha20 avx2 WRONG\n")
+            return 1
+        }
+    }
+    let reps = 400
+    let bytes = reps * 16384
+    let mut t = now_ns()
+    let mut k = 0
+    for k < reps {
+        cc_scalar(key, nonce, k, src, out, 256)
+        k = k + 1
+    }
+    print("chacha20 scalar ")
+    rate(now_ns() - t, bytes)
+    t = now_ns()
+    k = 0
+    for k < reps {
+        cc_sse(key, nonce, k, src, out)
+        k = k + 1
+    }
+    print("chacha20 sse ")
+    rate(now_ns() - t, bytes)
+    if cpu_has_avx2() {
+        t = now_ns()
+        k = 0
+        for k < reps {
+            cc_avx2(key, nonce, k, src, out)
+            k = k + 1
+        }
+        print("chacha20 avx2 ")
+        rate(now_ns() - t, bytes)
+    }
+    0
+}

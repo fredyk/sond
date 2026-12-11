@@ -1,0 +1,46 @@
+# Versioning: on every push to main, release-please reads the Conventional Commits since the last
+# release and keeps one release pull request open with the next version, the changelog and the
+# version bump of compiler/Cargo.toml and compiler/Cargo.lock (release-please-config.json).
+# Merging that pull request tags v<version>, creates the GitHub Release and, from here, runs the
+# release workflow for the tag: a Release created with the workflow's own token does not start
+# other workflows by itself.
+name: release-please
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-please
+  cancel-in-progress: false
+
+jobs:
+  release-please:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+    outputs:
+      release_created: ${{ steps.release.outputs.release_created }}
+      tag_name: ${{ steps.release.outputs.tag_name }}
+    steps:
+      - id: release
+        uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
+        with:
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+
+  release:
+    needs: release-please
+    if: needs.release-please.outputs.release_created == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/release.yml
+    with:
+      tag: ${{ needs.release-please.outputs.tag_name }}
+      dry_run: false
+    secrets: inherit

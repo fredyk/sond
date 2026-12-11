@@ -1,0 +1,135 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Tests for lib/compiler/token.snd, the token kinds the Sond-in-Sond lexer emits.
+//
+// What is worth pinning here is not the arithmetic of `tk_is_value`, it is the TABLE. These
+// numbers are a wire format between the lexer and whoever reads its output, and the failure they
+// invite is a new token given a number some other token already has: the lexer then emits one
+// kind and the reader acts on another, with no error anywhere. Nothing checks a `let` list for
+// duplicates, so it is checked here.
+
+include "compiler/token.snd"
+include "x86_64/linux/testing.snd"
+
+// Every kind the table names, by position, so a new one is added here too and gets checked.
+// TK_FN_KW2 is left out on purpose: it is a declared alias of TK_FN_KW, not a kind of its own.
+fn kind_count() -> i64 { 77 }
+
+fn kind_at(i: i64) -> i64 {
+    if i == 0 { return TK_INT }
+    if i == 1 { return TK_DECIMAL }
+    if i == 2 { return TK_STR }
+    if i == 3 { return TK_BOOL }
+    if i == 4 { return TK_IDENT }
+    if i == 5 { return TK_SEMICOLON }
+    if i == 6 { return TK_PLUS }
+    if i == 7 { return TK_MINUS }
+    if i == 8 { return TK_STAR }
+    if i == 9 { return TK_SLASH }
+    if i == 10 { return TK_PERCENT }
+    if i == 11 { return TK_CARET }
+    if i == 12 { return TK_TILDE }
+    if i == 13 { return TK_SHL }
+    if i == 14 { return TK_SHR }
+    if i == 15 { return TK_LSHR }
+    if i == 16 { return TK_EQ }
+    if i == 17 { return TK_EQEQ }
+    if i == 18 { return TK_NE }
+    if i == 19 { return TK_LT }
+    if i == 20 { return TK_LE }
+    if i == 21 { return TK_GT }
+    if i == 22 { return TK_GE }
+    if i == 23 { return TK_ARROW }
+    if i == 24 { return TK_FAT_ARROW }
+    if i == 25 { return TK_AMP }
+    if i == 26 { return TK_AMP_AMP }
+    if i == 27 { return TK_PIPE }
+    if i == 28 { return TK_PIPE_PIPE }
+    if i == 29 { return TK_DOT }
+    if i == 30 { return TK_DOT_DOT }
+    if i == 31 { return TK_LPAREN }
+    if i == 32 { return TK_RPAREN }
+    if i == 33 { return TK_LBRACE }
+    if i == 34 { return TK_RBRACE }
+    if i == 35 { return TK_LBRACKET }
+    if i == 36 { return TK_RBRACKET }
+    if i == 37 { return TK_COMMA }
+    if i == 38 { return TK_COLON }
+    if i == 39 { return TK_TEST }
+    if i == 40 { return TK_LET_KW }
+    if i == 41 { return TK_FN_KW }
+    if i == 42 { return TK_INTERRUPT_KW }
+    if i == 43 { return TK_WRAPPING_KW }
+    if i == 44 { return TK_STRUCT_KW }
+    if i == 45 { return TK_ENUM_KW }
+    if i == 46 { return TK_MATCH_KW }
+    if i == 47 { return TK_AS_KW }
+    if i == 48 { return TK_IMPL_KW }
+    if i == 49 { return TK_PUB_KW }
+    if i == 50 { return TK_PRIV_KW }
+    if i == 51 { return TK_REQUIRES_KW }
+    if i == 52 { return TK_WHERE_KW }
+    if i == 53 { return TK_ENSURES_KW }
+    if i == 54 { return TK_INVARIANT_KW }
+    if i == 55 { return TK_EFFECTS_KW }
+    if i == 56 { return TK_RETURN_KW }
+    if i == 57 { return TK_IF_KW }
+    if i == 58 { return TK_ELSE_KW }
+    if i == 59 { return TK_FOR_KW }
+    if i == 60 { return TK_WHILE_KW }
+    if i == 61 { return TK_BREAK_KW }
+    if i == 62 { return TK_CONTINUE_KW }
+    if i == 63 { return TK_NOT_KW }
+    if i == 64 { return TK_IMPLIES_KW }
+    if i == 65 { return TK_IN_KW }
+    if i == 66 { return TK_TRUE_KW }
+    if i == 67 { return TK_FALSE_KW }
+    if i == 68 { return TK_SPAWN_KW }
+    if i == 69 { return TK_PAR_KW }
+    if i == 70 { return TK_GRAPH_KW }
+    if i == 71 { return TK_USE_KW }
+    if i == 72 { return TK_TILDE_TILDE }
+    if i == 73 { return TK_HASH }
+    if i == 74 { return TK_FORK_KW }
+    if i == 75 { return TK_PLUS_PLUS }
+    if i == 76 { return TK_QUESTION }
+    0 - 1
+}
+
+test "no two token kinds share a number" {
+    let n = kind_count()
+    for i in 0..n {
+        assert(kind_at(i) >= 0)
+        for j in 0..n {
+            if i != j { assert_ne(kind_at(i), kind_at(j)) }
+        }
+    }
+    assert_eq(kind_at(n), 0 - 1)
+}
+
+test "the three bands of the table stay where the file says they are" {
+    // Value-carrying below 10, punctuation and operators from 10, keywords from 50. The bands are
+    // what `tk_is_value` reads, so a token filed in the wrong one changes its meaning.
+    assert(TK_IDENT < 10)
+    assert(TK_SEMICOLON >= 10)
+    assert(TK_COLON < 50)
+    assert(TK_TEST < 50)
+    assert(TK_LET_KW >= 50)
+    for i in 0..kind_count() { assert(kind_at(i) < 128) }
+}
+
+test "tk_is_value names the five kinds that carry one, and no others" {
+    assert_eq(tk_is_value(TK_INT), 1)
+    assert_eq(tk_is_value(TK_DECIMAL), 1)
+    assert_eq(tk_is_value(TK_STR), 1)
+    assert_eq(tk_is_value(TK_BOOL), 1)
+    assert_eq(tk_is_value(TK_IDENT), 1)
+    for k in 5..128 {
+        assert_eq(tk_is_value(k), 0)
+    }
+}
+
+test "the alias for the fn keyword is the fn keyword" {
+    assert_eq(TK_FN_KW2, TK_FN_KW)
+}

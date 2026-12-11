@@ -1,0 +1,71 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Repro: a function with a stack array larger than a page overwrites the callee-saved registers it
+// spilled, and its epilogue restores the array's bytes into the caller's registers. Seen in
+// engine_read_request (`let buf: u8[4096]`):
+//   sub $0x1020,%rsp ; mov %rbx,-0x1008(%rbp) .. mov %r14,-0x1020(%rbp)   (spills)
+//   movq $0,(%rsp) ; sub $0x50,%rsp ; lea -0x1048(%rbp),%rdi            (the buffer)
+// The buffer spans -0x1048..-0x48, so the spill slots sit at its offsets 0x28..0x40. The engine's
+// caller then held "url/8.14" (offset 48 of the request text) in r13 and died of SIGSEGV.
+// The register allocator reads the frame size from the first `subq` only, and a frame of more than
+// a page is reserved in page steps with a probe store between them.
+include "x86_64/linux/bytes.snd"
+include "x86_64/linux/testing.snd"
+
+fn sa_id(v: i64) -> i64 {
+    v
+}
+
+// Fills a stack array of 4096 bytes with 65 and sums the first n through a call, so it keeps
+// values in callee-saved registers across that call.
+fn sa_fill_big(n: i64) -> i64 {
+    let buf: u8[4096]
+    for i in 0..4096 {
+        buf[i] = 65
+    }
+    let mut s = 0
+    for i in 0..4096 {
+        if i < n { s = s + sa_id(buf[i]) }
+    }
+    s
+}
+
+fn sa_fill_small(n: i64) -> i64 {
+    let buf: u8[64]
+    for i in 0..64 {
+        buf[i] = 65
+    }
+    let mut s = 0
+    for i in 0..64 {
+        if i < n { s = s + sa_id(buf[i]) }
+    }
+    s
+}
+
+// Values live across the call, so they sit in callee-saved registers.
+
+
+test "the caller's values survive a call to a function with a 64-byte stack array" {
+    let sa_caller_small = fn(a: i64) -> i64 {
+        let x = sa_id(a + 1)
+        let y = sa_id(a + 2)
+        let z = sa_id(a + 3)
+        let w = sa_id(a + 4)
+        let s = sa_fill_small(3)
+        x + y + z + w + s
+    }
+    assert_eq(sa_caller_small(10), 11 + 12 + 13 + 14 + 195)
+}
+
+test "the caller's values survive a call to a function with a 4096-byte stack array" {
+    let sa_caller_big = fn(a: i64) -> i64 {
+        let x = sa_id(a + 1)
+        let y = sa_id(a + 2)
+        let z = sa_id(a + 3)
+        let w = sa_id(a + 4)
+        let s = sa_fill_big(3)
+        x + y + z + w + s
+    }
+    assert_eq(sa_caller_big(10), 11 + 12 + 13 + 14 + 195)
+}

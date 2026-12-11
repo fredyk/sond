@@ -1,0 +1,1268 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// benches/simd/sha256mb.snd: SHA-256 compression over 16 KiB, three ways: scalar (one stream
+// of 256 blocks), SSE multi-buffer (4 independent streams of 64 blocks, lane m of every vector
+// belongs to stream m) and AVX2 multi-buffer (8 streams of 32 blocks). The same bytes are
+// compressed in every variant; each vector lane must reproduce the scalar state of its stream
+// (and the scalar code the FIPS 180-4 "abc" digest) before anything is timed.
+//
+// Output: one line per variant, `sha256 <variant> <MB/s>`.
+
+include "bench_clock.snd"
+
+// Compresses `nblk` blocks starting at word `at` of `msg` into the 8 state words of `st`.
+fn sha_scalar(msg: u32[4096], at: i64, nblk: i64, st: u32[8]) -> i64
+    requires { at >= 0 && nblk >= 0 && at + nblk * 16 <= 4096 }
+{
+    let w[64]
+    let mut a = st[0]
+    let mut b = st[1]
+    let mut c = st[2]
+    let mut d = st[3]
+    let mut e = st[4]
+    let mut f = st[5]
+    let mut g = st[6]
+    let mut h = st[7]
+    let mut blk = 0
+    for blk < nblk {
+        let base = at + blk * 16
+        let mut t = 0
+        for t < 16 {
+            w[t] = bswap32(msg[base + t])
+            t = t + 1
+        }
+        t = 16
+        for t < 64 {
+            let x = w[t - 15]
+            let y = w[t - 2]
+            w[t] = (w[t - 16] + (rotr32(x, 7) ^ rotr32(x, 18) ^ (x >>> 3)) + w[t - 7] + (rotr32(y, 17) ^ rotr32(y, 19) ^ (y >>> 10))) & 0xffffffff
+            t = t + 1
+        }
+        let sa = a
+        let sb = b
+        let sc = c
+        let sd = d
+        let se = e
+        let sf = f
+        let sg = g
+        let sh = h
+        let t1_0 = (h + (rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25)) + ((e & f) ^ ((~e) & g)) + 0x428a2f98 + w[0]) & 0xffffffff
+        let t2_0 = ((rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22)) + ((a & b) | (c & (a | b)))) & 0xffffffff
+        d = (d + t1_0) & 0xffffffff
+        h = (t1_0 + t2_0) & 0xffffffff
+        let t1_1 = (g + (rotr32(d, 6) ^ rotr32(d, 11) ^ rotr32(d, 25)) + ((d & e) ^ ((~d) & f)) + 0x71374491 + w[1]) & 0xffffffff
+        let t2_1 = ((rotr32(h, 2) ^ rotr32(h, 13) ^ rotr32(h, 22)) + ((h & a) | (b & (h | a)))) & 0xffffffff
+        c = (c + t1_1) & 0xffffffff
+        g = (t1_1 + t2_1) & 0xffffffff
+        let t1_2 = (f + (rotr32(c, 6) ^ rotr32(c, 11) ^ rotr32(c, 25)) + ((c & d) ^ ((~c) & e)) + 0xb5c0fbcf + w[2]) & 0xffffffff
+        let t2_2 = ((rotr32(g, 2) ^ rotr32(g, 13) ^ rotr32(g, 22)) + ((g & h) | (a & (g | h)))) & 0xffffffff
+        b = (b + t1_2) & 0xffffffff
+        f = (t1_2 + t2_2) & 0xffffffff
+        let t1_3 = (e + (rotr32(b, 6) ^ rotr32(b, 11) ^ rotr32(b, 25)) + ((b & c) ^ ((~b) & d)) + 0xe9b5dba5 + w[3]) & 0xffffffff
+        let t2_3 = ((rotr32(f, 2) ^ rotr32(f, 13) ^ rotr32(f, 22)) + ((f & g) | (h & (f | g)))) & 0xffffffff
+        a = (a + t1_3) & 0xffffffff
+        e = (t1_3 + t2_3) & 0xffffffff
+        let t1_4 = (d + (rotr32(a, 6) ^ rotr32(a, 11) ^ rotr32(a, 25)) + ((a & b) ^ ((~a) & c)) + 0x3956c25b + w[4]) & 0xffffffff
+        let t2_4 = ((rotr32(e, 2) ^ rotr32(e, 13) ^ rotr32(e, 22)) + ((e & f) | (g & (e | f)))) & 0xffffffff
+        h = (h + t1_4) & 0xffffffff
+        d = (t1_4 + t2_4) & 0xffffffff
+        let t1_5 = (c + (rotr32(h, 6) ^ rotr32(h, 11) ^ rotr32(h, 25)) + ((h & a) ^ ((~h) & b)) + 0x59f111f1 + w[5]) & 0xffffffff
+        let t2_5 = ((rotr32(d, 2) ^ rotr32(d, 13) ^ rotr32(d, 22)) + ((d & e) | (f & (d | e)))) & 0xffffffff
+        g = (g + t1_5) & 0xffffffff
+        c = (t1_5 + t2_5) & 0xffffffff
+        let t1_6 = (b + (rotr32(g, 6) ^ rotr32(g, 11) ^ rotr32(g, 25)) + ((g & h) ^ ((~g) & a)) + 0x923f82a4 + w[6]) & 0xffffffff
+        let t2_6 = ((rotr32(c, 2) ^ rotr32(c, 13) ^ rotr32(c, 22)) + ((c & d) | (e & (c | d)))) & 0xffffffff
+        f = (f + t1_6) & 0xffffffff
+        b = (t1_6 + t2_6) & 0xffffffff
+        let t1_7 = (a + (rotr32(f, 6) ^ rotr32(f, 11) ^ rotr32(f, 25)) + ((f & g) ^ ((~f) & h)) + 0xab1c5ed5 + w[7]) & 0xffffffff
+        let t2_7 = ((rotr32(b, 2) ^ rotr32(b, 13) ^ rotr32(b, 22)) + ((b & c) | (d & (b | c)))) & 0xffffffff
+        e = (e + t1_7) & 0xffffffff
+        a = (t1_7 + t2_7) & 0xffffffff
+        let t1_8 = (h + (rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25)) + ((e & f) ^ ((~e) & g)) + 0xd807aa98 + w[8]) & 0xffffffff
+        let t2_8 = ((rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22)) + ((a & b) | (c & (a | b)))) & 0xffffffff
+        d = (d + t1_8) & 0xffffffff
+        h = (t1_8 + t2_8) & 0xffffffff
+        let t1_9 = (g + (rotr32(d, 6) ^ rotr32(d, 11) ^ rotr32(d, 25)) + ((d & e) ^ ((~d) & f)) + 0x12835b01 + w[9]) & 0xffffffff
+        let t2_9 = ((rotr32(h, 2) ^ rotr32(h, 13) ^ rotr32(h, 22)) + ((h & a) | (b & (h | a)))) & 0xffffffff
+        c = (c + t1_9) & 0xffffffff
+        g = (t1_9 + t2_9) & 0xffffffff
+        let t1_10 = (f + (rotr32(c, 6) ^ rotr32(c, 11) ^ rotr32(c, 25)) + ((c & d) ^ ((~c) & e)) + 0x243185be + w[10]) & 0xffffffff
+        let t2_10 = ((rotr32(g, 2) ^ rotr32(g, 13) ^ rotr32(g, 22)) + ((g & h) | (a & (g | h)))) & 0xffffffff
+        b = (b + t1_10) & 0xffffffff
+        f = (t1_10 + t2_10) & 0xffffffff
+        let t1_11 = (e + (rotr32(b, 6) ^ rotr32(b, 11) ^ rotr32(b, 25)) + ((b & c) ^ ((~b) & d)) + 0x550c7dc3 + w[11]) & 0xffffffff
+        let t2_11 = ((rotr32(f, 2) ^ rotr32(f, 13) ^ rotr32(f, 22)) + ((f & g) | (h & (f | g)))) & 0xffffffff
+        a = (a + t1_11) & 0xffffffff
+        e = (t1_11 + t2_11) & 0xffffffff
+        let t1_12 = (d + (rotr32(a, 6) ^ rotr32(a, 11) ^ rotr32(a, 25)) + ((a & b) ^ ((~a) & c)) + 0x72be5d74 + w[12]) & 0xffffffff
+        let t2_12 = ((rotr32(e, 2) ^ rotr32(e, 13) ^ rotr32(e, 22)) + ((e & f) | (g & (e | f)))) & 0xffffffff
+        h = (h + t1_12) & 0xffffffff
+        d = (t1_12 + t2_12) & 0xffffffff
+        let t1_13 = (c + (rotr32(h, 6) ^ rotr32(h, 11) ^ rotr32(h, 25)) + ((h & a) ^ ((~h) & b)) + 0x80deb1fe + w[13]) & 0xffffffff
+        let t2_13 = ((rotr32(d, 2) ^ rotr32(d, 13) ^ rotr32(d, 22)) + ((d & e) | (f & (d | e)))) & 0xffffffff
+        g = (g + t1_13) & 0xffffffff
+        c = (t1_13 + t2_13) & 0xffffffff
+        let t1_14 = (b + (rotr32(g, 6) ^ rotr32(g, 11) ^ rotr32(g, 25)) + ((g & h) ^ ((~g) & a)) + 0x9bdc06a7 + w[14]) & 0xffffffff
+        let t2_14 = ((rotr32(c, 2) ^ rotr32(c, 13) ^ rotr32(c, 22)) + ((c & d) | (e & (c | d)))) & 0xffffffff
+        f = (f + t1_14) & 0xffffffff
+        b = (t1_14 + t2_14) & 0xffffffff
+        let t1_15 = (a + (rotr32(f, 6) ^ rotr32(f, 11) ^ rotr32(f, 25)) + ((f & g) ^ ((~f) & h)) + 0xc19bf174 + w[15]) & 0xffffffff
+        let t2_15 = ((rotr32(b, 2) ^ rotr32(b, 13) ^ rotr32(b, 22)) + ((b & c) | (d & (b | c)))) & 0xffffffff
+        e = (e + t1_15) & 0xffffffff
+        a = (t1_15 + t2_15) & 0xffffffff
+        let t1_16 = (h + (rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25)) + ((e & f) ^ ((~e) & g)) + 0xe49b69c1 + w[16]) & 0xffffffff
+        let t2_16 = ((rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22)) + ((a & b) | (c & (a | b)))) & 0xffffffff
+        d = (d + t1_16) & 0xffffffff
+        h = (t1_16 + t2_16) & 0xffffffff
+        let t1_17 = (g + (rotr32(d, 6) ^ rotr32(d, 11) ^ rotr32(d, 25)) + ((d & e) ^ ((~d) & f)) + 0xefbe4786 + w[17]) & 0xffffffff
+        let t2_17 = ((rotr32(h, 2) ^ rotr32(h, 13) ^ rotr32(h, 22)) + ((h & a) | (b & (h | a)))) & 0xffffffff
+        c = (c + t1_17) & 0xffffffff
+        g = (t1_17 + t2_17) & 0xffffffff
+        let t1_18 = (f + (rotr32(c, 6) ^ rotr32(c, 11) ^ rotr32(c, 25)) + ((c & d) ^ ((~c) & e)) + 0x0fc19dc6 + w[18]) & 0xffffffff
+        let t2_18 = ((rotr32(g, 2) ^ rotr32(g, 13) ^ rotr32(g, 22)) + ((g & h) | (a & (g | h)))) & 0xffffffff
+        b = (b + t1_18) & 0xffffffff
+        f = (t1_18 + t2_18) & 0xffffffff
+        let t1_19 = (e + (rotr32(b, 6) ^ rotr32(b, 11) ^ rotr32(b, 25)) + ((b & c) ^ ((~b) & d)) + 0x240ca1cc + w[19]) & 0xffffffff
+        let t2_19 = ((rotr32(f, 2) ^ rotr32(f, 13) ^ rotr32(f, 22)) + ((f & g) | (h & (f | g)))) & 0xffffffff
+        a = (a + t1_19) & 0xffffffff
+        e = (t1_19 + t2_19) & 0xffffffff
+        let t1_20 = (d + (rotr32(a, 6) ^ rotr32(a, 11) ^ rotr32(a, 25)) + ((a & b) ^ ((~a) & c)) + 0x2de92c6f + w[20]) & 0xffffffff
+        let t2_20 = ((rotr32(e, 2) ^ rotr32(e, 13) ^ rotr32(e, 22)) + ((e & f) | (g & (e | f)))) & 0xffffffff
+        h = (h + t1_20) & 0xffffffff
+        d = (t1_20 + t2_20) & 0xffffffff
+        let t1_21 = (c + (rotr32(h, 6) ^ rotr32(h, 11) ^ rotr32(h, 25)) + ((h & a) ^ ((~h) & b)) + 0x4a7484aa + w[21]) & 0xffffffff
+        let t2_21 = ((rotr32(d, 2) ^ rotr32(d, 13) ^ rotr32(d, 22)) + ((d & e) | (f & (d | e)))) & 0xffffffff
+        g = (g + t1_21) & 0xffffffff
+        c = (t1_21 + t2_21) & 0xffffffff
+        let t1_22 = (b + (rotr32(g, 6) ^ rotr32(g, 11) ^ rotr32(g, 25)) + ((g & h) ^ ((~g) & a)) + 0x5cb0a9dc + w[22]) & 0xffffffff
+        let t2_22 = ((rotr32(c, 2) ^ rotr32(c, 13) ^ rotr32(c, 22)) + ((c & d) | (e & (c | d)))) & 0xffffffff
+        f = (f + t1_22) & 0xffffffff
+        b = (t1_22 + t2_22) & 0xffffffff
+        let t1_23 = (a + (rotr32(f, 6) ^ rotr32(f, 11) ^ rotr32(f, 25)) + ((f & g) ^ ((~f) & h)) + 0x76f988da + w[23]) & 0xffffffff
+        let t2_23 = ((rotr32(b, 2) ^ rotr32(b, 13) ^ rotr32(b, 22)) + ((b & c) | (d & (b | c)))) & 0xffffffff
+        e = (e + t1_23) & 0xffffffff
+        a = (t1_23 + t2_23) & 0xffffffff
+        let t1_24 = (h + (rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25)) + ((e & f) ^ ((~e) & g)) + 0x983e5152 + w[24]) & 0xffffffff
+        let t2_24 = ((rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22)) + ((a & b) | (c & (a | b)))) & 0xffffffff
+        d = (d + t1_24) & 0xffffffff
+        h = (t1_24 + t2_24) & 0xffffffff
+        let t1_25 = (g + (rotr32(d, 6) ^ rotr32(d, 11) ^ rotr32(d, 25)) + ((d & e) ^ ((~d) & f)) + 0xa831c66d + w[25]) & 0xffffffff
+        let t2_25 = ((rotr32(h, 2) ^ rotr32(h, 13) ^ rotr32(h, 22)) + ((h & a) | (b & (h | a)))) & 0xffffffff
+        c = (c + t1_25) & 0xffffffff
+        g = (t1_25 + t2_25) & 0xffffffff
+        let t1_26 = (f + (rotr32(c, 6) ^ rotr32(c, 11) ^ rotr32(c, 25)) + ((c & d) ^ ((~c) & e)) + 0xb00327c8 + w[26]) & 0xffffffff
+        let t2_26 = ((rotr32(g, 2) ^ rotr32(g, 13) ^ rotr32(g, 22)) + ((g & h) | (a & (g | h)))) & 0xffffffff
+        b = (b + t1_26) & 0xffffffff
+        f = (t1_26 + t2_26) & 0xffffffff
+        let t1_27 = (e + (rotr32(b, 6) ^ rotr32(b, 11) ^ rotr32(b, 25)) + ((b & c) ^ ((~b) & d)) + 0xbf597fc7 + w[27]) & 0xffffffff
+        let t2_27 = ((rotr32(f, 2) ^ rotr32(f, 13) ^ rotr32(f, 22)) + ((f & g) | (h & (f | g)))) & 0xffffffff
+        a = (a + t1_27) & 0xffffffff
+        e = (t1_27 + t2_27) & 0xffffffff
+        let t1_28 = (d + (rotr32(a, 6) ^ rotr32(a, 11) ^ rotr32(a, 25)) + ((a & b) ^ ((~a) & c)) + 0xc6e00bf3 + w[28]) & 0xffffffff
+        let t2_28 = ((rotr32(e, 2) ^ rotr32(e, 13) ^ rotr32(e, 22)) + ((e & f) | (g & (e | f)))) & 0xffffffff
+        h = (h + t1_28) & 0xffffffff
+        d = (t1_28 + t2_28) & 0xffffffff
+        let t1_29 = (c + (rotr32(h, 6) ^ rotr32(h, 11) ^ rotr32(h, 25)) + ((h & a) ^ ((~h) & b)) + 0xd5a79147 + w[29]) & 0xffffffff
+        let t2_29 = ((rotr32(d, 2) ^ rotr32(d, 13) ^ rotr32(d, 22)) + ((d & e) | (f & (d | e)))) & 0xffffffff
+        g = (g + t1_29) & 0xffffffff
+        c = (t1_29 + t2_29) & 0xffffffff
+        let t1_30 = (b + (rotr32(g, 6) ^ rotr32(g, 11) ^ rotr32(g, 25)) + ((g & h) ^ ((~g) & a)) + 0x06ca6351 + w[30]) & 0xffffffff
+        let t2_30 = ((rotr32(c, 2) ^ rotr32(c, 13) ^ rotr32(c, 22)) + ((c & d) | (e & (c | d)))) & 0xffffffff
+        f = (f + t1_30) & 0xffffffff
+        b = (t1_30 + t2_30) & 0xffffffff
+        let t1_31 = (a + (rotr32(f, 6) ^ rotr32(f, 11) ^ rotr32(f, 25)) + ((f & g) ^ ((~f) & h)) + 0x14292967 + w[31]) & 0xffffffff
+        let t2_31 = ((rotr32(b, 2) ^ rotr32(b, 13) ^ rotr32(b, 22)) + ((b & c) | (d & (b | c)))) & 0xffffffff
+        e = (e + t1_31) & 0xffffffff
+        a = (t1_31 + t2_31) & 0xffffffff
+        let t1_32 = (h + (rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25)) + ((e & f) ^ ((~e) & g)) + 0x27b70a85 + w[32]) & 0xffffffff
+        let t2_32 = ((rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22)) + ((a & b) | (c & (a | b)))) & 0xffffffff
+        d = (d + t1_32) & 0xffffffff
+        h = (t1_32 + t2_32) & 0xffffffff
+        let t1_33 = (g + (rotr32(d, 6) ^ rotr32(d, 11) ^ rotr32(d, 25)) + ((d & e) ^ ((~d) & f)) + 0x2e1b2138 + w[33]) & 0xffffffff
+        let t2_33 = ((rotr32(h, 2) ^ rotr32(h, 13) ^ rotr32(h, 22)) + ((h & a) | (b & (h | a)))) & 0xffffffff
+        c = (c + t1_33) & 0xffffffff
+        g = (t1_33 + t2_33) & 0xffffffff
+        let t1_34 = (f + (rotr32(c, 6) ^ rotr32(c, 11) ^ rotr32(c, 25)) + ((c & d) ^ ((~c) & e)) + 0x4d2c6dfc + w[34]) & 0xffffffff
+        let t2_34 = ((rotr32(g, 2) ^ rotr32(g, 13) ^ rotr32(g, 22)) + ((g & h) | (a & (g | h)))) & 0xffffffff
+        b = (b + t1_34) & 0xffffffff
+        f = (t1_34 + t2_34) & 0xffffffff
+        let t1_35 = (e + (rotr32(b, 6) ^ rotr32(b, 11) ^ rotr32(b, 25)) + ((b & c) ^ ((~b) & d)) + 0x53380d13 + w[35]) & 0xffffffff
+        let t2_35 = ((rotr32(f, 2) ^ rotr32(f, 13) ^ rotr32(f, 22)) + ((f & g) | (h & (f | g)))) & 0xffffffff
+        a = (a + t1_35) & 0xffffffff
+        e = (t1_35 + t2_35) & 0xffffffff
+        let t1_36 = (d + (rotr32(a, 6) ^ rotr32(a, 11) ^ rotr32(a, 25)) + ((a & b) ^ ((~a) & c)) + 0x650a7354 + w[36]) & 0xffffffff
+        let t2_36 = ((rotr32(e, 2) ^ rotr32(e, 13) ^ rotr32(e, 22)) + ((e & f) | (g & (e | f)))) & 0xffffffff
+        h = (h + t1_36) & 0xffffffff
+        d = (t1_36 + t2_36) & 0xffffffff
+        let t1_37 = (c + (rotr32(h, 6) ^ rotr32(h, 11) ^ rotr32(h, 25)) + ((h & a) ^ ((~h) & b)) + 0x766a0abb + w[37]) & 0xffffffff
+        let t2_37 = ((rotr32(d, 2) ^ rotr32(d, 13) ^ rotr32(d, 22)) + ((d & e) | (f & (d | e)))) & 0xffffffff
+        g = (g + t1_37) & 0xffffffff
+        c = (t1_37 + t2_37) & 0xffffffff
+        let t1_38 = (b + (rotr32(g, 6) ^ rotr32(g, 11) ^ rotr32(g, 25)) + ((g & h) ^ ((~g) & a)) + 0x81c2c92e + w[38]) & 0xffffffff
+        let t2_38 = ((rotr32(c, 2) ^ rotr32(c, 13) ^ rotr32(c, 22)) + ((c & d) | (e & (c | d)))) & 0xffffffff
+        f = (f + t1_38) & 0xffffffff
+        b = (t1_38 + t2_38) & 0xffffffff
+        let t1_39 = (a + (rotr32(f, 6) ^ rotr32(f, 11) ^ rotr32(f, 25)) + ((f & g) ^ ((~f) & h)) + 0x92722c85 + w[39]) & 0xffffffff
+        let t2_39 = ((rotr32(b, 2) ^ rotr32(b, 13) ^ rotr32(b, 22)) + ((b & c) | (d & (b | c)))) & 0xffffffff
+        e = (e + t1_39) & 0xffffffff
+        a = (t1_39 + t2_39) & 0xffffffff
+        let t1_40 = (h + (rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25)) + ((e & f) ^ ((~e) & g)) + 0xa2bfe8a1 + w[40]) & 0xffffffff
+        let t2_40 = ((rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22)) + ((a & b) | (c & (a | b)))) & 0xffffffff
+        d = (d + t1_40) & 0xffffffff
+        h = (t1_40 + t2_40) & 0xffffffff
+        let t1_41 = (g + (rotr32(d, 6) ^ rotr32(d, 11) ^ rotr32(d, 25)) + ((d & e) ^ ((~d) & f)) + 0xa81a664b + w[41]) & 0xffffffff
+        let t2_41 = ((rotr32(h, 2) ^ rotr32(h, 13) ^ rotr32(h, 22)) + ((h & a) | (b & (h | a)))) & 0xffffffff
+        c = (c + t1_41) & 0xffffffff
+        g = (t1_41 + t2_41) & 0xffffffff
+        let t1_42 = (f + (rotr32(c, 6) ^ rotr32(c, 11) ^ rotr32(c, 25)) + ((c & d) ^ ((~c) & e)) + 0xc24b8b70 + w[42]) & 0xffffffff
+        let t2_42 = ((rotr32(g, 2) ^ rotr32(g, 13) ^ rotr32(g, 22)) + ((g & h) | (a & (g | h)))) & 0xffffffff
+        b = (b + t1_42) & 0xffffffff
+        f = (t1_42 + t2_42) & 0xffffffff
+        let t1_43 = (e + (rotr32(b, 6) ^ rotr32(b, 11) ^ rotr32(b, 25)) + ((b & c) ^ ((~b) & d)) + 0xc76c51a3 + w[43]) & 0xffffffff
+        let t2_43 = ((rotr32(f, 2) ^ rotr32(f, 13) ^ rotr32(f, 22)) + ((f & g) | (h & (f | g)))) & 0xffffffff
+        a = (a + t1_43) & 0xffffffff
+        e = (t1_43 + t2_43) & 0xffffffff
+        let t1_44 = (d + (rotr32(a, 6) ^ rotr32(a, 11) ^ rotr32(a, 25)) + ((a & b) ^ ((~a) & c)) + 0xd192e819 + w[44]) & 0xffffffff
+        let t2_44 = ((rotr32(e, 2) ^ rotr32(e, 13) ^ rotr32(e, 22)) + ((e & f) | (g & (e | f)))) & 0xffffffff
+        h = (h + t1_44) & 0xffffffff
+        d = (t1_44 + t2_44) & 0xffffffff
+        let t1_45 = (c + (rotr32(h, 6) ^ rotr32(h, 11) ^ rotr32(h, 25)) + ((h & a) ^ ((~h) & b)) + 0xd6990624 + w[45]) & 0xffffffff
+        let t2_45 = ((rotr32(d, 2) ^ rotr32(d, 13) ^ rotr32(d, 22)) + ((d & e) | (f & (d | e)))) & 0xffffffff
+        g = (g + t1_45) & 0xffffffff
+        c = (t1_45 + t2_45) & 0xffffffff
+        let t1_46 = (b + (rotr32(g, 6) ^ rotr32(g, 11) ^ rotr32(g, 25)) + ((g & h) ^ ((~g) & a)) + 0xf40e3585 + w[46]) & 0xffffffff
+        let t2_46 = ((rotr32(c, 2) ^ rotr32(c, 13) ^ rotr32(c, 22)) + ((c & d) | (e & (c | d)))) & 0xffffffff
+        f = (f + t1_46) & 0xffffffff
+        b = (t1_46 + t2_46) & 0xffffffff
+        let t1_47 = (a + (rotr32(f, 6) ^ rotr32(f, 11) ^ rotr32(f, 25)) + ((f & g) ^ ((~f) & h)) + 0x106aa070 + w[47]) & 0xffffffff
+        let t2_47 = ((rotr32(b, 2) ^ rotr32(b, 13) ^ rotr32(b, 22)) + ((b & c) | (d & (b | c)))) & 0xffffffff
+        e = (e + t1_47) & 0xffffffff
+        a = (t1_47 + t2_47) & 0xffffffff
+        let t1_48 = (h + (rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25)) + ((e & f) ^ ((~e) & g)) + 0x19a4c116 + w[48]) & 0xffffffff
+        let t2_48 = ((rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22)) + ((a & b) | (c & (a | b)))) & 0xffffffff
+        d = (d + t1_48) & 0xffffffff
+        h = (t1_48 + t2_48) & 0xffffffff
+        let t1_49 = (g + (rotr32(d, 6) ^ rotr32(d, 11) ^ rotr32(d, 25)) + ((d & e) ^ ((~d) & f)) + 0x1e376c08 + w[49]) & 0xffffffff
+        let t2_49 = ((rotr32(h, 2) ^ rotr32(h, 13) ^ rotr32(h, 22)) + ((h & a) | (b & (h | a)))) & 0xffffffff
+        c = (c + t1_49) & 0xffffffff
+        g = (t1_49 + t2_49) & 0xffffffff
+        let t1_50 = (f + (rotr32(c, 6) ^ rotr32(c, 11) ^ rotr32(c, 25)) + ((c & d) ^ ((~c) & e)) + 0x2748774c + w[50]) & 0xffffffff
+        let t2_50 = ((rotr32(g, 2) ^ rotr32(g, 13) ^ rotr32(g, 22)) + ((g & h) | (a & (g | h)))) & 0xffffffff
+        b = (b + t1_50) & 0xffffffff
+        f = (t1_50 + t2_50) & 0xffffffff
+        let t1_51 = (e + (rotr32(b, 6) ^ rotr32(b, 11) ^ rotr32(b, 25)) + ((b & c) ^ ((~b) & d)) + 0x34b0bcb5 + w[51]) & 0xffffffff
+        let t2_51 = ((rotr32(f, 2) ^ rotr32(f, 13) ^ rotr32(f, 22)) + ((f & g) | (h & (f | g)))) & 0xffffffff
+        a = (a + t1_51) & 0xffffffff
+        e = (t1_51 + t2_51) & 0xffffffff
+        let t1_52 = (d + (rotr32(a, 6) ^ rotr32(a, 11) ^ rotr32(a, 25)) + ((a & b) ^ ((~a) & c)) + 0x391c0cb3 + w[52]) & 0xffffffff
+        let t2_52 = ((rotr32(e, 2) ^ rotr32(e, 13) ^ rotr32(e, 22)) + ((e & f) | (g & (e | f)))) & 0xffffffff
+        h = (h + t1_52) & 0xffffffff
+        d = (t1_52 + t2_52) & 0xffffffff
+        let t1_53 = (c + (rotr32(h, 6) ^ rotr32(h, 11) ^ rotr32(h, 25)) + ((h & a) ^ ((~h) & b)) + 0x4ed8aa4a + w[53]) & 0xffffffff
+        let t2_53 = ((rotr32(d, 2) ^ rotr32(d, 13) ^ rotr32(d, 22)) + ((d & e) | (f & (d | e)))) & 0xffffffff
+        g = (g + t1_53) & 0xffffffff
+        c = (t1_53 + t2_53) & 0xffffffff
+        let t1_54 = (b + (rotr32(g, 6) ^ rotr32(g, 11) ^ rotr32(g, 25)) + ((g & h) ^ ((~g) & a)) + 0x5b9cca4f + w[54]) & 0xffffffff
+        let t2_54 = ((rotr32(c, 2) ^ rotr32(c, 13) ^ rotr32(c, 22)) + ((c & d) | (e & (c | d)))) & 0xffffffff
+        f = (f + t1_54) & 0xffffffff
+        b = (t1_54 + t2_54) & 0xffffffff
+        let t1_55 = (a + (rotr32(f, 6) ^ rotr32(f, 11) ^ rotr32(f, 25)) + ((f & g) ^ ((~f) & h)) + 0x682e6ff3 + w[55]) & 0xffffffff
+        let t2_55 = ((rotr32(b, 2) ^ rotr32(b, 13) ^ rotr32(b, 22)) + ((b & c) | (d & (b | c)))) & 0xffffffff
+        e = (e + t1_55) & 0xffffffff
+        a = (t1_55 + t2_55) & 0xffffffff
+        let t1_56 = (h + (rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25)) + ((e & f) ^ ((~e) & g)) + 0x748f82ee + w[56]) & 0xffffffff
+        let t2_56 = ((rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22)) + ((a & b) | (c & (a | b)))) & 0xffffffff
+        d = (d + t1_56) & 0xffffffff
+        h = (t1_56 + t2_56) & 0xffffffff
+        let t1_57 = (g + (rotr32(d, 6) ^ rotr32(d, 11) ^ rotr32(d, 25)) + ((d & e) ^ ((~d) & f)) + 0x78a5636f + w[57]) & 0xffffffff
+        let t2_57 = ((rotr32(h, 2) ^ rotr32(h, 13) ^ rotr32(h, 22)) + ((h & a) | (b & (h | a)))) & 0xffffffff
+        c = (c + t1_57) & 0xffffffff
+        g = (t1_57 + t2_57) & 0xffffffff
+        let t1_58 = (f + (rotr32(c, 6) ^ rotr32(c, 11) ^ rotr32(c, 25)) + ((c & d) ^ ((~c) & e)) + 0x84c87814 + w[58]) & 0xffffffff
+        let t2_58 = ((rotr32(g, 2) ^ rotr32(g, 13) ^ rotr32(g, 22)) + ((g & h) | (a & (g | h)))) & 0xffffffff
+        b = (b + t1_58) & 0xffffffff
+        f = (t1_58 + t2_58) & 0xffffffff
+        let t1_59 = (e + (rotr32(b, 6) ^ rotr32(b, 11) ^ rotr32(b, 25)) + ((b & c) ^ ((~b) & d)) + 0x8cc70208 + w[59]) & 0xffffffff
+        let t2_59 = ((rotr32(f, 2) ^ rotr32(f, 13) ^ rotr32(f, 22)) + ((f & g) | (h & (f | g)))) & 0xffffffff
+        a = (a + t1_59) & 0xffffffff
+        e = (t1_59 + t2_59) & 0xffffffff
+        let t1_60 = (d + (rotr32(a, 6) ^ rotr32(a, 11) ^ rotr32(a, 25)) + ((a & b) ^ ((~a) & c)) + 0x90befffa + w[60]) & 0xffffffff
+        let t2_60 = ((rotr32(e, 2) ^ rotr32(e, 13) ^ rotr32(e, 22)) + ((e & f) | (g & (e | f)))) & 0xffffffff
+        h = (h + t1_60) & 0xffffffff
+        d = (t1_60 + t2_60) & 0xffffffff
+        let t1_61 = (c + (rotr32(h, 6) ^ rotr32(h, 11) ^ rotr32(h, 25)) + ((h & a) ^ ((~h) & b)) + 0xa4506ceb + w[61]) & 0xffffffff
+        let t2_61 = ((rotr32(d, 2) ^ rotr32(d, 13) ^ rotr32(d, 22)) + ((d & e) | (f & (d | e)))) & 0xffffffff
+        g = (g + t1_61) & 0xffffffff
+        c = (t1_61 + t2_61) & 0xffffffff
+        let t1_62 = (b + (rotr32(g, 6) ^ rotr32(g, 11) ^ rotr32(g, 25)) + ((g & h) ^ ((~g) & a)) + 0xbef9a3f7 + w[62]) & 0xffffffff
+        let t2_62 = ((rotr32(c, 2) ^ rotr32(c, 13) ^ rotr32(c, 22)) + ((c & d) | (e & (c | d)))) & 0xffffffff
+        f = (f + t1_62) & 0xffffffff
+        b = (t1_62 + t2_62) & 0xffffffff
+        let t1_63 = (a + (rotr32(f, 6) ^ rotr32(f, 11) ^ rotr32(f, 25)) + ((f & g) ^ ((~f) & h)) + 0xc67178f2 + w[63]) & 0xffffffff
+        let t2_63 = ((rotr32(b, 2) ^ rotr32(b, 13) ^ rotr32(b, 22)) + ((b & c) | (d & (b | c)))) & 0xffffffff
+        e = (e + t1_63) & 0xffffffff
+        a = (t1_63 + t2_63) & 0xffffffff
+        a = (a + sa) & 0xffffffff
+        b = (b + sb) & 0xffffffff
+        c = (c + sc) & 0xffffffff
+        d = (d + sd) & 0xffffffff
+        e = (e + se) & 0xffffffff
+        f = (f + sf) & 0xffffffff
+        g = (g + sg) & 0xffffffff
+        h = (h + sh) & 0xffffffff
+        blk = blk + 1
+    }
+    st[0] = a
+    st[1] = b
+    st[2] = c
+    st[3] = d
+    st[4] = e
+    st[5] = f
+    st[6] = g
+    st[7] = h
+    0
+}
+
+// State layout of the multi-buffer kernels: word i of stream m at st[i * nmsg + m].
+fn sha_sse(msg: u32[4096], st: u32[64]) -> i64 {
+    let mut a = u32x4_load(st, 0)
+    let mut b = u32x4_load(st, 4)
+    let mut c = u32x4_load(st, 8)
+    let mut d = u32x4_load(st, 12)
+    let mut e = u32x4_load(st, 16)
+    let mut f = u32x4_load(st, 20)
+    let mut g = u32x4_load(st, 24)
+    let mut h = u32x4_load(st, 28)
+    let mut blk = 0
+    for blk < 64 {
+        let base = blk * 16
+        let sa = a
+        let sb = b
+        let sc = c
+        let sd = d
+        let se = e
+        let sf = f
+        let sg = g
+        let sh = h
+        let m00 = vshuffle(u32x4_load(msg, 0 * 1024 + base + 0) as u8x16, [3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12]) as u32x4
+        let m01 = vshuffle(u32x4_load(msg, 1 * 1024 + base + 0) as u8x16, [3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12]) as u32x4
+        let m02 = vshuffle(u32x4_load(msg, 2 * 1024 + base + 0) as u8x16, [3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12]) as u32x4
+        let m03 = vshuffle(u32x4_load(msg, 3 * 1024 + base + 0) as u8x16, [3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12]) as u32x4
+        let q00a = vunpacklo(m00, m01) as u64x2
+        let q00b = vunpacklo(m02, m03) as u64x2
+        let q00c = vunpackhi(m00, m01) as u64x2
+        let q00d = vunpackhi(m02, m03) as u64x2
+        let q00 = vunpacklo(q00a, q00b) as u32x4
+        let q01 = vunpackhi(q00a, q00b) as u32x4
+        let q02 = vunpacklo(q00c, q00d) as u32x4
+        let q03 = vunpackhi(q00c, q00d) as u32x4
+        let mut w0 = q00
+        let mut w1 = q01
+        let mut w2 = q02
+        let mut w3 = q03
+        let m10 = vshuffle(u32x4_load(msg, 0 * 1024 + base + 4) as u8x16, [3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12]) as u32x4
+        let m11 = vshuffle(u32x4_load(msg, 1 * 1024 + base + 4) as u8x16, [3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12]) as u32x4
+        let m12 = vshuffle(u32x4_load(msg, 2 * 1024 + base + 4) as u8x16, [3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12]) as u32x4
+        let m13 = vshuffle(u32x4_load(msg, 3 * 1024 + base + 4) as u8x16, [3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12]) as u32x4
+        let q10a = vunpacklo(m10, m11) as u64x2
+        let q10b = vunpacklo(m12, m13) as u64x2
+        let q10c = vunpackhi(m10, m11) as u64x2
+        let q10d = vunpackhi(m12, m13) as u64x2
+        let q10 = vunpacklo(q10a, q10b) as u32x4
+        let q11 = vunpackhi(q10a, q10b) as u32x4
+        let q12 = vunpacklo(q10c, q10d) as u32x4
+        let q13 = vunpackhi(q10c, q10d) as u32x4
+        let mut w4 = q10
+        let mut w5 = q11
+        let mut w6 = q12
+        let mut w7 = q13
+        let m20 = vshuffle(u32x4_load(msg, 0 * 1024 + base + 8) as u8x16, [3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12]) as u32x4
+        let m21 = vshuffle(u32x4_load(msg, 1 * 1024 + base + 8) as u8x16, [3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12]) as u32x4
+        let m22 = vshuffle(u32x4_load(msg, 2 * 1024 + base + 8) as u8x16, [3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12]) as u32x4
+        let m23 = vshuffle(u32x4_load(msg, 3 * 1024 + base + 8) as u8x16, [3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12]) as u32x4
+        let q20a = vunpacklo(m20, m21) as u64x2
+        let q20b = vunpacklo(m22, m23) as u64x2
+        let q20c = vunpackhi(m20, m21) as u64x2
+        let q20d = vunpackhi(m22, m23) as u64x2
+        let q20 = vunpacklo(q20a, q20b) as u32x4
+        let q21 = vunpackhi(q20a, q20b) as u32x4
+        let q22 = vunpacklo(q20c, q20d) as u32x4
+        let q23 = vunpackhi(q20c, q20d) as u32x4
+        let mut w8 = q20
+        let mut w9 = q21
+        let mut w10 = q22
+        let mut w11 = q23
+        let m30 = vshuffle(u32x4_load(msg, 0 * 1024 + base + 12) as u8x16, [3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12]) as u32x4
+        let m31 = vshuffle(u32x4_load(msg, 1 * 1024 + base + 12) as u8x16, [3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12]) as u32x4
+        let m32 = vshuffle(u32x4_load(msg, 2 * 1024 + base + 12) as u8x16, [3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12]) as u32x4
+        let m33 = vshuffle(u32x4_load(msg, 3 * 1024 + base + 12) as u8x16, [3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12]) as u32x4
+        let q30a = vunpacklo(m30, m31) as u64x2
+        let q30b = vunpacklo(m32, m33) as u64x2
+        let q30c = vunpackhi(m30, m31) as u64x2
+        let q30d = vunpackhi(m32, m33) as u64x2
+        let q30 = vunpacklo(q30a, q30b) as u32x4
+        let q31 = vunpackhi(q30a, q30b) as u32x4
+        let q32 = vunpacklo(q30c, q30d) as u32x4
+        let q33 = vunpackhi(q30c, q30d) as u32x4
+        let mut w12 = q30
+        let mut w13 = q31
+        let mut w14 = q32
+        let mut w15 = q33
+        let t1_0 = h + (vrotr(e, 6) ^ vrotr(e, 11) ^ vrotr(e, 25)) + ((e & f) ^ vandnot(e, g)) + u32x4_splat(0x428a2f98) + w0
+        let t2_0 = (vrotr(a, 2) ^ vrotr(a, 13) ^ vrotr(a, 22)) + ((a & b) | (c & (a | b)))
+        d = d + t1_0
+        h = t1_0 + t2_0
+        let t1_1 = g + (vrotr(d, 6) ^ vrotr(d, 11) ^ vrotr(d, 25)) + ((d & e) ^ vandnot(d, f)) + u32x4_splat(0x71374491) + w1
+        let t2_1 = (vrotr(h, 2) ^ vrotr(h, 13) ^ vrotr(h, 22)) + ((h & a) | (b & (h | a)))
+        c = c + t1_1
+        g = t1_1 + t2_1
+        let t1_2 = f + (vrotr(c, 6) ^ vrotr(c, 11) ^ vrotr(c, 25)) + ((c & d) ^ vandnot(c, e)) + u32x4_splat(0xb5c0fbcf) + w2
+        let t2_2 = (vrotr(g, 2) ^ vrotr(g, 13) ^ vrotr(g, 22)) + ((g & h) | (a & (g | h)))
+        b = b + t1_2
+        f = t1_2 + t2_2
+        let t1_3 = e + (vrotr(b, 6) ^ vrotr(b, 11) ^ vrotr(b, 25)) + ((b & c) ^ vandnot(b, d)) + u32x4_splat(0xe9b5dba5) + w3
+        let t2_3 = (vrotr(f, 2) ^ vrotr(f, 13) ^ vrotr(f, 22)) + ((f & g) | (h & (f | g)))
+        a = a + t1_3
+        e = t1_3 + t2_3
+        let t1_4 = d + (vrotr(a, 6) ^ vrotr(a, 11) ^ vrotr(a, 25)) + ((a & b) ^ vandnot(a, c)) + u32x4_splat(0x3956c25b) + w4
+        let t2_4 = (vrotr(e, 2) ^ vrotr(e, 13) ^ vrotr(e, 22)) + ((e & f) | (g & (e | f)))
+        h = h + t1_4
+        d = t1_4 + t2_4
+        let t1_5 = c + (vrotr(h, 6) ^ vrotr(h, 11) ^ vrotr(h, 25)) + ((h & a) ^ vandnot(h, b)) + u32x4_splat(0x59f111f1) + w5
+        let t2_5 = (vrotr(d, 2) ^ vrotr(d, 13) ^ vrotr(d, 22)) + ((d & e) | (f & (d | e)))
+        g = g + t1_5
+        c = t1_5 + t2_5
+        let t1_6 = b + (vrotr(g, 6) ^ vrotr(g, 11) ^ vrotr(g, 25)) + ((g & h) ^ vandnot(g, a)) + u32x4_splat(0x923f82a4) + w6
+        let t2_6 = (vrotr(c, 2) ^ vrotr(c, 13) ^ vrotr(c, 22)) + ((c & d) | (e & (c | d)))
+        f = f + t1_6
+        b = t1_6 + t2_6
+        let t1_7 = a + (vrotr(f, 6) ^ vrotr(f, 11) ^ vrotr(f, 25)) + ((f & g) ^ vandnot(f, h)) + u32x4_splat(0xab1c5ed5) + w7
+        let t2_7 = (vrotr(b, 2) ^ vrotr(b, 13) ^ vrotr(b, 22)) + ((b & c) | (d & (b | c)))
+        e = e + t1_7
+        a = t1_7 + t2_7
+        let t1_8 = h + (vrotr(e, 6) ^ vrotr(e, 11) ^ vrotr(e, 25)) + ((e & f) ^ vandnot(e, g)) + u32x4_splat(0xd807aa98) + w8
+        let t2_8 = (vrotr(a, 2) ^ vrotr(a, 13) ^ vrotr(a, 22)) + ((a & b) | (c & (a | b)))
+        d = d + t1_8
+        h = t1_8 + t2_8
+        let t1_9 = g + (vrotr(d, 6) ^ vrotr(d, 11) ^ vrotr(d, 25)) + ((d & e) ^ vandnot(d, f)) + u32x4_splat(0x12835b01) + w9
+        let t2_9 = (vrotr(h, 2) ^ vrotr(h, 13) ^ vrotr(h, 22)) + ((h & a) | (b & (h | a)))
+        c = c + t1_9
+        g = t1_9 + t2_9
+        let t1_10 = f + (vrotr(c, 6) ^ vrotr(c, 11) ^ vrotr(c, 25)) + ((c & d) ^ vandnot(c, e)) + u32x4_splat(0x243185be) + w10
+        let t2_10 = (vrotr(g, 2) ^ vrotr(g, 13) ^ vrotr(g, 22)) + ((g & h) | (a & (g | h)))
+        b = b + t1_10
+        f = t1_10 + t2_10
+        let t1_11 = e + (vrotr(b, 6) ^ vrotr(b, 11) ^ vrotr(b, 25)) + ((b & c) ^ vandnot(b, d)) + u32x4_splat(0x550c7dc3) + w11
+        let t2_11 = (vrotr(f, 2) ^ vrotr(f, 13) ^ vrotr(f, 22)) + ((f & g) | (h & (f | g)))
+        a = a + t1_11
+        e = t1_11 + t2_11
+        let t1_12 = d + (vrotr(a, 6) ^ vrotr(a, 11) ^ vrotr(a, 25)) + ((a & b) ^ vandnot(a, c)) + u32x4_splat(0x72be5d74) + w12
+        let t2_12 = (vrotr(e, 2) ^ vrotr(e, 13) ^ vrotr(e, 22)) + ((e & f) | (g & (e | f)))
+        h = h + t1_12
+        d = t1_12 + t2_12
+        let t1_13 = c + (vrotr(h, 6) ^ vrotr(h, 11) ^ vrotr(h, 25)) + ((h & a) ^ vandnot(h, b)) + u32x4_splat(0x80deb1fe) + w13
+        let t2_13 = (vrotr(d, 2) ^ vrotr(d, 13) ^ vrotr(d, 22)) + ((d & e) | (f & (d | e)))
+        g = g + t1_13
+        c = t1_13 + t2_13
+        let t1_14 = b + (vrotr(g, 6) ^ vrotr(g, 11) ^ vrotr(g, 25)) + ((g & h) ^ vandnot(g, a)) + u32x4_splat(0x9bdc06a7) + w14
+        let t2_14 = (vrotr(c, 2) ^ vrotr(c, 13) ^ vrotr(c, 22)) + ((c & d) | (e & (c | d)))
+        f = f + t1_14
+        b = t1_14 + t2_14
+        let t1_15 = a + (vrotr(f, 6) ^ vrotr(f, 11) ^ vrotr(f, 25)) + ((f & g) ^ vandnot(f, h)) + u32x4_splat(0xc19bf174) + w15
+        let t2_15 = (vrotr(b, 2) ^ vrotr(b, 13) ^ vrotr(b, 22)) + ((b & c) | (d & (b | c)))
+        e = e + t1_15
+        a = t1_15 + t2_15
+        w0 = w0 + (vrotr(w1, 7) ^ vrotr(w1, 18) ^ (w1 >>> 3)) + w9 + (vrotr(w14, 17) ^ vrotr(w14, 19) ^ (w14 >>> 10))
+        let t1_16 = h + (vrotr(e, 6) ^ vrotr(e, 11) ^ vrotr(e, 25)) + ((e & f) ^ vandnot(e, g)) + u32x4_splat(0xe49b69c1) + w0
+        let t2_16 = (vrotr(a, 2) ^ vrotr(a, 13) ^ vrotr(a, 22)) + ((a & b) | (c & (a | b)))
+        d = d + t1_16
+        h = t1_16 + t2_16
+        w1 = w1 + (vrotr(w2, 7) ^ vrotr(w2, 18) ^ (w2 >>> 3)) + w10 + (vrotr(w15, 17) ^ vrotr(w15, 19) ^ (w15 >>> 10))
+        let t1_17 = g + (vrotr(d, 6) ^ vrotr(d, 11) ^ vrotr(d, 25)) + ((d & e) ^ vandnot(d, f)) + u32x4_splat(0xefbe4786) + w1
+        let t2_17 = (vrotr(h, 2) ^ vrotr(h, 13) ^ vrotr(h, 22)) + ((h & a) | (b & (h | a)))
+        c = c + t1_17
+        g = t1_17 + t2_17
+        w2 = w2 + (vrotr(w3, 7) ^ vrotr(w3, 18) ^ (w3 >>> 3)) + w11 + (vrotr(w0, 17) ^ vrotr(w0, 19) ^ (w0 >>> 10))
+        let t1_18 = f + (vrotr(c, 6) ^ vrotr(c, 11) ^ vrotr(c, 25)) + ((c & d) ^ vandnot(c, e)) + u32x4_splat(0x0fc19dc6) + w2
+        let t2_18 = (vrotr(g, 2) ^ vrotr(g, 13) ^ vrotr(g, 22)) + ((g & h) | (a & (g | h)))
+        b = b + t1_18
+        f = t1_18 + t2_18
+        w3 = w3 + (vrotr(w4, 7) ^ vrotr(w4, 18) ^ (w4 >>> 3)) + w12 + (vrotr(w1, 17) ^ vrotr(w1, 19) ^ (w1 >>> 10))
+        let t1_19 = e + (vrotr(b, 6) ^ vrotr(b, 11) ^ vrotr(b, 25)) + ((b & c) ^ vandnot(b, d)) + u32x4_splat(0x240ca1cc) + w3
+        let t2_19 = (vrotr(f, 2) ^ vrotr(f, 13) ^ vrotr(f, 22)) + ((f & g) | (h & (f | g)))
+        a = a + t1_19
+        e = t1_19 + t2_19
+        w4 = w4 + (vrotr(w5, 7) ^ vrotr(w5, 18) ^ (w5 >>> 3)) + w13 + (vrotr(w2, 17) ^ vrotr(w2, 19) ^ (w2 >>> 10))
+        let t1_20 = d + (vrotr(a, 6) ^ vrotr(a, 11) ^ vrotr(a, 25)) + ((a & b) ^ vandnot(a, c)) + u32x4_splat(0x2de92c6f) + w4
+        let t2_20 = (vrotr(e, 2) ^ vrotr(e, 13) ^ vrotr(e, 22)) + ((e & f) | (g & (e | f)))
+        h = h + t1_20
+        d = t1_20 + t2_20
+        w5 = w5 + (vrotr(w6, 7) ^ vrotr(w6, 18) ^ (w6 >>> 3)) + w14 + (vrotr(w3, 17) ^ vrotr(w3, 19) ^ (w3 >>> 10))
+        let t1_21 = c + (vrotr(h, 6) ^ vrotr(h, 11) ^ vrotr(h, 25)) + ((h & a) ^ vandnot(h, b)) + u32x4_splat(0x4a7484aa) + w5
+        let t2_21 = (vrotr(d, 2) ^ vrotr(d, 13) ^ vrotr(d, 22)) + ((d & e) | (f & (d | e)))
+        g = g + t1_21
+        c = t1_21 + t2_21
+        w6 = w6 + (vrotr(w7, 7) ^ vrotr(w7, 18) ^ (w7 >>> 3)) + w15 + (vrotr(w4, 17) ^ vrotr(w4, 19) ^ (w4 >>> 10))
+        let t1_22 = b + (vrotr(g, 6) ^ vrotr(g, 11) ^ vrotr(g, 25)) + ((g & h) ^ vandnot(g, a)) + u32x4_splat(0x5cb0a9dc) + w6
+        let t2_22 = (vrotr(c, 2) ^ vrotr(c, 13) ^ vrotr(c, 22)) + ((c & d) | (e & (c | d)))
+        f = f + t1_22
+        b = t1_22 + t2_22
+        w7 = w7 + (vrotr(w8, 7) ^ vrotr(w8, 18) ^ (w8 >>> 3)) + w0 + (vrotr(w5, 17) ^ vrotr(w5, 19) ^ (w5 >>> 10))
+        let t1_23 = a + (vrotr(f, 6) ^ vrotr(f, 11) ^ vrotr(f, 25)) + ((f & g) ^ vandnot(f, h)) + u32x4_splat(0x76f988da) + w7
+        let t2_23 = (vrotr(b, 2) ^ vrotr(b, 13) ^ vrotr(b, 22)) + ((b & c) | (d & (b | c)))
+        e = e + t1_23
+        a = t1_23 + t2_23
+        w8 = w8 + (vrotr(w9, 7) ^ vrotr(w9, 18) ^ (w9 >>> 3)) + w1 + (vrotr(w6, 17) ^ vrotr(w6, 19) ^ (w6 >>> 10))
+        let t1_24 = h + (vrotr(e, 6) ^ vrotr(e, 11) ^ vrotr(e, 25)) + ((e & f) ^ vandnot(e, g)) + u32x4_splat(0x983e5152) + w8
+        let t2_24 = (vrotr(a, 2) ^ vrotr(a, 13) ^ vrotr(a, 22)) + ((a & b) | (c & (a | b)))
+        d = d + t1_24
+        h = t1_24 + t2_24
+        w9 = w9 + (vrotr(w10, 7) ^ vrotr(w10, 18) ^ (w10 >>> 3)) + w2 + (vrotr(w7, 17) ^ vrotr(w7, 19) ^ (w7 >>> 10))
+        let t1_25 = g + (vrotr(d, 6) ^ vrotr(d, 11) ^ vrotr(d, 25)) + ((d & e) ^ vandnot(d, f)) + u32x4_splat(0xa831c66d) + w9
+        let t2_25 = (vrotr(h, 2) ^ vrotr(h, 13) ^ vrotr(h, 22)) + ((h & a) | (b & (h | a)))
+        c = c + t1_25
+        g = t1_25 + t2_25
+        w10 = w10 + (vrotr(w11, 7) ^ vrotr(w11, 18) ^ (w11 >>> 3)) + w3 + (vrotr(w8, 17) ^ vrotr(w8, 19) ^ (w8 >>> 10))
+        let t1_26 = f + (vrotr(c, 6) ^ vrotr(c, 11) ^ vrotr(c, 25)) + ((c & d) ^ vandnot(c, e)) + u32x4_splat(0xb00327c8) + w10
+        let t2_26 = (vrotr(g, 2) ^ vrotr(g, 13) ^ vrotr(g, 22)) + ((g & h) | (a & (g | h)))
+        b = b + t1_26
+        f = t1_26 + t2_26
+        w11 = w11 + (vrotr(w12, 7) ^ vrotr(w12, 18) ^ (w12 >>> 3)) + w4 + (vrotr(w9, 17) ^ vrotr(w9, 19) ^ (w9 >>> 10))
+        let t1_27 = e + (vrotr(b, 6) ^ vrotr(b, 11) ^ vrotr(b, 25)) + ((b & c) ^ vandnot(b, d)) + u32x4_splat(0xbf597fc7) + w11
+        let t2_27 = (vrotr(f, 2) ^ vrotr(f, 13) ^ vrotr(f, 22)) + ((f & g) | (h & (f | g)))
+        a = a + t1_27
+        e = t1_27 + t2_27
+        w12 = w12 + (vrotr(w13, 7) ^ vrotr(w13, 18) ^ (w13 >>> 3)) + w5 + (vrotr(w10, 17) ^ vrotr(w10, 19) ^ (w10 >>> 10))
+        let t1_28 = d + (vrotr(a, 6) ^ vrotr(a, 11) ^ vrotr(a, 25)) + ((a & b) ^ vandnot(a, c)) + u32x4_splat(0xc6e00bf3) + w12
+        let t2_28 = (vrotr(e, 2) ^ vrotr(e, 13) ^ vrotr(e, 22)) + ((e & f) | (g & (e | f)))
+        h = h + t1_28
+        d = t1_28 + t2_28
+        w13 = w13 + (vrotr(w14, 7) ^ vrotr(w14, 18) ^ (w14 >>> 3)) + w6 + (vrotr(w11, 17) ^ vrotr(w11, 19) ^ (w11 >>> 10))
+        let t1_29 = c + (vrotr(h, 6) ^ vrotr(h, 11) ^ vrotr(h, 25)) + ((h & a) ^ vandnot(h, b)) + u32x4_splat(0xd5a79147) + w13
+        let t2_29 = (vrotr(d, 2) ^ vrotr(d, 13) ^ vrotr(d, 22)) + ((d & e) | (f & (d | e)))
+        g = g + t1_29
+        c = t1_29 + t2_29
+        w14 = w14 + (vrotr(w15, 7) ^ vrotr(w15, 18) ^ (w15 >>> 3)) + w7 + (vrotr(w12, 17) ^ vrotr(w12, 19) ^ (w12 >>> 10))
+        let t1_30 = b + (vrotr(g, 6) ^ vrotr(g, 11) ^ vrotr(g, 25)) + ((g & h) ^ vandnot(g, a)) + u32x4_splat(0x06ca6351) + w14
+        let t2_30 = (vrotr(c, 2) ^ vrotr(c, 13) ^ vrotr(c, 22)) + ((c & d) | (e & (c | d)))
+        f = f + t1_30
+        b = t1_30 + t2_30
+        w15 = w15 + (vrotr(w0, 7) ^ vrotr(w0, 18) ^ (w0 >>> 3)) + w8 + (vrotr(w13, 17) ^ vrotr(w13, 19) ^ (w13 >>> 10))
+        let t1_31 = a + (vrotr(f, 6) ^ vrotr(f, 11) ^ vrotr(f, 25)) + ((f & g) ^ vandnot(f, h)) + u32x4_splat(0x14292967) + w15
+        let t2_31 = (vrotr(b, 2) ^ vrotr(b, 13) ^ vrotr(b, 22)) + ((b & c) | (d & (b | c)))
+        e = e + t1_31
+        a = t1_31 + t2_31
+        w0 = w0 + (vrotr(w1, 7) ^ vrotr(w1, 18) ^ (w1 >>> 3)) + w9 + (vrotr(w14, 17) ^ vrotr(w14, 19) ^ (w14 >>> 10))
+        let t1_32 = h + (vrotr(e, 6) ^ vrotr(e, 11) ^ vrotr(e, 25)) + ((e & f) ^ vandnot(e, g)) + u32x4_splat(0x27b70a85) + w0
+        let t2_32 = (vrotr(a, 2) ^ vrotr(a, 13) ^ vrotr(a, 22)) + ((a & b) | (c & (a | b)))
+        d = d + t1_32
+        h = t1_32 + t2_32
+        w1 = w1 + (vrotr(w2, 7) ^ vrotr(w2, 18) ^ (w2 >>> 3)) + w10 + (vrotr(w15, 17) ^ vrotr(w15, 19) ^ (w15 >>> 10))
+        let t1_33 = g + (vrotr(d, 6) ^ vrotr(d, 11) ^ vrotr(d, 25)) + ((d & e) ^ vandnot(d, f)) + u32x4_splat(0x2e1b2138) + w1
+        let t2_33 = (vrotr(h, 2) ^ vrotr(h, 13) ^ vrotr(h, 22)) + ((h & a) | (b & (h | a)))
+        c = c + t1_33
+        g = t1_33 + t2_33
+        w2 = w2 + (vrotr(w3, 7) ^ vrotr(w3, 18) ^ (w3 >>> 3)) + w11 + (vrotr(w0, 17) ^ vrotr(w0, 19) ^ (w0 >>> 10))
+        let t1_34 = f + (vrotr(c, 6) ^ vrotr(c, 11) ^ vrotr(c, 25)) + ((c & d) ^ vandnot(c, e)) + u32x4_splat(0x4d2c6dfc) + w2
+        let t2_34 = (vrotr(g, 2) ^ vrotr(g, 13) ^ vrotr(g, 22)) + ((g & h) | (a & (g | h)))
+        b = b + t1_34
+        f = t1_34 + t2_34
+        w3 = w3 + (vrotr(w4, 7) ^ vrotr(w4, 18) ^ (w4 >>> 3)) + w12 + (vrotr(w1, 17) ^ vrotr(w1, 19) ^ (w1 >>> 10))
+        let t1_35 = e + (vrotr(b, 6) ^ vrotr(b, 11) ^ vrotr(b, 25)) + ((b & c) ^ vandnot(b, d)) + u32x4_splat(0x53380d13) + w3
+        let t2_35 = (vrotr(f, 2) ^ vrotr(f, 13) ^ vrotr(f, 22)) + ((f & g) | (h & (f | g)))
+        a = a + t1_35
+        e = t1_35 + t2_35
+        w4 = w4 + (vrotr(w5, 7) ^ vrotr(w5, 18) ^ (w5 >>> 3)) + w13 + (vrotr(w2, 17) ^ vrotr(w2, 19) ^ (w2 >>> 10))
+        let t1_36 = d + (vrotr(a, 6) ^ vrotr(a, 11) ^ vrotr(a, 25)) + ((a & b) ^ vandnot(a, c)) + u32x4_splat(0x650a7354) + w4
+        let t2_36 = (vrotr(e, 2) ^ vrotr(e, 13) ^ vrotr(e, 22)) + ((e & f) | (g & (e | f)))
+        h = h + t1_36
+        d = t1_36 + t2_36
+        w5 = w5 + (vrotr(w6, 7) ^ vrotr(w6, 18) ^ (w6 >>> 3)) + w14 + (vrotr(w3, 17) ^ vrotr(w3, 19) ^ (w3 >>> 10))
+        let t1_37 = c + (vrotr(h, 6) ^ vrotr(h, 11) ^ vrotr(h, 25)) + ((h & a) ^ vandnot(h, b)) + u32x4_splat(0x766a0abb) + w5
+        let t2_37 = (vrotr(d, 2) ^ vrotr(d, 13) ^ vrotr(d, 22)) + ((d & e) | (f & (d | e)))
+        g = g + t1_37
+        c = t1_37 + t2_37
+        w6 = w6 + (vrotr(w7, 7) ^ vrotr(w7, 18) ^ (w7 >>> 3)) + w15 + (vrotr(w4, 17) ^ vrotr(w4, 19) ^ (w4 >>> 10))
+        let t1_38 = b + (vrotr(g, 6) ^ vrotr(g, 11) ^ vrotr(g, 25)) + ((g & h) ^ vandnot(g, a)) + u32x4_splat(0x81c2c92e) + w6
+        let t2_38 = (vrotr(c, 2) ^ vrotr(c, 13) ^ vrotr(c, 22)) + ((c & d) | (e & (c | d)))
+        f = f + t1_38
+        b = t1_38 + t2_38
+        w7 = w7 + (vrotr(w8, 7) ^ vrotr(w8, 18) ^ (w8 >>> 3)) + w0 + (vrotr(w5, 17) ^ vrotr(w5, 19) ^ (w5 >>> 10))
+        let t1_39 = a + (vrotr(f, 6) ^ vrotr(f, 11) ^ vrotr(f, 25)) + ((f & g) ^ vandnot(f, h)) + u32x4_splat(0x92722c85) + w7
+        let t2_39 = (vrotr(b, 2) ^ vrotr(b, 13) ^ vrotr(b, 22)) + ((b & c) | (d & (b | c)))
+        e = e + t1_39
+        a = t1_39 + t2_39
+        w8 = w8 + (vrotr(w9, 7) ^ vrotr(w9, 18) ^ (w9 >>> 3)) + w1 + (vrotr(w6, 17) ^ vrotr(w6, 19) ^ (w6 >>> 10))
+        let t1_40 = h + (vrotr(e, 6) ^ vrotr(e, 11) ^ vrotr(e, 25)) + ((e & f) ^ vandnot(e, g)) + u32x4_splat(0xa2bfe8a1) + w8
+        let t2_40 = (vrotr(a, 2) ^ vrotr(a, 13) ^ vrotr(a, 22)) + ((a & b) | (c & (a | b)))
+        d = d + t1_40
+        h = t1_40 + t2_40
+        w9 = w9 + (vrotr(w10, 7) ^ vrotr(w10, 18) ^ (w10 >>> 3)) + w2 + (vrotr(w7, 17) ^ vrotr(w7, 19) ^ (w7 >>> 10))
+        let t1_41 = g + (vrotr(d, 6) ^ vrotr(d, 11) ^ vrotr(d, 25)) + ((d & e) ^ vandnot(d, f)) + u32x4_splat(0xa81a664b) + w9
+        let t2_41 = (vrotr(h, 2) ^ vrotr(h, 13) ^ vrotr(h, 22)) + ((h & a) | (b & (h | a)))
+        c = c + t1_41
+        g = t1_41 + t2_41
+        w10 = w10 + (vrotr(w11, 7) ^ vrotr(w11, 18) ^ (w11 >>> 3)) + w3 + (vrotr(w8, 17) ^ vrotr(w8, 19) ^ (w8 >>> 10))
+        let t1_42 = f + (vrotr(c, 6) ^ vrotr(c, 11) ^ vrotr(c, 25)) + ((c & d) ^ vandnot(c, e)) + u32x4_splat(0xc24b8b70) + w10
+        let t2_42 = (vrotr(g, 2) ^ vrotr(g, 13) ^ vrotr(g, 22)) + ((g & h) | (a & (g | h)))
+        b = b + t1_42
+        f = t1_42 + t2_42
+        w11 = w11 + (vrotr(w12, 7) ^ vrotr(w12, 18) ^ (w12 >>> 3)) + w4 + (vrotr(w9, 17) ^ vrotr(w9, 19) ^ (w9 >>> 10))
+        let t1_43 = e + (vrotr(b, 6) ^ vrotr(b, 11) ^ vrotr(b, 25)) + ((b & c) ^ vandnot(b, d)) + u32x4_splat(0xc76c51a3) + w11
+        let t2_43 = (vrotr(f, 2) ^ vrotr(f, 13) ^ vrotr(f, 22)) + ((f & g) | (h & (f | g)))
+        a = a + t1_43
+        e = t1_43 + t2_43
+        w12 = w12 + (vrotr(w13, 7) ^ vrotr(w13, 18) ^ (w13 >>> 3)) + w5 + (vrotr(w10, 17) ^ vrotr(w10, 19) ^ (w10 >>> 10))
+        let t1_44 = d + (vrotr(a, 6) ^ vrotr(a, 11) ^ vrotr(a, 25)) + ((a & b) ^ vandnot(a, c)) + u32x4_splat(0xd192e819) + w12
+        let t2_44 = (vrotr(e, 2) ^ vrotr(e, 13) ^ vrotr(e, 22)) + ((e & f) | (g & (e | f)))
+        h = h + t1_44
+        d = t1_44 + t2_44
+        w13 = w13 + (vrotr(w14, 7) ^ vrotr(w14, 18) ^ (w14 >>> 3)) + w6 + (vrotr(w11, 17) ^ vrotr(w11, 19) ^ (w11 >>> 10))
+        let t1_45 = c + (vrotr(h, 6) ^ vrotr(h, 11) ^ vrotr(h, 25)) + ((h & a) ^ vandnot(h, b)) + u32x4_splat(0xd6990624) + w13
+        let t2_45 = (vrotr(d, 2) ^ vrotr(d, 13) ^ vrotr(d, 22)) + ((d & e) | (f & (d | e)))
+        g = g + t1_45
+        c = t1_45 + t2_45
+        w14 = w14 + (vrotr(w15, 7) ^ vrotr(w15, 18) ^ (w15 >>> 3)) + w7 + (vrotr(w12, 17) ^ vrotr(w12, 19) ^ (w12 >>> 10))
+        let t1_46 = b + (vrotr(g, 6) ^ vrotr(g, 11) ^ vrotr(g, 25)) + ((g & h) ^ vandnot(g, a)) + u32x4_splat(0xf40e3585) + w14
+        let t2_46 = (vrotr(c, 2) ^ vrotr(c, 13) ^ vrotr(c, 22)) + ((c & d) | (e & (c | d)))
+        f = f + t1_46
+        b = t1_46 + t2_46
+        w15 = w15 + (vrotr(w0, 7) ^ vrotr(w0, 18) ^ (w0 >>> 3)) + w8 + (vrotr(w13, 17) ^ vrotr(w13, 19) ^ (w13 >>> 10))
+        let t1_47 = a + (vrotr(f, 6) ^ vrotr(f, 11) ^ vrotr(f, 25)) + ((f & g) ^ vandnot(f, h)) + u32x4_splat(0x106aa070) + w15
+        let t2_47 = (vrotr(b, 2) ^ vrotr(b, 13) ^ vrotr(b, 22)) + ((b & c) | (d & (b | c)))
+        e = e + t1_47
+        a = t1_47 + t2_47
+        w0 = w0 + (vrotr(w1, 7) ^ vrotr(w1, 18) ^ (w1 >>> 3)) + w9 + (vrotr(w14, 17) ^ vrotr(w14, 19) ^ (w14 >>> 10))
+        let t1_48 = h + (vrotr(e, 6) ^ vrotr(e, 11) ^ vrotr(e, 25)) + ((e & f) ^ vandnot(e, g)) + u32x4_splat(0x19a4c116) + w0
+        let t2_48 = (vrotr(a, 2) ^ vrotr(a, 13) ^ vrotr(a, 22)) + ((a & b) | (c & (a | b)))
+        d = d + t1_48
+        h = t1_48 + t2_48
+        w1 = w1 + (vrotr(w2, 7) ^ vrotr(w2, 18) ^ (w2 >>> 3)) + w10 + (vrotr(w15, 17) ^ vrotr(w15, 19) ^ (w15 >>> 10))
+        let t1_49 = g + (vrotr(d, 6) ^ vrotr(d, 11) ^ vrotr(d, 25)) + ((d & e) ^ vandnot(d, f)) + u32x4_splat(0x1e376c08) + w1
+        let t2_49 = (vrotr(h, 2) ^ vrotr(h, 13) ^ vrotr(h, 22)) + ((h & a) | (b & (h | a)))
+        c = c + t1_49
+        g = t1_49 + t2_49
+        w2 = w2 + (vrotr(w3, 7) ^ vrotr(w3, 18) ^ (w3 >>> 3)) + w11 + (vrotr(w0, 17) ^ vrotr(w0, 19) ^ (w0 >>> 10))
+        let t1_50 = f + (vrotr(c, 6) ^ vrotr(c, 11) ^ vrotr(c, 25)) + ((c & d) ^ vandnot(c, e)) + u32x4_splat(0x2748774c) + w2
+        let t2_50 = (vrotr(g, 2) ^ vrotr(g, 13) ^ vrotr(g, 22)) + ((g & h) | (a & (g | h)))
+        b = b + t1_50
+        f = t1_50 + t2_50
+        w3 = w3 + (vrotr(w4, 7) ^ vrotr(w4, 18) ^ (w4 >>> 3)) + w12 + (vrotr(w1, 17) ^ vrotr(w1, 19) ^ (w1 >>> 10))
+        let t1_51 = e + (vrotr(b, 6) ^ vrotr(b, 11) ^ vrotr(b, 25)) + ((b & c) ^ vandnot(b, d)) + u32x4_splat(0x34b0bcb5) + w3
+        let t2_51 = (vrotr(f, 2) ^ vrotr(f, 13) ^ vrotr(f, 22)) + ((f & g) | (h & (f | g)))
+        a = a + t1_51
+        e = t1_51 + t2_51
+        w4 = w4 + (vrotr(w5, 7) ^ vrotr(w5, 18) ^ (w5 >>> 3)) + w13 + (vrotr(w2, 17) ^ vrotr(w2, 19) ^ (w2 >>> 10))
+        let t1_52 = d + (vrotr(a, 6) ^ vrotr(a, 11) ^ vrotr(a, 25)) + ((a & b) ^ vandnot(a, c)) + u32x4_splat(0x391c0cb3) + w4
+        let t2_52 = (vrotr(e, 2) ^ vrotr(e, 13) ^ vrotr(e, 22)) + ((e & f) | (g & (e | f)))
+        h = h + t1_52
+        d = t1_52 + t2_52
+        w5 = w5 + (vrotr(w6, 7) ^ vrotr(w6, 18) ^ (w6 >>> 3)) + w14 + (vrotr(w3, 17) ^ vrotr(w3, 19) ^ (w3 >>> 10))
+        let t1_53 = c + (vrotr(h, 6) ^ vrotr(h, 11) ^ vrotr(h, 25)) + ((h & a) ^ vandnot(h, b)) + u32x4_splat(0x4ed8aa4a) + w5
+        let t2_53 = (vrotr(d, 2) ^ vrotr(d, 13) ^ vrotr(d, 22)) + ((d & e) | (f & (d | e)))
+        g = g + t1_53
+        c = t1_53 + t2_53
+        w6 = w6 + (vrotr(w7, 7) ^ vrotr(w7, 18) ^ (w7 >>> 3)) + w15 + (vrotr(w4, 17) ^ vrotr(w4, 19) ^ (w4 >>> 10))
+        let t1_54 = b + (vrotr(g, 6) ^ vrotr(g, 11) ^ vrotr(g, 25)) + ((g & h) ^ vandnot(g, a)) + u32x4_splat(0x5b9cca4f) + w6
+        let t2_54 = (vrotr(c, 2) ^ vrotr(c, 13) ^ vrotr(c, 22)) + ((c & d) | (e & (c | d)))
+        f = f + t1_54
+        b = t1_54 + t2_54
+        w7 = w7 + (vrotr(w8, 7) ^ vrotr(w8, 18) ^ (w8 >>> 3)) + w0 + (vrotr(w5, 17) ^ vrotr(w5, 19) ^ (w5 >>> 10))
+        let t1_55 = a + (vrotr(f, 6) ^ vrotr(f, 11) ^ vrotr(f, 25)) + ((f & g) ^ vandnot(f, h)) + u32x4_splat(0x682e6ff3) + w7
+        let t2_55 = (vrotr(b, 2) ^ vrotr(b, 13) ^ vrotr(b, 22)) + ((b & c) | (d & (b | c)))
+        e = e + t1_55
+        a = t1_55 + t2_55
+        w8 = w8 + (vrotr(w9, 7) ^ vrotr(w9, 18) ^ (w9 >>> 3)) + w1 + (vrotr(w6, 17) ^ vrotr(w6, 19) ^ (w6 >>> 10))
+        let t1_56 = h + (vrotr(e, 6) ^ vrotr(e, 11) ^ vrotr(e, 25)) + ((e & f) ^ vandnot(e, g)) + u32x4_splat(0x748f82ee) + w8
+        let t2_56 = (vrotr(a, 2) ^ vrotr(a, 13) ^ vrotr(a, 22)) + ((a & b) | (c & (a | b)))
+        d = d + t1_56
+        h = t1_56 + t2_56
+        w9 = w9 + (vrotr(w10, 7) ^ vrotr(w10, 18) ^ (w10 >>> 3)) + w2 + (vrotr(w7, 17) ^ vrotr(w7, 19) ^ (w7 >>> 10))
+        let t1_57 = g + (vrotr(d, 6) ^ vrotr(d, 11) ^ vrotr(d, 25)) + ((d & e) ^ vandnot(d, f)) + u32x4_splat(0x78a5636f) + w9
+        let t2_57 = (vrotr(h, 2) ^ vrotr(h, 13) ^ vrotr(h, 22)) + ((h & a) | (b & (h | a)))
+        c = c + t1_57
+        g = t1_57 + t2_57
+        w10 = w10 + (vrotr(w11, 7) ^ vrotr(w11, 18) ^ (w11 >>> 3)) + w3 + (vrotr(w8, 17) ^ vrotr(w8, 19) ^ (w8 >>> 10))
+        let t1_58 = f + (vrotr(c, 6) ^ vrotr(c, 11) ^ vrotr(c, 25)) + ((c & d) ^ vandnot(c, e)) + u32x4_splat(0x84c87814) + w10
+        let t2_58 = (vrotr(g, 2) ^ vrotr(g, 13) ^ vrotr(g, 22)) + ((g & h) | (a & (g | h)))
+        b = b + t1_58
+        f = t1_58 + t2_58
+        w11 = w11 + (vrotr(w12, 7) ^ vrotr(w12, 18) ^ (w12 >>> 3)) + w4 + (vrotr(w9, 17) ^ vrotr(w9, 19) ^ (w9 >>> 10))
+        let t1_59 = e + (vrotr(b, 6) ^ vrotr(b, 11) ^ vrotr(b, 25)) + ((b & c) ^ vandnot(b, d)) + u32x4_splat(0x8cc70208) + w11
+        let t2_59 = (vrotr(f, 2) ^ vrotr(f, 13) ^ vrotr(f, 22)) + ((f & g) | (h & (f | g)))
+        a = a + t1_59
+        e = t1_59 + t2_59
+        w12 = w12 + (vrotr(w13, 7) ^ vrotr(w13, 18) ^ (w13 >>> 3)) + w5 + (vrotr(w10, 17) ^ vrotr(w10, 19) ^ (w10 >>> 10))
+        let t1_60 = d + (vrotr(a, 6) ^ vrotr(a, 11) ^ vrotr(a, 25)) + ((a & b) ^ vandnot(a, c)) + u32x4_splat(0x90befffa) + w12
+        let t2_60 = (vrotr(e, 2) ^ vrotr(e, 13) ^ vrotr(e, 22)) + ((e & f) | (g & (e | f)))
+        h = h + t1_60
+        d = t1_60 + t2_60
+        w13 = w13 + (vrotr(w14, 7) ^ vrotr(w14, 18) ^ (w14 >>> 3)) + w6 + (vrotr(w11, 17) ^ vrotr(w11, 19) ^ (w11 >>> 10))
+        let t1_61 = c + (vrotr(h, 6) ^ vrotr(h, 11) ^ vrotr(h, 25)) + ((h & a) ^ vandnot(h, b)) + u32x4_splat(0xa4506ceb) + w13
+        let t2_61 = (vrotr(d, 2) ^ vrotr(d, 13) ^ vrotr(d, 22)) + ((d & e) | (f & (d | e)))
+        g = g + t1_61
+        c = t1_61 + t2_61
+        w14 = w14 + (vrotr(w15, 7) ^ vrotr(w15, 18) ^ (w15 >>> 3)) + w7 + (vrotr(w12, 17) ^ vrotr(w12, 19) ^ (w12 >>> 10))
+        let t1_62 = b + (vrotr(g, 6) ^ vrotr(g, 11) ^ vrotr(g, 25)) + ((g & h) ^ vandnot(g, a)) + u32x4_splat(0xbef9a3f7) + w14
+        let t2_62 = (vrotr(c, 2) ^ vrotr(c, 13) ^ vrotr(c, 22)) + ((c & d) | (e & (c | d)))
+        f = f + t1_62
+        b = t1_62 + t2_62
+        w15 = w15 + (vrotr(w0, 7) ^ vrotr(w0, 18) ^ (w0 >>> 3)) + w8 + (vrotr(w13, 17) ^ vrotr(w13, 19) ^ (w13 >>> 10))
+        let t1_63 = a + (vrotr(f, 6) ^ vrotr(f, 11) ^ vrotr(f, 25)) + ((f & g) ^ vandnot(f, h)) + u32x4_splat(0xc67178f2) + w15
+        let t2_63 = (vrotr(b, 2) ^ vrotr(b, 13) ^ vrotr(b, 22)) + ((b & c) | (d & (b | c)))
+        e = e + t1_63
+        a = t1_63 + t2_63
+        a = a + sa
+        b = b + sb
+        c = c + sc
+        d = d + sd
+        e = e + se
+        f = f + sf
+        g = g + sg
+        h = h + sh
+        blk = blk + 1
+    }
+    vstore(st, 0, a)
+    vstore(st, 4, b)
+    vstore(st, 8, c)
+    vstore(st, 12, d)
+    vstore(st, 16, e)
+    vstore(st, 20, f)
+    vstore(st, 24, g)
+    vstore(st, 28, h)
+    0
+}
+
+#[target_feature(avx2)]
+fn sha_avx2(msg: u32[4096], st: u32[64]) -> i64 {
+    let mut a = u32x8_load(st, 0)
+    let mut b = u32x8_load(st, 8)
+    let mut c = u32x8_load(st, 16)
+    let mut d = u32x8_load(st, 24)
+    let mut e = u32x8_load(st, 32)
+    let mut f = u32x8_load(st, 40)
+    let mut g = u32x8_load(st, 48)
+    let mut h = u32x8_load(st, 56)
+    let mut blk = 0
+    for blk < 32 {
+        let base = blk * 16
+        let sa = a
+        let sb = b
+        let sc = c
+        let sd = d
+        let se = e
+        let sf = f
+        let sg = g
+        let sh = h
+        let m00 = vshuffle(vcombine(u32x4_load(msg, 0 * 512 + base + 0), u32x4_load(msg, 4 * 512 + base + 0)) as u8x32, [3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12, 19, 18, 17, 16, 23, 22, 21, 20, 27, 26, 25, 24, 31, 30, 29, 28]) as u32x8
+        let m01 = vshuffle(vcombine(u32x4_load(msg, 1 * 512 + base + 0), u32x4_load(msg, 5 * 512 + base + 0)) as u8x32, [3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12, 19, 18, 17, 16, 23, 22, 21, 20, 27, 26, 25, 24, 31, 30, 29, 28]) as u32x8
+        let m02 = vshuffle(vcombine(u32x4_load(msg, 2 * 512 + base + 0), u32x4_load(msg, 6 * 512 + base + 0)) as u8x32, [3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12, 19, 18, 17, 16, 23, 22, 21, 20, 27, 26, 25, 24, 31, 30, 29, 28]) as u32x8
+        let m03 = vshuffle(vcombine(u32x4_load(msg, 3 * 512 + base + 0), u32x4_load(msg, 7 * 512 + base + 0)) as u8x32, [3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12, 19, 18, 17, 16, 23, 22, 21, 20, 27, 26, 25, 24, 31, 30, 29, 28]) as u32x8
+        let q00a = vunpacklo(m00, m01) as u64x4
+        let q00b = vunpacklo(m02, m03) as u64x4
+        let q00c = vunpackhi(m00, m01) as u64x4
+        let q00d = vunpackhi(m02, m03) as u64x4
+        let q00 = vunpacklo(q00a, q00b) as u32x8
+        let q01 = vunpackhi(q00a, q00b) as u32x8
+        let q02 = vunpacklo(q00c, q00d) as u32x8
+        let q03 = vunpackhi(q00c, q00d) as u32x8
+        let mut w0 = q00
+        let mut w1 = q01
+        let mut w2 = q02
+        let mut w3 = q03
+        let m10 = vshuffle(vcombine(u32x4_load(msg, 0 * 512 + base + 4), u32x4_load(msg, 4 * 512 + base + 4)) as u8x32, [3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12, 19, 18, 17, 16, 23, 22, 21, 20, 27, 26, 25, 24, 31, 30, 29, 28]) as u32x8
+        let m11 = vshuffle(vcombine(u32x4_load(msg, 1 * 512 + base + 4), u32x4_load(msg, 5 * 512 + base + 4)) as u8x32, [3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12, 19, 18, 17, 16, 23, 22, 21, 20, 27, 26, 25, 24, 31, 30, 29, 28]) as u32x8
+        let m12 = vshuffle(vcombine(u32x4_load(msg, 2 * 512 + base + 4), u32x4_load(msg, 6 * 512 + base + 4)) as u8x32, [3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12, 19, 18, 17, 16, 23, 22, 21, 20, 27, 26, 25, 24, 31, 30, 29, 28]) as u32x8
+        let m13 = vshuffle(vcombine(u32x4_load(msg, 3 * 512 + base + 4), u32x4_load(msg, 7 * 512 + base + 4)) as u8x32, [3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12, 19, 18, 17, 16, 23, 22, 21, 20, 27, 26, 25, 24, 31, 30, 29, 28]) as u32x8
+        let q10a = vunpacklo(m10, m11) as u64x4
+        let q10b = vunpacklo(m12, m13) as u64x4
+        let q10c = vunpackhi(m10, m11) as u64x4
+        let q10d = vunpackhi(m12, m13) as u64x4
+        let q10 = vunpacklo(q10a, q10b) as u32x8
+        let q11 = vunpackhi(q10a, q10b) as u32x8
+        let q12 = vunpacklo(q10c, q10d) as u32x8
+        let q13 = vunpackhi(q10c, q10d) as u32x8
+        let mut w4 = q10
+        let mut w5 = q11
+        let mut w6 = q12
+        let mut w7 = q13
+        let m20 = vshuffle(vcombine(u32x4_load(msg, 0 * 512 + base + 8), u32x4_load(msg, 4 * 512 + base + 8)) as u8x32, [3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12, 19, 18, 17, 16, 23, 22, 21, 20, 27, 26, 25, 24, 31, 30, 29, 28]) as u32x8
+        let m21 = vshuffle(vcombine(u32x4_load(msg, 1 * 512 + base + 8), u32x4_load(msg, 5 * 512 + base + 8)) as u8x32, [3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12, 19, 18, 17, 16, 23, 22, 21, 20, 27, 26, 25, 24, 31, 30, 29, 28]) as u32x8
+        let m22 = vshuffle(vcombine(u32x4_load(msg, 2 * 512 + base + 8), u32x4_load(msg, 6 * 512 + base + 8)) as u8x32, [3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12, 19, 18, 17, 16, 23, 22, 21, 20, 27, 26, 25, 24, 31, 30, 29, 28]) as u32x8
+        let m23 = vshuffle(vcombine(u32x4_load(msg, 3 * 512 + base + 8), u32x4_load(msg, 7 * 512 + base + 8)) as u8x32, [3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12, 19, 18, 17, 16, 23, 22, 21, 20, 27, 26, 25, 24, 31, 30, 29, 28]) as u32x8
+        let q20a = vunpacklo(m20, m21) as u64x4
+        let q20b = vunpacklo(m22, m23) as u64x4
+        let q20c = vunpackhi(m20, m21) as u64x4
+        let q20d = vunpackhi(m22, m23) as u64x4
+        let q20 = vunpacklo(q20a, q20b) as u32x8
+        let q21 = vunpackhi(q20a, q20b) as u32x8
+        let q22 = vunpacklo(q20c, q20d) as u32x8
+        let q23 = vunpackhi(q20c, q20d) as u32x8
+        let mut w8 = q20
+        let mut w9 = q21
+        let mut w10 = q22
+        let mut w11 = q23
+        let m30 = vshuffle(vcombine(u32x4_load(msg, 0 * 512 + base + 12), u32x4_load(msg, 4 * 512 + base + 12)) as u8x32, [3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12, 19, 18, 17, 16, 23, 22, 21, 20, 27, 26, 25, 24, 31, 30, 29, 28]) as u32x8
+        let m31 = vshuffle(vcombine(u32x4_load(msg, 1 * 512 + base + 12), u32x4_load(msg, 5 * 512 + base + 12)) as u8x32, [3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12, 19, 18, 17, 16, 23, 22, 21, 20, 27, 26, 25, 24, 31, 30, 29, 28]) as u32x8
+        let m32 = vshuffle(vcombine(u32x4_load(msg, 2 * 512 + base + 12), u32x4_load(msg, 6 * 512 + base + 12)) as u8x32, [3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12, 19, 18, 17, 16, 23, 22, 21, 20, 27, 26, 25, 24, 31, 30, 29, 28]) as u32x8
+        let m33 = vshuffle(vcombine(u32x4_load(msg, 3 * 512 + base + 12), u32x4_load(msg, 7 * 512 + base + 12)) as u8x32, [3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12, 19, 18, 17, 16, 23, 22, 21, 20, 27, 26, 25, 24, 31, 30, 29, 28]) as u32x8
+        let q30a = vunpacklo(m30, m31) as u64x4
+        let q30b = vunpacklo(m32, m33) as u64x4
+        let q30c = vunpackhi(m30, m31) as u64x4
+        let q30d = vunpackhi(m32, m33) as u64x4
+        let q30 = vunpacklo(q30a, q30b) as u32x8
+        let q31 = vunpackhi(q30a, q30b) as u32x8
+        let q32 = vunpacklo(q30c, q30d) as u32x8
+        let q33 = vunpackhi(q30c, q30d) as u32x8
+        let mut w12 = q30
+        let mut w13 = q31
+        let mut w14 = q32
+        let mut w15 = q33
+        let t1_0 = h + (vrotr(e, 6) ^ vrotr(e, 11) ^ vrotr(e, 25)) + ((e & f) ^ vandnot(e, g)) + u32x8_splat(0x428a2f98) + w0
+        let t2_0 = (vrotr(a, 2) ^ vrotr(a, 13) ^ vrotr(a, 22)) + ((a & b) | (c & (a | b)))
+        d = d + t1_0
+        h = t1_0 + t2_0
+        let t1_1 = g + (vrotr(d, 6) ^ vrotr(d, 11) ^ vrotr(d, 25)) + ((d & e) ^ vandnot(d, f)) + u32x8_splat(0x71374491) + w1
+        let t2_1 = (vrotr(h, 2) ^ vrotr(h, 13) ^ vrotr(h, 22)) + ((h & a) | (b & (h | a)))
+        c = c + t1_1
+        g = t1_1 + t2_1
+        let t1_2 = f + (vrotr(c, 6) ^ vrotr(c, 11) ^ vrotr(c, 25)) + ((c & d) ^ vandnot(c, e)) + u32x8_splat(0xb5c0fbcf) + w2
+        let t2_2 = (vrotr(g, 2) ^ vrotr(g, 13) ^ vrotr(g, 22)) + ((g & h) | (a & (g | h)))
+        b = b + t1_2
+        f = t1_2 + t2_2
+        let t1_3 = e + (vrotr(b, 6) ^ vrotr(b, 11) ^ vrotr(b, 25)) + ((b & c) ^ vandnot(b, d)) + u32x8_splat(0xe9b5dba5) + w3
+        let t2_3 = (vrotr(f, 2) ^ vrotr(f, 13) ^ vrotr(f, 22)) + ((f & g) | (h & (f | g)))
+        a = a + t1_3
+        e = t1_3 + t2_3
+        let t1_4 = d + (vrotr(a, 6) ^ vrotr(a, 11) ^ vrotr(a, 25)) + ((a & b) ^ vandnot(a, c)) + u32x8_splat(0x3956c25b) + w4
+        let t2_4 = (vrotr(e, 2) ^ vrotr(e, 13) ^ vrotr(e, 22)) + ((e & f) | (g & (e | f)))
+        h = h + t1_4
+        d = t1_4 + t2_4
+        let t1_5 = c + (vrotr(h, 6) ^ vrotr(h, 11) ^ vrotr(h, 25)) + ((h & a) ^ vandnot(h, b)) + u32x8_splat(0x59f111f1) + w5
+        let t2_5 = (vrotr(d, 2) ^ vrotr(d, 13) ^ vrotr(d, 22)) + ((d & e) | (f & (d | e)))
+        g = g + t1_5
+        c = t1_5 + t2_5
+        let t1_6 = b + (vrotr(g, 6) ^ vrotr(g, 11) ^ vrotr(g, 25)) + ((g & h) ^ vandnot(g, a)) + u32x8_splat(0x923f82a4) + w6
+        let t2_6 = (vrotr(c, 2) ^ vrotr(c, 13) ^ vrotr(c, 22)) + ((c & d) | (e & (c | d)))
+        f = f + t1_6
+        b = t1_6 + t2_6
+        let t1_7 = a + (vrotr(f, 6) ^ vrotr(f, 11) ^ vrotr(f, 25)) + ((f & g) ^ vandnot(f, h)) + u32x8_splat(0xab1c5ed5) + w7
+        let t2_7 = (vrotr(b, 2) ^ vrotr(b, 13) ^ vrotr(b, 22)) + ((b & c) | (d & (b | c)))
+        e = e + t1_7
+        a = t1_7 + t2_7
+        let t1_8 = h + (vrotr(e, 6) ^ vrotr(e, 11) ^ vrotr(e, 25)) + ((e & f) ^ vandnot(e, g)) + u32x8_splat(0xd807aa98) + w8
+        let t2_8 = (vrotr(a, 2) ^ vrotr(a, 13) ^ vrotr(a, 22)) + ((a & b) | (c & (a | b)))
+        d = d + t1_8
+        h = t1_8 + t2_8
+        let t1_9 = g + (vrotr(d, 6) ^ vrotr(d, 11) ^ vrotr(d, 25)) + ((d & e) ^ vandnot(d, f)) + u32x8_splat(0x12835b01) + w9
+        let t2_9 = (vrotr(h, 2) ^ vrotr(h, 13) ^ vrotr(h, 22)) + ((h & a) | (b & (h | a)))
+        c = c + t1_9
+        g = t1_9 + t2_9
+        let t1_10 = f + (vrotr(c, 6) ^ vrotr(c, 11) ^ vrotr(c, 25)) + ((c & d) ^ vandnot(c, e)) + u32x8_splat(0x243185be) + w10
+        let t2_10 = (vrotr(g, 2) ^ vrotr(g, 13) ^ vrotr(g, 22)) + ((g & h) | (a & (g | h)))
+        b = b + t1_10
+        f = t1_10 + t2_10
+        let t1_11 = e + (vrotr(b, 6) ^ vrotr(b, 11) ^ vrotr(b, 25)) + ((b & c) ^ vandnot(b, d)) + u32x8_splat(0x550c7dc3) + w11
+        let t2_11 = (vrotr(f, 2) ^ vrotr(f, 13) ^ vrotr(f, 22)) + ((f & g) | (h & (f | g)))
+        a = a + t1_11
+        e = t1_11 + t2_11
+        let t1_12 = d + (vrotr(a, 6) ^ vrotr(a, 11) ^ vrotr(a, 25)) + ((a & b) ^ vandnot(a, c)) + u32x8_splat(0x72be5d74) + w12
+        let t2_12 = (vrotr(e, 2) ^ vrotr(e, 13) ^ vrotr(e, 22)) + ((e & f) | (g & (e | f)))
+        h = h + t1_12
+        d = t1_12 + t2_12
+        let t1_13 = c + (vrotr(h, 6) ^ vrotr(h, 11) ^ vrotr(h, 25)) + ((h & a) ^ vandnot(h, b)) + u32x8_splat(0x80deb1fe) + w13
+        let t2_13 = (vrotr(d, 2) ^ vrotr(d, 13) ^ vrotr(d, 22)) + ((d & e) | (f & (d | e)))
+        g = g + t1_13
+        c = t1_13 + t2_13
+        let t1_14 = b + (vrotr(g, 6) ^ vrotr(g, 11) ^ vrotr(g, 25)) + ((g & h) ^ vandnot(g, a)) + u32x8_splat(0x9bdc06a7) + w14
+        let t2_14 = (vrotr(c, 2) ^ vrotr(c, 13) ^ vrotr(c, 22)) + ((c & d) | (e & (c | d)))
+        f = f + t1_14
+        b = t1_14 + t2_14
+        let t1_15 = a + (vrotr(f, 6) ^ vrotr(f, 11) ^ vrotr(f, 25)) + ((f & g) ^ vandnot(f, h)) + u32x8_splat(0xc19bf174) + w15
+        let t2_15 = (vrotr(b, 2) ^ vrotr(b, 13) ^ vrotr(b, 22)) + ((b & c) | (d & (b | c)))
+        e = e + t1_15
+        a = t1_15 + t2_15
+        w0 = w0 + (vrotr(w1, 7) ^ vrotr(w1, 18) ^ (w1 >>> 3)) + w9 + (vrotr(w14, 17) ^ vrotr(w14, 19) ^ (w14 >>> 10))
+        let t1_16 = h + (vrotr(e, 6) ^ vrotr(e, 11) ^ vrotr(e, 25)) + ((e & f) ^ vandnot(e, g)) + u32x8_splat(0xe49b69c1) + w0
+        let t2_16 = (vrotr(a, 2) ^ vrotr(a, 13) ^ vrotr(a, 22)) + ((a & b) | (c & (a | b)))
+        d = d + t1_16
+        h = t1_16 + t2_16
+        w1 = w1 + (vrotr(w2, 7) ^ vrotr(w2, 18) ^ (w2 >>> 3)) + w10 + (vrotr(w15, 17) ^ vrotr(w15, 19) ^ (w15 >>> 10))
+        let t1_17 = g + (vrotr(d, 6) ^ vrotr(d, 11) ^ vrotr(d, 25)) + ((d & e) ^ vandnot(d, f)) + u32x8_splat(0xefbe4786) + w1
+        let t2_17 = (vrotr(h, 2) ^ vrotr(h, 13) ^ vrotr(h, 22)) + ((h & a) | (b & (h | a)))
+        c = c + t1_17
+        g = t1_17 + t2_17
+        w2 = w2 + (vrotr(w3, 7) ^ vrotr(w3, 18) ^ (w3 >>> 3)) + w11 + (vrotr(w0, 17) ^ vrotr(w0, 19) ^ (w0 >>> 10))
+        let t1_18 = f + (vrotr(c, 6) ^ vrotr(c, 11) ^ vrotr(c, 25)) + ((c & d) ^ vandnot(c, e)) + u32x8_splat(0x0fc19dc6) + w2
+        let t2_18 = (vrotr(g, 2) ^ vrotr(g, 13) ^ vrotr(g, 22)) + ((g & h) | (a & (g | h)))
+        b = b + t1_18
+        f = t1_18 + t2_18
+        w3 = w3 + (vrotr(w4, 7) ^ vrotr(w4, 18) ^ (w4 >>> 3)) + w12 + (vrotr(w1, 17) ^ vrotr(w1, 19) ^ (w1 >>> 10))
+        let t1_19 = e + (vrotr(b, 6) ^ vrotr(b, 11) ^ vrotr(b, 25)) + ((b & c) ^ vandnot(b, d)) + u32x8_splat(0x240ca1cc) + w3
+        let t2_19 = (vrotr(f, 2) ^ vrotr(f, 13) ^ vrotr(f, 22)) + ((f & g) | (h & (f | g)))
+        a = a + t1_19
+        e = t1_19 + t2_19
+        w4 = w4 + (vrotr(w5, 7) ^ vrotr(w5, 18) ^ (w5 >>> 3)) + w13 + (vrotr(w2, 17) ^ vrotr(w2, 19) ^ (w2 >>> 10))
+        let t1_20 = d + (vrotr(a, 6) ^ vrotr(a, 11) ^ vrotr(a, 25)) + ((a & b) ^ vandnot(a, c)) + u32x8_splat(0x2de92c6f) + w4
+        let t2_20 = (vrotr(e, 2) ^ vrotr(e, 13) ^ vrotr(e, 22)) + ((e & f) | (g & (e | f)))
+        h = h + t1_20
+        d = t1_20 + t2_20
+        w5 = w5 + (vrotr(w6, 7) ^ vrotr(w6, 18) ^ (w6 >>> 3)) + w14 + (vrotr(w3, 17) ^ vrotr(w3, 19) ^ (w3 >>> 10))
+        let t1_21 = c + (vrotr(h, 6) ^ vrotr(h, 11) ^ vrotr(h, 25)) + ((h & a) ^ vandnot(h, b)) + u32x8_splat(0x4a7484aa) + w5
+        let t2_21 = (vrotr(d, 2) ^ vrotr(d, 13) ^ vrotr(d, 22)) + ((d & e) | (f & (d | e)))
+        g = g + t1_21
+        c = t1_21 + t2_21
+        w6 = w6 + (vrotr(w7, 7) ^ vrotr(w7, 18) ^ (w7 >>> 3)) + w15 + (vrotr(w4, 17) ^ vrotr(w4, 19) ^ (w4 >>> 10))
+        let t1_22 = b + (vrotr(g, 6) ^ vrotr(g, 11) ^ vrotr(g, 25)) + ((g & h) ^ vandnot(g, a)) + u32x8_splat(0x5cb0a9dc) + w6
+        let t2_22 = (vrotr(c, 2) ^ vrotr(c, 13) ^ vrotr(c, 22)) + ((c & d) | (e & (c | d)))
+        f = f + t1_22
+        b = t1_22 + t2_22
+        w7 = w7 + (vrotr(w8, 7) ^ vrotr(w8, 18) ^ (w8 >>> 3)) + w0 + (vrotr(w5, 17) ^ vrotr(w5, 19) ^ (w5 >>> 10))
+        let t1_23 = a + (vrotr(f, 6) ^ vrotr(f, 11) ^ vrotr(f, 25)) + ((f & g) ^ vandnot(f, h)) + u32x8_splat(0x76f988da) + w7
+        let t2_23 = (vrotr(b, 2) ^ vrotr(b, 13) ^ vrotr(b, 22)) + ((b & c) | (d & (b | c)))
+        e = e + t1_23
+        a = t1_23 + t2_23
+        w8 = w8 + (vrotr(w9, 7) ^ vrotr(w9, 18) ^ (w9 >>> 3)) + w1 + (vrotr(w6, 17) ^ vrotr(w6, 19) ^ (w6 >>> 10))
+        let t1_24 = h + (vrotr(e, 6) ^ vrotr(e, 11) ^ vrotr(e, 25)) + ((e & f) ^ vandnot(e, g)) + u32x8_splat(0x983e5152) + w8
+        let t2_24 = (vrotr(a, 2) ^ vrotr(a, 13) ^ vrotr(a, 22)) + ((a & b) | (c & (a | b)))
+        d = d + t1_24
+        h = t1_24 + t2_24
+        w9 = w9 + (vrotr(w10, 7) ^ vrotr(w10, 18) ^ (w10 >>> 3)) + w2 + (vrotr(w7, 17) ^ vrotr(w7, 19) ^ (w7 >>> 10))
+        let t1_25 = g + (vrotr(d, 6) ^ vrotr(d, 11) ^ vrotr(d, 25)) + ((d & e) ^ vandnot(d, f)) + u32x8_splat(0xa831c66d) + w9
+        let t2_25 = (vrotr(h, 2) ^ vrotr(h, 13) ^ vrotr(h, 22)) + ((h & a) | (b & (h | a)))
+        c = c + t1_25
+        g = t1_25 + t2_25
+        w10 = w10 + (vrotr(w11, 7) ^ vrotr(w11, 18) ^ (w11 >>> 3)) + w3 + (vrotr(w8, 17) ^ vrotr(w8, 19) ^ (w8 >>> 10))
+        let t1_26 = f + (vrotr(c, 6) ^ vrotr(c, 11) ^ vrotr(c, 25)) + ((c & d) ^ vandnot(c, e)) + u32x8_splat(0xb00327c8) + w10
+        let t2_26 = (vrotr(g, 2) ^ vrotr(g, 13) ^ vrotr(g, 22)) + ((g & h) | (a & (g | h)))
+        b = b + t1_26
+        f = t1_26 + t2_26
+        w11 = w11 + (vrotr(w12, 7) ^ vrotr(w12, 18) ^ (w12 >>> 3)) + w4 + (vrotr(w9, 17) ^ vrotr(w9, 19) ^ (w9 >>> 10))
+        let t1_27 = e + (vrotr(b, 6) ^ vrotr(b, 11) ^ vrotr(b, 25)) + ((b & c) ^ vandnot(b, d)) + u32x8_splat(0xbf597fc7) + w11
+        let t2_27 = (vrotr(f, 2) ^ vrotr(f, 13) ^ vrotr(f, 22)) + ((f & g) | (h & (f | g)))
+        a = a + t1_27
+        e = t1_27 + t2_27
+        w12 = w12 + (vrotr(w13, 7) ^ vrotr(w13, 18) ^ (w13 >>> 3)) + w5 + (vrotr(w10, 17) ^ vrotr(w10, 19) ^ (w10 >>> 10))
+        let t1_28 = d + (vrotr(a, 6) ^ vrotr(a, 11) ^ vrotr(a, 25)) + ((a & b) ^ vandnot(a, c)) + u32x8_splat(0xc6e00bf3) + w12
+        let t2_28 = (vrotr(e, 2) ^ vrotr(e, 13) ^ vrotr(e, 22)) + ((e & f) | (g & (e | f)))
+        h = h + t1_28
+        d = t1_28 + t2_28
+        w13 = w13 + (vrotr(w14, 7) ^ vrotr(w14, 18) ^ (w14 >>> 3)) + w6 + (vrotr(w11, 17) ^ vrotr(w11, 19) ^ (w11 >>> 10))
+        let t1_29 = c + (vrotr(h, 6) ^ vrotr(h, 11) ^ vrotr(h, 25)) + ((h & a) ^ vandnot(h, b)) + u32x8_splat(0xd5a79147) + w13
+        let t2_29 = (vrotr(d, 2) ^ vrotr(d, 13) ^ vrotr(d, 22)) + ((d & e) | (f & (d | e)))
+        g = g + t1_29
+        c = t1_29 + t2_29
+        w14 = w14 + (vrotr(w15, 7) ^ vrotr(w15, 18) ^ (w15 >>> 3)) + w7 + (vrotr(w12, 17) ^ vrotr(w12, 19) ^ (w12 >>> 10))
+        let t1_30 = b + (vrotr(g, 6) ^ vrotr(g, 11) ^ vrotr(g, 25)) + ((g & h) ^ vandnot(g, a)) + u32x8_splat(0x06ca6351) + w14
+        let t2_30 = (vrotr(c, 2) ^ vrotr(c, 13) ^ vrotr(c, 22)) + ((c & d) | (e & (c | d)))
+        f = f + t1_30
+        b = t1_30 + t2_30
+        w15 = w15 + (vrotr(w0, 7) ^ vrotr(w0, 18) ^ (w0 >>> 3)) + w8 + (vrotr(w13, 17) ^ vrotr(w13, 19) ^ (w13 >>> 10))
+        let t1_31 = a + (vrotr(f, 6) ^ vrotr(f, 11) ^ vrotr(f, 25)) + ((f & g) ^ vandnot(f, h)) + u32x8_splat(0x14292967) + w15
+        let t2_31 = (vrotr(b, 2) ^ vrotr(b, 13) ^ vrotr(b, 22)) + ((b & c) | (d & (b | c)))
+        e = e + t1_31
+        a = t1_31 + t2_31
+        w0 = w0 + (vrotr(w1, 7) ^ vrotr(w1, 18) ^ (w1 >>> 3)) + w9 + (vrotr(w14, 17) ^ vrotr(w14, 19) ^ (w14 >>> 10))
+        let t1_32 = h + (vrotr(e, 6) ^ vrotr(e, 11) ^ vrotr(e, 25)) + ((e & f) ^ vandnot(e, g)) + u32x8_splat(0x27b70a85) + w0
+        let t2_32 = (vrotr(a, 2) ^ vrotr(a, 13) ^ vrotr(a, 22)) + ((a & b) | (c & (a | b)))
+        d = d + t1_32
+        h = t1_32 + t2_32
+        w1 = w1 + (vrotr(w2, 7) ^ vrotr(w2, 18) ^ (w2 >>> 3)) + w10 + (vrotr(w15, 17) ^ vrotr(w15, 19) ^ (w15 >>> 10))
+        let t1_33 = g + (vrotr(d, 6) ^ vrotr(d, 11) ^ vrotr(d, 25)) + ((d & e) ^ vandnot(d, f)) + u32x8_splat(0x2e1b2138) + w1
+        let t2_33 = (vrotr(h, 2) ^ vrotr(h, 13) ^ vrotr(h, 22)) + ((h & a) | (b & (h | a)))
+        c = c + t1_33
+        g = t1_33 + t2_33
+        w2 = w2 + (vrotr(w3, 7) ^ vrotr(w3, 18) ^ (w3 >>> 3)) + w11 + (vrotr(w0, 17) ^ vrotr(w0, 19) ^ (w0 >>> 10))
+        let t1_34 = f + (vrotr(c, 6) ^ vrotr(c, 11) ^ vrotr(c, 25)) + ((c & d) ^ vandnot(c, e)) + u32x8_splat(0x4d2c6dfc) + w2
+        let t2_34 = (vrotr(g, 2) ^ vrotr(g, 13) ^ vrotr(g, 22)) + ((g & h) | (a & (g | h)))
+        b = b + t1_34
+        f = t1_34 + t2_34
+        w3 = w3 + (vrotr(w4, 7) ^ vrotr(w4, 18) ^ (w4 >>> 3)) + w12 + (vrotr(w1, 17) ^ vrotr(w1, 19) ^ (w1 >>> 10))
+        let t1_35 = e + (vrotr(b, 6) ^ vrotr(b, 11) ^ vrotr(b, 25)) + ((b & c) ^ vandnot(b, d)) + u32x8_splat(0x53380d13) + w3
+        let t2_35 = (vrotr(f, 2) ^ vrotr(f, 13) ^ vrotr(f, 22)) + ((f & g) | (h & (f | g)))
+        a = a + t1_35
+        e = t1_35 + t2_35
+        w4 = w4 + (vrotr(w5, 7) ^ vrotr(w5, 18) ^ (w5 >>> 3)) + w13 + (vrotr(w2, 17) ^ vrotr(w2, 19) ^ (w2 >>> 10))
+        let t1_36 = d + (vrotr(a, 6) ^ vrotr(a, 11) ^ vrotr(a, 25)) + ((a & b) ^ vandnot(a, c)) + u32x8_splat(0x650a7354) + w4
+        let t2_36 = (vrotr(e, 2) ^ vrotr(e, 13) ^ vrotr(e, 22)) + ((e & f) | (g & (e | f)))
+        h = h + t1_36
+        d = t1_36 + t2_36
+        w5 = w5 + (vrotr(w6, 7) ^ vrotr(w6, 18) ^ (w6 >>> 3)) + w14 + (vrotr(w3, 17) ^ vrotr(w3, 19) ^ (w3 >>> 10))
+        let t1_37 = c + (vrotr(h, 6) ^ vrotr(h, 11) ^ vrotr(h, 25)) + ((h & a) ^ vandnot(h, b)) + u32x8_splat(0x766a0abb) + w5
+        let t2_37 = (vrotr(d, 2) ^ vrotr(d, 13) ^ vrotr(d, 22)) + ((d & e) | (f & (d | e)))
+        g = g + t1_37
+        c = t1_37 + t2_37
+        w6 = w6 + (vrotr(w7, 7) ^ vrotr(w7, 18) ^ (w7 >>> 3)) + w15 + (vrotr(w4, 17) ^ vrotr(w4, 19) ^ (w4 >>> 10))
+        let t1_38 = b + (vrotr(g, 6) ^ vrotr(g, 11) ^ vrotr(g, 25)) + ((g & h) ^ vandnot(g, a)) + u32x8_splat(0x81c2c92e) + w6
+        let t2_38 = (vrotr(c, 2) ^ vrotr(c, 13) ^ vrotr(c, 22)) + ((c & d) | (e & (c | d)))
+        f = f + t1_38
+        b = t1_38 + t2_38
+        w7 = w7 + (vrotr(w8, 7) ^ vrotr(w8, 18) ^ (w8 >>> 3)) + w0 + (vrotr(w5, 17) ^ vrotr(w5, 19) ^ (w5 >>> 10))
+        let t1_39 = a + (vrotr(f, 6) ^ vrotr(f, 11) ^ vrotr(f, 25)) + ((f & g) ^ vandnot(f, h)) + u32x8_splat(0x92722c85) + w7
+        let t2_39 = (vrotr(b, 2) ^ vrotr(b, 13) ^ vrotr(b, 22)) + ((b & c) | (d & (b | c)))
+        e = e + t1_39
+        a = t1_39 + t2_39
+        w8 = w8 + (vrotr(w9, 7) ^ vrotr(w9, 18) ^ (w9 >>> 3)) + w1 + (vrotr(w6, 17) ^ vrotr(w6, 19) ^ (w6 >>> 10))
+        let t1_40 = h + (vrotr(e, 6) ^ vrotr(e, 11) ^ vrotr(e, 25)) + ((e & f) ^ vandnot(e, g)) + u32x8_splat(0xa2bfe8a1) + w8
+        let t2_40 = (vrotr(a, 2) ^ vrotr(a, 13) ^ vrotr(a, 22)) + ((a & b) | (c & (a | b)))
+        d = d + t1_40
+        h = t1_40 + t2_40
+        w9 = w9 + (vrotr(w10, 7) ^ vrotr(w10, 18) ^ (w10 >>> 3)) + w2 + (vrotr(w7, 17) ^ vrotr(w7, 19) ^ (w7 >>> 10))
+        let t1_41 = g + (vrotr(d, 6) ^ vrotr(d, 11) ^ vrotr(d, 25)) + ((d & e) ^ vandnot(d, f)) + u32x8_splat(0xa81a664b) + w9
+        let t2_41 = (vrotr(h, 2) ^ vrotr(h, 13) ^ vrotr(h, 22)) + ((h & a) | (b & (h | a)))
+        c = c + t1_41
+        g = t1_41 + t2_41
+        w10 = w10 + (vrotr(w11, 7) ^ vrotr(w11, 18) ^ (w11 >>> 3)) + w3 + (vrotr(w8, 17) ^ vrotr(w8, 19) ^ (w8 >>> 10))
+        let t1_42 = f + (vrotr(c, 6) ^ vrotr(c, 11) ^ vrotr(c, 25)) + ((c & d) ^ vandnot(c, e)) + u32x8_splat(0xc24b8b70) + w10
+        let t2_42 = (vrotr(g, 2) ^ vrotr(g, 13) ^ vrotr(g, 22)) + ((g & h) | (a & (g | h)))
+        b = b + t1_42
+        f = t1_42 + t2_42
+        w11 = w11 + (vrotr(w12, 7) ^ vrotr(w12, 18) ^ (w12 >>> 3)) + w4 + (vrotr(w9, 17) ^ vrotr(w9, 19) ^ (w9 >>> 10))
+        let t1_43 = e + (vrotr(b, 6) ^ vrotr(b, 11) ^ vrotr(b, 25)) + ((b & c) ^ vandnot(b, d)) + u32x8_splat(0xc76c51a3) + w11
+        let t2_43 = (vrotr(f, 2) ^ vrotr(f, 13) ^ vrotr(f, 22)) + ((f & g) | (h & (f | g)))
+        a = a + t1_43
+        e = t1_43 + t2_43
+        w12 = w12 + (vrotr(w13, 7) ^ vrotr(w13, 18) ^ (w13 >>> 3)) + w5 + (vrotr(w10, 17) ^ vrotr(w10, 19) ^ (w10 >>> 10))
+        let t1_44 = d + (vrotr(a, 6) ^ vrotr(a, 11) ^ vrotr(a, 25)) + ((a & b) ^ vandnot(a, c)) + u32x8_splat(0xd192e819) + w12
+        let t2_44 = (vrotr(e, 2) ^ vrotr(e, 13) ^ vrotr(e, 22)) + ((e & f) | (g & (e | f)))
+        h = h + t1_44
+        d = t1_44 + t2_44
+        w13 = w13 + (vrotr(w14, 7) ^ vrotr(w14, 18) ^ (w14 >>> 3)) + w6 + (vrotr(w11, 17) ^ vrotr(w11, 19) ^ (w11 >>> 10))
+        let t1_45 = c + (vrotr(h, 6) ^ vrotr(h, 11) ^ vrotr(h, 25)) + ((h & a) ^ vandnot(h, b)) + u32x8_splat(0xd6990624) + w13
+        let t2_45 = (vrotr(d, 2) ^ vrotr(d, 13) ^ vrotr(d, 22)) + ((d & e) | (f & (d | e)))
+        g = g + t1_45
+        c = t1_45 + t2_45
+        w14 = w14 + (vrotr(w15, 7) ^ vrotr(w15, 18) ^ (w15 >>> 3)) + w7 + (vrotr(w12, 17) ^ vrotr(w12, 19) ^ (w12 >>> 10))
+        let t1_46 = b + (vrotr(g, 6) ^ vrotr(g, 11) ^ vrotr(g, 25)) + ((g & h) ^ vandnot(g, a)) + u32x8_splat(0xf40e3585) + w14
+        let t2_46 = (vrotr(c, 2) ^ vrotr(c, 13) ^ vrotr(c, 22)) + ((c & d) | (e & (c | d)))
+        f = f + t1_46
+        b = t1_46 + t2_46
+        w15 = w15 + (vrotr(w0, 7) ^ vrotr(w0, 18) ^ (w0 >>> 3)) + w8 + (vrotr(w13, 17) ^ vrotr(w13, 19) ^ (w13 >>> 10))
+        let t1_47 = a + (vrotr(f, 6) ^ vrotr(f, 11) ^ vrotr(f, 25)) + ((f & g) ^ vandnot(f, h)) + u32x8_splat(0x106aa070) + w15
+        let t2_47 = (vrotr(b, 2) ^ vrotr(b, 13) ^ vrotr(b, 22)) + ((b & c) | (d & (b | c)))
+        e = e + t1_47
+        a = t1_47 + t2_47
+        w0 = w0 + (vrotr(w1, 7) ^ vrotr(w1, 18) ^ (w1 >>> 3)) + w9 + (vrotr(w14, 17) ^ vrotr(w14, 19) ^ (w14 >>> 10))
+        let t1_48 = h + (vrotr(e, 6) ^ vrotr(e, 11) ^ vrotr(e, 25)) + ((e & f) ^ vandnot(e, g)) + u32x8_splat(0x19a4c116) + w0
+        let t2_48 = (vrotr(a, 2) ^ vrotr(a, 13) ^ vrotr(a, 22)) + ((a & b) | (c & (a | b)))
+        d = d + t1_48
+        h = t1_48 + t2_48
+        w1 = w1 + (vrotr(w2, 7) ^ vrotr(w2, 18) ^ (w2 >>> 3)) + w10 + (vrotr(w15, 17) ^ vrotr(w15, 19) ^ (w15 >>> 10))
+        let t1_49 = g + (vrotr(d, 6) ^ vrotr(d, 11) ^ vrotr(d, 25)) + ((d & e) ^ vandnot(d, f)) + u32x8_splat(0x1e376c08) + w1
+        let t2_49 = (vrotr(h, 2) ^ vrotr(h, 13) ^ vrotr(h, 22)) + ((h & a) | (b & (h | a)))
+        c = c + t1_49
+        g = t1_49 + t2_49
+        w2 = w2 + (vrotr(w3, 7) ^ vrotr(w3, 18) ^ (w3 >>> 3)) + w11 + (vrotr(w0, 17) ^ vrotr(w0, 19) ^ (w0 >>> 10))
+        let t1_50 = f + (vrotr(c, 6) ^ vrotr(c, 11) ^ vrotr(c, 25)) + ((c & d) ^ vandnot(c, e)) + u32x8_splat(0x2748774c) + w2
+        let t2_50 = (vrotr(g, 2) ^ vrotr(g, 13) ^ vrotr(g, 22)) + ((g & h) | (a & (g | h)))
+        b = b + t1_50
+        f = t1_50 + t2_50
+        w3 = w3 + (vrotr(w4, 7) ^ vrotr(w4, 18) ^ (w4 >>> 3)) + w12 + (vrotr(w1, 17) ^ vrotr(w1, 19) ^ (w1 >>> 10))
+        let t1_51 = e + (vrotr(b, 6) ^ vrotr(b, 11) ^ vrotr(b, 25)) + ((b & c) ^ vandnot(b, d)) + u32x8_splat(0x34b0bcb5) + w3
+        let t2_51 = (vrotr(f, 2) ^ vrotr(f, 13) ^ vrotr(f, 22)) + ((f & g) | (h & (f | g)))
+        a = a + t1_51
+        e = t1_51 + t2_51
+        w4 = w4 + (vrotr(w5, 7) ^ vrotr(w5, 18) ^ (w5 >>> 3)) + w13 + (vrotr(w2, 17) ^ vrotr(w2, 19) ^ (w2 >>> 10))
+        let t1_52 = d + (vrotr(a, 6) ^ vrotr(a, 11) ^ vrotr(a, 25)) + ((a & b) ^ vandnot(a, c)) + u32x8_splat(0x391c0cb3) + w4
+        let t2_52 = (vrotr(e, 2) ^ vrotr(e, 13) ^ vrotr(e, 22)) + ((e & f) | (g & (e | f)))
+        h = h + t1_52
+        d = t1_52 + t2_52
+        w5 = w5 + (vrotr(w6, 7) ^ vrotr(w6, 18) ^ (w6 >>> 3)) + w14 + (vrotr(w3, 17) ^ vrotr(w3, 19) ^ (w3 >>> 10))
+        let t1_53 = c + (vrotr(h, 6) ^ vrotr(h, 11) ^ vrotr(h, 25)) + ((h & a) ^ vandnot(h, b)) + u32x8_splat(0x4ed8aa4a) + w5
+        let t2_53 = (vrotr(d, 2) ^ vrotr(d, 13) ^ vrotr(d, 22)) + ((d & e) | (f & (d | e)))
+        g = g + t1_53
+        c = t1_53 + t2_53
+        w6 = w6 + (vrotr(w7, 7) ^ vrotr(w7, 18) ^ (w7 >>> 3)) + w15 + (vrotr(w4, 17) ^ vrotr(w4, 19) ^ (w4 >>> 10))
+        let t1_54 = b + (vrotr(g, 6) ^ vrotr(g, 11) ^ vrotr(g, 25)) + ((g & h) ^ vandnot(g, a)) + u32x8_splat(0x5b9cca4f) + w6
+        let t2_54 = (vrotr(c, 2) ^ vrotr(c, 13) ^ vrotr(c, 22)) + ((c & d) | (e & (c | d)))
+        f = f + t1_54
+        b = t1_54 + t2_54
+        w7 = w7 + (vrotr(w8, 7) ^ vrotr(w8, 18) ^ (w8 >>> 3)) + w0 + (vrotr(w5, 17) ^ vrotr(w5, 19) ^ (w5 >>> 10))
+        let t1_55 = a + (vrotr(f, 6) ^ vrotr(f, 11) ^ vrotr(f, 25)) + ((f & g) ^ vandnot(f, h)) + u32x8_splat(0x682e6ff3) + w7
+        let t2_55 = (vrotr(b, 2) ^ vrotr(b, 13) ^ vrotr(b, 22)) + ((b & c) | (d & (b | c)))
+        e = e + t1_55
+        a = t1_55 + t2_55
+        w8 = w8 + (vrotr(w9, 7) ^ vrotr(w9, 18) ^ (w9 >>> 3)) + w1 + (vrotr(w6, 17) ^ vrotr(w6, 19) ^ (w6 >>> 10))
+        let t1_56 = h + (vrotr(e, 6) ^ vrotr(e, 11) ^ vrotr(e, 25)) + ((e & f) ^ vandnot(e, g)) + u32x8_splat(0x748f82ee) + w8
+        let t2_56 = (vrotr(a, 2) ^ vrotr(a, 13) ^ vrotr(a, 22)) + ((a & b) | (c & (a | b)))
+        d = d + t1_56
+        h = t1_56 + t2_56
+        w9 = w9 + (vrotr(w10, 7) ^ vrotr(w10, 18) ^ (w10 >>> 3)) + w2 + (vrotr(w7, 17) ^ vrotr(w7, 19) ^ (w7 >>> 10))
+        let t1_57 = g + (vrotr(d, 6) ^ vrotr(d, 11) ^ vrotr(d, 25)) + ((d & e) ^ vandnot(d, f)) + u32x8_splat(0x78a5636f) + w9
+        let t2_57 = (vrotr(h, 2) ^ vrotr(h, 13) ^ vrotr(h, 22)) + ((h & a) | (b & (h | a)))
+        c = c + t1_57
+        g = t1_57 + t2_57
+        w10 = w10 + (vrotr(w11, 7) ^ vrotr(w11, 18) ^ (w11 >>> 3)) + w3 + (vrotr(w8, 17) ^ vrotr(w8, 19) ^ (w8 >>> 10))
+        let t1_58 = f + (vrotr(c, 6) ^ vrotr(c, 11) ^ vrotr(c, 25)) + ((c & d) ^ vandnot(c, e)) + u32x8_splat(0x84c87814) + w10
+        let t2_58 = (vrotr(g, 2) ^ vrotr(g, 13) ^ vrotr(g, 22)) + ((g & h) | (a & (g | h)))
+        b = b + t1_58
+        f = t1_58 + t2_58
+        w11 = w11 + (vrotr(w12, 7) ^ vrotr(w12, 18) ^ (w12 >>> 3)) + w4 + (vrotr(w9, 17) ^ vrotr(w9, 19) ^ (w9 >>> 10))
+        let t1_59 = e + (vrotr(b, 6) ^ vrotr(b, 11) ^ vrotr(b, 25)) + ((b & c) ^ vandnot(b, d)) + u32x8_splat(0x8cc70208) + w11
+        let t2_59 = (vrotr(f, 2) ^ vrotr(f, 13) ^ vrotr(f, 22)) + ((f & g) | (h & (f | g)))
+        a = a + t1_59
+        e = t1_59 + t2_59
+        w12 = w12 + (vrotr(w13, 7) ^ vrotr(w13, 18) ^ (w13 >>> 3)) + w5 + (vrotr(w10, 17) ^ vrotr(w10, 19) ^ (w10 >>> 10))
+        let t1_60 = d + (vrotr(a, 6) ^ vrotr(a, 11) ^ vrotr(a, 25)) + ((a & b) ^ vandnot(a, c)) + u32x8_splat(0x90befffa) + w12
+        let t2_60 = (vrotr(e, 2) ^ vrotr(e, 13) ^ vrotr(e, 22)) + ((e & f) | (g & (e | f)))
+        h = h + t1_60
+        d = t1_60 + t2_60
+        w13 = w13 + (vrotr(w14, 7) ^ vrotr(w14, 18) ^ (w14 >>> 3)) + w6 + (vrotr(w11, 17) ^ vrotr(w11, 19) ^ (w11 >>> 10))
+        let t1_61 = c + (vrotr(h, 6) ^ vrotr(h, 11) ^ vrotr(h, 25)) + ((h & a) ^ vandnot(h, b)) + u32x8_splat(0xa4506ceb) + w13
+        let t2_61 = (vrotr(d, 2) ^ vrotr(d, 13) ^ vrotr(d, 22)) + ((d & e) | (f & (d | e)))
+        g = g + t1_61
+        c = t1_61 + t2_61
+        w14 = w14 + (vrotr(w15, 7) ^ vrotr(w15, 18) ^ (w15 >>> 3)) + w7 + (vrotr(w12, 17) ^ vrotr(w12, 19) ^ (w12 >>> 10))
+        let t1_62 = b + (vrotr(g, 6) ^ vrotr(g, 11) ^ vrotr(g, 25)) + ((g & h) ^ vandnot(g, a)) + u32x8_splat(0xbef9a3f7) + w14
+        let t2_62 = (vrotr(c, 2) ^ vrotr(c, 13) ^ vrotr(c, 22)) + ((c & d) | (e & (c | d)))
+        f = f + t1_62
+        b = t1_62 + t2_62
+        w15 = w15 + (vrotr(w0, 7) ^ vrotr(w0, 18) ^ (w0 >>> 3)) + w8 + (vrotr(w13, 17) ^ vrotr(w13, 19) ^ (w13 >>> 10))
+        let t1_63 = a + (vrotr(f, 6) ^ vrotr(f, 11) ^ vrotr(f, 25)) + ((f & g) ^ vandnot(f, h)) + u32x8_splat(0xc67178f2) + w15
+        let t2_63 = (vrotr(b, 2) ^ vrotr(b, 13) ^ vrotr(b, 22)) + ((b & c) | (d & (b | c)))
+        e = e + t1_63
+        a = t1_63 + t2_63
+        a = a + sa
+        b = b + sb
+        c = c + sc
+        d = d + sd
+        e = e + se
+        f = f + sf
+        g = g + sg
+        h = h + sh
+        blk = blk + 1
+    }
+    vstore(st, 0, a)
+    vstore(st, 8, b)
+    vstore(st, 16, c)
+    vstore(st, 24, d)
+    vstore(st, 32, e)
+    vstore(st, 40, f)
+    vstore(st, 48, g)
+    vstore(st, 56, h)
+    0
+}
+
+fn init_mb(st: u32[64], nmsg: i64) -> i64
+    requires { nmsg >= 1 && nmsg <= 8 }
+{
+    let mut m = 0
+    for m < nmsg {
+        st[(0 * nmsg + m) & 63] = 0x6a09e667
+        st[(1 * nmsg + m) & 63] = 0xbb67ae85
+        st[(2 * nmsg + m) & 63] = 0x3c6ef372
+        st[(3 * nmsg + m) & 63] = 0xa54ff53a
+        st[(4 * nmsg + m) & 63] = 0x510e527f
+        st[(5 * nmsg + m) & 63] = 0x9b05688c
+        st[(6 * nmsg + m) & 63] = 0x1f83d9ab
+        st[(7 * nmsg + m) & 63] = 0x5be0cd19
+        m = m + 1
+    }
+    0
+}
+
+fn init1(st: u32[8]) -> i64 {
+    st[0] = 0x6a09e667
+    st[1] = 0xbb67ae85
+    st[2] = 0x3c6ef372
+    st[3] = 0xa54ff53a
+    st[4] = 0x510e527f
+    st[5] = 0x9b05688c
+    st[6] = 0x1f83d9ab
+    st[7] = 0x5be0cd19
+    0
+}
+
+// Whether lane m of the multi-buffer state equals the scalar state of stream m.
+fn check_mb(msg: u32[4096], st: u32[64], nmsg: i64, nblk: i64) -> i64
+    requires { nmsg >= 1 && nmsg <= 8 && nblk >= 0 && nmsg * nblk * 16 <= 4096 }
+{
+    let one: u32[8] = 0
+    let mut ok = 1
+    let mut m = 0
+    for m < nmsg {
+        init1(one)
+        sha_scalar(msg, m * nblk * 16, nblk, one)
+        let mut i = 0
+        for i < 8 {
+            if one[i] != st[(i * nmsg + m) & 63] { ok = 0 }
+            i = i + 1
+        }
+        m = m + 1
+    }
+    ok
+}
+
+// MB/s of `bytes` in `ns` nanoseconds, then a newline.
+fn rate(ns: i64, bytes: i64) -> i64 {
+    print_int(bytes * 1000 / ns)
+    print("\n")
+    0
+}
+
+fn main() -> i64 {
+    let msg: u32[4096] = 0
+    let one: u32[8] = 0
+    let st: u32[64] = 0
+    // FIPS 180-4 "abc": one padded block, big-endian words.
+    msg[0] = 0x80636261
+    msg[15] = 0x18000000
+    init1(one)
+    sha_scalar(msg, 0, 1, one)
+    if one[0] != 0xba7816bf || one[7] != 0xf20015ad {
+        print("sha256 scalar WRONG\n")
+        return 1
+    }
+    let mut i = 0
+    let mut s = 12345
+    for i < 4096 {
+        s = (s * 1103515245 + 12345) & 0xffffffff
+        msg[i] = s
+        i = i + 1
+    }
+    init_mb(st, 4)
+    sha_sse(msg, st)
+    if check_mb(msg, st, 4, 64) == 0 {
+        print("sha256 sse WRONG\n")
+        return 1
+    }
+    let avx2 = cpu_has_avx2()
+    if cpu_has_avx2() {
+        init_mb(st, 8)
+        sha_avx2(msg, st)
+        if check_mb(msg, st, 8, 32) == 0 {
+            print("sha256 avx2 WRONG\n")
+            return 1
+        }
+    }
+    let reps = 400
+    let bytes = reps * 16384
+    let mut t = now_ns()
+    let mut k = 0
+    for k < reps {
+        sha_scalar(msg, 0, 256, one)
+        k = k + 1
+    }
+    print("sha256 scalar ")
+    rate(now_ns() - t, bytes)
+    t = now_ns()
+    k = 0
+    for k < reps {
+        sha_sse(msg, st)
+        k = k + 1
+    }
+    print("sha256 sse ")
+    rate(now_ns() - t, bytes)
+    if cpu_has_avx2() {
+        t = now_ns()
+        k = 0
+        for k < reps {
+            sha_avx2(msg, st)
+            k = k + 1
+        }
+        print("sha256 avx2 ")
+        rate(now_ns() - t, bytes)
+    }
+    0
+}

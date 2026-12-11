@@ -1,0 +1,321 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Repro (red): the engine's request reader dies of SIGSEGV (si_code SI_KERNEL, si_addr NULL) right
+// after its read(2) returns the 75 request bytes, before anything is written. Seen with strace on
+// a Linux x86_64 host:
+//   read(4, "GET /_ping HTTP/1.1\r\nHost: docker\r\nUser-Agent: curl/8.14.1\r\nAccept: */*\r\n\r\n", 4096) = 75
+//   --- SIGSEGV {si_signo=SIGSEGV, si_code=SI_KERNEL, si_addr=NULL} ---
+// Variants 1 to 4 (a helper returning *Bytes that reads into a u8[4096] stack buffer and loops on
+// a completion check) pass on a Linux x86_64 host: the read loop alone is not the trigger. Variants 5 to 9 call
+// the real functions of lib/any/cloud/engine/server.snd one step further each, over a socketpair
+// (no fork, no listener), so the first variant that dies names the step. The same shape is behind
+// the bug of lib/any/cloud/docker_request_reply_repro_test.snd. Each test runs in its own child,
+// so one crash does not hide the others.
+
+unsafe
+
+include "any/cloud/engine/server.snd"
+include "x86_64/linux/unix-socket.snd"
+include "x86_64/linux/testing.snd"
+
+let RR_REQ: string = "GET /_ping HTTP/1.1\r\nHost: docker\r\nUser-Agent: curl/8.14.1\r\nAccept: */*\r\n\r\n"
+
+// The reading end of a connected socketpair that already holds RR_REQ and is shut for writing.
+fn rr_loaded() -> fd {
+    let sv: u8[8]
+    for i in 0..8 { sv[i] = 0 }
+    unsafe {
+        if syscall(SYS_socketpair, 1, 1, 0, sv) < 0 { return fd_from_int(0 - 1) }
+        let a = sv[0] | (sv[1] << 8)
+        let b = sv[4] | (sv[5] << 8)
+        let req = bytes_from_str(RR_REQ)
+        unix_send_all(fd_from_int(b), bytes_data(req), bytes_len(req))
+        syscall(SYS_close, b)
+    }
+    fd_from_int(a)
+}
+
+// Variant 1: one read, no loop.
+
+// Variant 2: loop until the stream ends; the condition is a plain flag.
+fn rr_read_to_end(f: fd) -> *Bytes {
+    let raw = bytes_new()
+    let buf: u8[4096]
+    let mut open = 1
+    for open == 1 {
+        let got = unix_recv(f, buf, 4096)
+        if got <= 0 {
+            open = 0
+        } else {
+            for i in 0..4096 {
+                if i < got { bytes_push(raw, buf[i]) }
+            }
+        }
+    }
+    raw
+}
+
+// Variant 3: the loop condition also calls h1_find_crlfcrlf on the buffer being filled.
+fn rr_read_until_head(f: fd) -> *Bytes {
+    let raw = bytes_new()
+    let buf: u8[4096]
+    let mut open = 1
+    for open == 1 && h1_find_crlfcrlf(raw) < 0 {
+        let got = unix_recv(f, buf, 4096)
+        if got <= 0 {
+            open = 0
+        } else {
+            for i in 0..4096 {
+                if i < got { bytes_push(raw, buf[i]) }
+            }
+        }
+    }
+    raw
+}
+
+// Variant 4: the engine's own condition, engine_request_complete (which calls engine_header).
+fn rr_read_until_complete(f: fd) -> *Bytes {
+    let raw = bytes_new()
+    let buf: u8[4096]
+    let mut open = 1
+    for open == 1 && engine_request_complete(raw) == 0 {
+        let got = unix_recv(f, buf, 4096)
+        if got <= 0 {
+            open = 0
+        } else {
+            for i in 0..4096 {
+                if i < got { bytes_push(raw, buf[i]) }
+            }
+        }
+    }
+    raw
+}
+
+test "the socketpair hands out two descriptors above the standard streams" {
+    let f = rr_loaded()
+    assert(int_from_fd(f) >= 3)
+}
+
+test "variant 1: one read into a stack buffer returns the 75 bytes" {
+    let f = rr_loaded()
+    assert(int_from_fd(f) >= 3)
+    let rr_read_once = fn(f: fd) -> *Bytes {
+        let raw = bytes_new()
+        let buf: u8[4096]
+        let got = unix_recv(f, buf, 4096)
+        for i in 0..4096 {
+            if i < got { bytes_push(raw, buf[i]) }
+        }
+        raw
+    }
+    assert_eq(bytes_len(rr_read_once(f)), 75)
+}
+
+test "variant 2: reading to the end of the stream returns the 75 bytes" {
+    let f = rr_loaded()
+    assert(int_from_fd(f) >= 3)
+    assert_eq(bytes_len(rr_read_to_end(f)), 75)
+}
+
+test "variant 3: reading until the head ends returns the 75 bytes" {
+    let f = rr_loaded()
+    assert(int_from_fd(f) >= 3)
+    assert_eq(bytes_len(rr_read_until_head(f)), 75)
+}
+
+test "variant 4: reading until engine_request_complete returns the 75 bytes" {
+    let f = rr_loaded()
+    assert(int_from_fd(f) >= 3)
+    assert_eq(bytes_len(rr_read_until_complete(f)), 75)
+}
+
+test "engine_request_complete of the same 75 bytes built in memory is 1" {
+    assert_eq(engine_request_complete(bytes_from_str(RR_REQ)), 1)
+}
+
+// ── the real server.snd steps ───────────────────────────────────────────────────
+
+test "variant 5: engine_read_request returns the 75 bytes" {
+    let f = rr_loaded()
+    assert(int_from_fd(f) >= 3)
+    assert_eq(bytes_len(engine_read_request(f)), 75)
+}
+
+test "variant 6: engine_set_recv_timeout, then engine_read_request" {
+    let f = rr_loaded()
+    assert(int_from_fd(f) >= 3)
+    assert_eq(engine_set_recv_timeout(int_from_fd(f)), 0)
+    assert_eq(bytes_len(engine_read_request(f)), 75)
+}
+
+test "variant 7: what engine_read_request returns is complete" {
+    let f = rr_loaded()
+    assert(int_from_fd(f) >= 3)
+    let raw = engine_read_request(f)
+    assert_eq(engine_request_complete(raw), 1)
+}
+
+test "variant 8: engine_handle answers what engine_read_request returns" {
+    let f = rr_loaded()
+    assert(int_from_fd(f) >= 3)
+    let raw = engine_read_request(f)
+    let resp = engine_handle(engine_new(), raw)
+    assert(bytes_len(resp) > 100)
+}
+
+test "variant 9: engine_handle with an Engine made before the read" {
+    let e = engine_new()
+    let f = rr_loaded()
+    assert(int_from_fd(f) >= 3)
+    let raw = engine_read_request(f)
+    let resp = engine_handle(e, raw)
+    assert(bytes_len(resp) > 100)
+}
+
+test "variant 10: engine_handle of a request built in memory, Engine made first" {
+    let e = engine_new()
+    let resp = engine_handle(e, bytes_from_str(RR_REQ))
+    assert(bytes_len(resp) > 100)
+}
+
+// ── how engine_serve_one composes the steps (variants 5 to 10 pass) ──────
+
+// engine_serve_one's body after accept: the response chosen by an `if` expression whose branches
+// are calls returning *Bytes, with the Engine as a parameter.
+fn rr_answer_ifexpr(e: Engine, f: fd) -> *Bytes {
+    let raw = engine_read_request(f)
+    let resp = if engine_request_complete(raw) == 1 {
+        engine_handle(e, raw)
+    } else {
+        engine_error("400 Bad Request", bytes_from_str("incomplete or oversized request"))
+    }
+    resp
+}
+
+// The same with an `if` statement assigning a mutable local.
+
+test "variant 11: the if-expression body, Engine bound to a local first" {
+    let e = engine_new()
+    let f = rr_loaded()
+    assert(int_from_fd(f) >= 3)
+    assert(bytes_len(rr_answer_ifexpr(e, f)) > 100)
+}
+
+test "variant 12: the if-expression body, engine_new() passed straight as the argument" {
+    let f = rr_loaded()
+    assert(int_from_fd(f) >= 3)
+    assert(bytes_len(rr_answer_ifexpr(engine_new(), f)) > 100)
+}
+
+test "variant 13: the if-statement body, engine_new() passed straight as the argument" {
+    let f = rr_loaded()
+    assert(int_from_fd(f) >= 3)
+    let rr_answer_ifstmt = fn(e: *Engine, f: fd) -> *Bytes {
+        let raw = engine_read_request(f)
+        let mut resp = bytes_new()
+        if engine_request_complete(raw) == 1 {
+            resp = engine_handle(e, raw)
+        } else {
+            resp = engine_error("400 Bad Request", bytes_from_str("incomplete or oversized request"))
+        }
+        resp
+    }
+    assert(bytes_len(rr_answer_ifstmt(engine_new(), f)) > 100)
+}
+
+// ── the reply write (variants 11 to 13 pass; strace shows no write(2) before the crash) ──
+
+// Like rr_loaded, but the peer stays open (only shut for writing, as the server test's client
+// does), so a reply can be written back without EPIPE.
+fn rr_loaded_open_peer() -> fd {
+    let sv: u8[8]
+    for i in 0..8 { sv[i] = 0 }
+    unsafe {
+        if syscall(SYS_socketpair, 1, 1, 0, sv) < 0 { return fd_from_int(0 - 1) }
+        let a = sv[0] | (sv[1] << 8)
+        let b = sv[4] | (sv[5] << 8)
+        let req = bytes_from_str(RR_REQ)
+        unix_send_all(fd_from_int(b), bytes_data(req), bytes_len(req))
+        syscall(SYS_shutdown, b, 1)
+    }
+    fd_from_int(a)
+}
+
+// engine_serve_one's tail as written: the if-expression result, then
+// unix_send_all(f, bytes_data(resp), bytes_len(resp)) with the calls straight in the arguments.
+
+// The same, with the slice and the length bound to locals before the call.
+
+// The whole engine_serve_one body inline: the if-expression in the same function as the send.
+
+test "variant 14: the reply sent with bytes_data(resp) straight in the arguments" {
+    let e = engine_new()
+    let f = rr_loaded_open_peer()
+    assert(int_from_fd(f) >= 3)
+    let rr_reply_direct = fn(e: *Engine, f: fd) -> i64 {
+        let resp = rr_answer_ifexpr(e, f)
+        unix_send_all(f, bytes_data(resp), bytes_len(resp))
+    }
+    assert_eq(rr_reply_direct(e, f), 0)
+}
+
+test "variant 15: the reply sent with the slice and length bound to locals" {
+    let e = engine_new()
+    let f = rr_loaded_open_peer()
+    assert(int_from_fd(f) >= 3)
+    let rr_reply_bound = fn(e: *Engine, f: fd) -> i64 {
+        let resp = rr_answer_ifexpr(e, f)
+        let data: u8[] = bytes_data(resp)
+        let n = bytes_len(resp)
+        unix_send_all(f, data, n)
+    }
+    assert_eq(rr_reply_bound(e, f), 0)
+}
+
+test "variant 16: engine_serve_one's body inline, if-expression and send in one function" {
+    let e = engine_new()
+    let f = rr_loaded_open_peer()
+    assert(int_from_fd(f) >= 3)
+    let rr_reply_inline = fn(e: *Engine, f: fd) -> i64 {
+        engine_set_recv_timeout(int_from_fd(f))
+        let raw = engine_read_request(f)
+        let resp = if engine_request_complete(raw) == 1 {
+            engine_handle(e, raw)
+        } else {
+            engine_error("400 Bad Request", bytes_from_str("incomplete or oversized request"))
+        }
+        unix_send_all(f, bytes_data(resp), bytes_len(resp))
+    }
+    assert_eq(rr_reply_inline(e, f), 0)
+}
+
+// engine_serve_one's body exactly, minus the accept: the descriptor arrives as an i64, with the
+// early `return afd` before the if-expression.
+fn rr_serve_like(e: Engine, afd: i64) -> i64 {
+    if afd < 0 { return afd }
+    engine_set_recv_timeout(afd)
+    let f = fd_from_int(afd)
+    let raw = engine_read_request(f)
+    let resp = if engine_request_complete(raw) == 1 {
+        engine_handle(e, raw)
+    } else {
+        engine_error("400 Bad Request", bytes_from_str("incomplete or oversized request"))
+    }
+    unix_send_all(f, bytes_data(resp), bytes_len(resp))
+    unix_close(f)
+    0
+}
+
+test "variant 17: engine_serve_one's body with the early return, descriptor as an i64" {
+    let e = engine_new()
+    let f = rr_loaded_open_peer()
+    assert(int_from_fd(f) >= 3)
+    assert_eq(rr_serve_like(e, int_from_fd(f)), 0)
+}
+
+test "variant 18: variant 17 with engine_new() passed straight as the argument" {
+    let f = rr_loaded_open_peer()
+    assert(int_from_fd(f) >= 3)
+    assert_eq(rr_serve_like(engine_new(), int_from_fd(f)), 0)
+}

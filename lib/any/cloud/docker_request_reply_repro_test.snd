@@ -1,0 +1,87 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Regression test: a forked child reads a request from a unix socket (recv into a stack buffer,
+// bytes pushed into a *Bytes) and then writes a reply; the parent must read the whole reply.
+// The failure it guards against: the child exits 0, yet the parent's receive loop reads 0 bytes,
+// while the same round trip without the request read in the child reads every byte. The fake
+// servers of docker_test.snd and podman_test.snd have this shape.
+
+unsafe
+
+include "any/cloud/docker.snd"
+include "x86_64/linux/testing.snd"
+
+
+fn probe_read_request(afd: i64) -> *Bytes {
+    let raw = bytes_new()
+    let buf: u8[4096]
+    let mut open = 1
+    for open == 1 && h1_find_crlfcrlf(raw) < 0 {
+        let r = unix_recv(fd_from_int(afd), buf, 4096)
+        if r <= 0 {
+            open = 0
+        } else {
+            for i in 0..4096 {
+                if i < r { bytes_push(raw, buf[i]) }
+            }
+        }
+    }
+    raw
+}
+
+
+test "probe: a child that reads the request then replies: the parent reads the whole reply" {
+    let path: string = "/tmp/sond-probe-req.sock"
+    let probe_listen = fn(path: string) -> i64 {
+        unsafe {
+            syscall(SYS_unlink, path.utf8)
+            let sa: u8[110]
+            let salen = unix_sockaddr_len(path)
+            unix_sockaddr_fill(sa, path)
+            let lsn = syscall(SYS_socket, 1, 1, 0)
+            if lsn < 0 { return 0 - 1 }
+            if syscall(SYS_bind, lsn, sa, salen) < 0 { return 0 - 1 }
+            if syscall(SYS_listen, lsn, 8) < 0 { return 0 - 1 }
+        }
+        lsn
+    }
+    let lsn = probe_listen(path)
+    assert(lsn > 0)
+    unsafe { let pid = syscall(SYS_fork) }
+    let probe_serve = fn(lsn: i64) -> i64 {
+        unsafe {
+            let afd = syscall(SYS_accept, lsn, 0, 0)
+            if afd < 0 { return 1 }
+            let req = probe_read_request(afd)
+            if bytes_len(req) < 1 { return 3 }
+            let msg = bytes_from_str("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
+            let w = unix_send_all(fd_from_int(afd), bytes_data(msg), bytes_len(msg))
+            syscall(SYS_close, afd)
+        }
+        if w < 0 { return 2 }
+        0
+    }
+    unsafe {
+        if pid == 0 { syscall(SYS_exit, probe_serve(lsn)) }
+        let f = unix_connect(path)
+        assert(fd_is_valid(f))
+        let req = bytes_from_str("GET /_ping HTTP/1.1\r\nHost: x\r\n\r\n")
+        let sent = unix_send_all(f, bytes_data(req), bytes_len(req))
+        assert_eq(sent, 0)
+        let raw = bytes_new()
+        let buf: u8[4096]
+        let mut got = unix_recv(f, buf, 4096)
+        for got > 0 {
+            for i in 0..4096 {
+                if i < got { bytes_push(raw, buf[i]) }
+            }
+            got = unix_recv(f, buf, 4096)
+        }
+        unix_close(f)
+        let st: i64[1]
+        syscall(SYS_wait4, pid, st, 0, 0)
+        assert_eq(*(st as *u32) >>> 8, 0)
+    }
+    assert_eq(bytes_len(raw), 40)
+}

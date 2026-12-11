@@ -1,0 +1,26 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Repro (red): returning the integer result of a syscall that was given int_from_ptr of a stack
+// view is refused: "`return` hands out the stack view `sa`, which lives only as long as the
+// function does". The result is the kernel's return value (a descriptor or -errno), not the view.
+// The same syscall made in a helper that takes the address as an i64 parameter compiles (the shape
+// of unix_socket_connect in lib/x86_64/linux/unix-socket.snd). Met in lib/any/cloud/engine/server.snd
+// engine_listen (bind of a sockaddr_un on the stack).
+
+unsafe
+
+include "x86_64/linux/syscall-nums.snd"
+include "x86_64/linux/testing.snd"
+
+// uname(2) into a stack buffer; returns the syscall's result, 0 on success.
+
+test "the result of a syscall given a stack view's address may be returned" {
+    let sr_uname_status = fn() -> i64 {
+        let u: u8[390]
+        unsafe { let r = syscall(SYS_uname, u) }
+        if r < 0 { return r }
+        r
+    }
+    assert_eq(sr_uname_status(), 0)
+}

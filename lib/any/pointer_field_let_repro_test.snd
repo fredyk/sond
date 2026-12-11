@@ -1,0 +1,32 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// A local bound without a type to a pointer field, then read through its fields: the local takes
+// the field's struct, as json.snd's `let mut e = node.first` followed by `e = e.next` needs.
+
+include "x86_64/linux/heap.snd"
+include "x86_64/linux/testing.snd"
+
+struct Node {
+    tag: i64,
+    next: *Node,
+}
+
+
+test "a let bound to a pointer field of a parameter reads the struct's fields" {
+    let a = heap_alloc(16) as *Node
+    let b = heap_alloc(16) as *Node
+    let c = heap_alloc(16) as *Node
+    a.tag = 1
+    a.next = b
+    b.tag = 2
+    b.next = c
+    c.tag = 9
+    c.next = c
+    let second_tag = fn(n: *Node) -> i64 {
+        let mut e = n.next
+        e = e.next
+        e.tag
+    }
+    assert_eq(second_tag(a), 9)
+}

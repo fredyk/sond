@@ -1,0 +1,51 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// A slice field holding a HEAP buffer, read through a field chain or a local and passed to a u8[n]
+// parameter, must hand over the bytes of that buffer. The shape is json.snd's parsed keys: an entry
+// whose text was set from a copying function, then compared with span_eq / span_cmp.
+
+include "any/text.snd"
+include "any/strings.snd"
+include "x86_64/linux/heap.snd"
+include "x86_64/linux/testing.snd"
+
+struct Item {
+    text: u8[],
+    next: *Item,
+}
+
+fn copy_text(s: string) -> u8[] {
+    let n = strlen(s.utf8)
+    let b = heap_alloc(n)
+    for i in 0..b.len {
+        b[i] = text_byte(s, i)
+    }
+    b
+}
+
+fn lead(v: u8[n], n: i64) -> i64 {
+    if n < 1 { return -1 }
+    v[0]
+}
+
+fn second_lead(head: Item) -> i64 {
+    lead(head.next.text, head.next.text.len)
+}
+
+test "a heap slice field reached through a chain, passed to a u8[n] parameter, hands over its bytes" {
+    let head = heap_alloc(32) as *Item
+    let tail = heap_alloc(32) as *Item
+    tail.text = copy_text("AB")
+    head.next = tail
+    assert_eq(second_lead(head), 65)
+}
+
+test "a heap slice field read through a local, passed to a u8[n] parameter, hands over its bytes" {
+    let head = heap_alloc(32) as *Item
+    let tail = heap_alloc(32) as *Item
+    tail.text = copy_text("AB")
+    head.next = tail
+    let k = head.next.text
+    assert_eq(lead(k, k.len), 65)
+}

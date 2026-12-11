@@ -1,0 +1,79 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Repro (no sockets, no Docker code): a function returns a call whose arguments are slice-returning
+// calls, from inside an `if`, and ends with another call of the same shape. The `if` branch must
+// return the value of its own call; the trailing expression must not change it.
+include "x86_64/linux/bytes.snd"
+include "x86_64/linux/testing.snd"
+
+fn take(p: u8[], n: i64) -> i64 {
+    n
+}
+
+fn pick(kind: i64, b: Bytes) -> i64 {
+    if kind == 2 { return take(bytes_data(b), bytes_len(b)) }
+    take(bytes_data(b), bytes_len(b) + 1)
+}
+
+test "an early return of a call with slice-call arguments gives that call's value" {
+    assert_eq(pick(2, bytes_from_str("abc")), 3)
+}
+
+test "the fall-through call with slice-call arguments gives its own value" {
+    assert_eq(pick(3, bytes_from_str("abc")), 4)
+}
+
+struct Client { kind: i64, path: string, ip: i64, port: i64, raw: *Bytes }
+
+fn make_client(kind: i64, raw: *Bytes) -> *Client {
+    let c: *Client = heap_alloc(40) as *Client
+    c.kind = kind
+    c.path = "/x"
+    c.ip = 0
+    c.port = 0
+    c.raw = raw
+    c
+}
+
+fn name_len(s: string) -> i64 {
+    7
+}
+
+// The shape of docker_open: two early returns, then a trailing call on a string field.
+fn open_like(c: Client) -> i64 {
+    if c.kind == 1 { return 11 }
+    if c.kind == 2 { return take(bytes_data(c.raw), bytes_len(c.raw)) }
+    name_len(c.path)
+}
+
+test "a heap client of kind 2 returns the early-return call's value through the two-branch shape" {
+    assert_eq(open_like(make_client(2, bytes_from_str("abc"))), 3)
+}
+
+test "a heap client of kind 3 falls through to the trailing call" {
+    assert_eq(open_like(make_client(3, bytes_from_str("abc"))), 7)
+}
+
+fn take_fd(p: u8[], n: i64) -> fd {
+    fd_from_int(n)
+}
+
+fn name_fd(s: string) -> fd {
+    fd_from_int(7)
+}
+
+// The shape of docker_open: returns fd, two early returns, then a trailing call on a string field.
+fn open_fd_like(c: Client) -> fd {
+    if c.kind == 1 { return fd_from_int(11) }
+    if c.kind == 2 { return take_fd(bytes_data(c.raw), bytes_len(c.raw)) }
+    name_fd(c.path)
+}
+
+test "an fd-returning two-branch function returns the early-return call's fd for kind 2" {
+    assert_eq(int_from_fd(open_fd_like(make_client(2, bytes_from_str("abc")))), 3)
+}
+
+test "an fd-returning two-branch function falls through to the trailing fd call for kind 3" {
+    assert_eq(int_from_fd(open_fd_like(make_client(3, bytes_from_str("abc")))), 7)
+}

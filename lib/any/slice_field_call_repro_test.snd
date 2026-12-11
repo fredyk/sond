@@ -1,0 +1,29 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Minimal repro for the compiler panic "a slice field takes a slice literal, ptr_from_int(addr,
+// len), or a slice variable or field, not Call(...)" (desugar.rs slice_field_stores). Assigning
+// the slice a call returns to a slice field through a pointer is refused by the desugar pass,
+// and the process dies with exit 101 and no message. json.snd does this in json_new_str.
+
+include "x86_64/linux/heap.snd"
+include "x86_64/linux/testing.snd"
+
+struct Box {
+    t: u8[],
+    n: i64,
+}
+
+fn one_byte() -> u8[] {
+    heap_alloc(1)
+}
+
+fn fill(b: *Box) {
+    b.t = one_byte()
+}
+
+test "a slice field takes the slice that a call returns" {
+    let b = heap_alloc(24) as *Box
+    fill(b)
+    assert_eq(b.t.len, 1)
+}

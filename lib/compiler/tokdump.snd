@@ -1,0 +1,221 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// The token dump of RFC-0020 §6.1, from the Sond lexer: reads a source file on stdin and prints
+// one `LINE:COL Kind[ payload]` line per token, then `end N`; `error LINE:COL` for a refused
+// character, `error panic` for an integer literal that does not fit. The Rust side of the same
+// dump is compiler/tests/selfhost/dump.rs, and compiler/tests/selfhost_lexer.rs compares them.
+
+include "lexer.snd"
+include "x86_64/linux/syscall-nums.snd"
+include "x86_64/linux/os.snd"
+
+fn put(out: *Bytes, s: string) { bytes_append_str(out, s) }
+
+// Signed decimal, i64::MIN included (it has no positive counterpart, so digits are taken from
+// the negative side).
+wrapping fn put_int(out: *Bytes, n: i64) {
+    if n == 0 {
+        bytes_push(out, 48)
+        return
+    }
+    let digits: *Bytes = bytes_new()
+    let mut v = if n < 0 { n } else { 0 - n }
+    for v != 0 {
+        bytes_push(digits, 48 - (v % 10))
+        v = v / 10
+    }
+    if n < 0 { bytes_push(out, 45) }
+    let mut i = bytes_len(digits)
+    for i > 0 {
+        bytes_push(out, bytes_get(digits, i - 1))
+        i = i - 1
+    }
+}
+
+fn hex_digit(d: i64) -> i64 { if d < 10 { 48 + d } else { 87 + d } }
+
+// A byte string between double quotes: printable ASCII except `"` and `\` as itself, every
+// other byte as \xHH.
+pub fn put_quoted(out: *Bytes, s: Bytes) {
+    bytes_push(out, 34)
+    for i in 0..bytes_len(s) {
+        let b = bytes_get(s, i)
+        if b >= 32 && b < 127 && b != 34 && b != 92 {
+            bytes_push(out, b)
+        } else {
+            bytes_push(out, 92)
+            bytes_push(out, 120)
+            bytes_push(out, hex_digit(b >> 4))
+            bytes_push(out, hex_digit(b & 15))
+        }
+    }
+    bytes_push(out, 34)
+}
+
+// The Rust `Token` variant name of a kind.
+pub fn put_kind(out: *Bytes, k: i64) {
+    if k == TK_INT { put(out, "Int") }
+    if k == TK_DECIMAL { put(out, "Decimal") }
+    if k == TK_STR { put(out, "Str") }
+    if k == TK_BOOL { put(out, "Bool") }
+    if k == TK_IDENT { put(out, "Ident") }
+    if k == TK_SEMICOLON { put(out, "Semicolon") }
+    if k == TK_PLUS { put(out, "Plus") }
+    if k == TK_PLUS_PLUS { put(out, "PlusPlus") }
+    if k == TK_QUESTION { put(out, "Question") }
+    if k == TK_MINUS { put(out, "Minus") }
+    if k == TK_STAR { put(out, "Star") }
+    if k == TK_SLASH { put(out, "Slash") }
+    if k == TK_PERCENT { put(out, "Percent") }
+    if k == TK_CARET { put(out, "Caret") }
+    if k == TK_TILDE { put(out, "Tilde") }
+    if k == TK_TILDE_TILDE { put(out, "TildeTilde") }
+    if k == TK_SHL { put(out, "Shl") }
+    if k == TK_SHR { put(out, "Shr") }
+    if k == TK_LSHR { put(out, "LShr") }
+    if k == TK_EQ { put(out, "Eq") }
+    if k == TK_EQEQ { put(out, "EqEq") }
+    if k == TK_NE { put(out, "Ne") }
+    if k == TK_LT { put(out, "Lt") }
+    if k == TK_LE { put(out, "Le") }
+    if k == TK_GT { put(out, "Gt") }
+    if k == TK_GE { put(out, "Ge") }
+    if k == TK_ARROW { put(out, "Arrow") }
+    if k == TK_FAT_ARROW { put(out, "FatArrow") }
+    if k == TK_AMP { put(out, "Amp") }
+    if k == TK_AMP_AMP { put(out, "AmpAmp") }
+    if k == TK_PIPE { put(out, "Pipe") }
+    if k == TK_PIPE_PIPE { put(out, "PipePipe") }
+    if k == TK_DOT { put(out, "Dot") }
+    if k == TK_DOT_DOT { put(out, "DotDot") }
+    if k == TK_LPAREN { put(out, "LParen") }
+    if k == TK_RPAREN { put(out, "RParen") }
+    if k == TK_LBRACE { put(out, "LBrace") }
+    if k == TK_RBRACE { put(out, "RBrace") }
+    if k == TK_LBRACKET { put(out, "LBracket") }
+    if k == TK_RBRACKET { put(out, "RBracket") }
+    if k == TK_COMMA { put(out, "Comma") }
+    if k == TK_COLON { put(out, "Colon") }
+    if k == TK_HASH { put(out, "Hash") }
+    if k == TK_TEST { put(out, "Test") }
+    if k == TK_LET_KW { put(out, "Let") }
+    if k == TK_FN_KW { put(out, "Fn") }
+    if k == TK_INTERRUPT_KW { put(out, "Interrupt") }
+    if k == TK_WRAPPING_KW { put(out, "Wrapping") }
+    if k == TK_STRUCT_KW { put(out, "Struct") }
+    if k == TK_SPAWN_KW { put(out, "Spawn") }
+    if k == TK_FORK_KW { put(out, "Fork") }
+    if k == TK_PAR_KW { put(out, "Par") }
+    if k == TK_GRAPH_KW { put(out, "Graph") }
+    if k == TK_ENUM_KW { put(out, "Enum") }
+    if k == TK_USE_KW { put(out, "Use") }
+    if k == TK_AS_KW { put(out, "As") }
+    if k == TK_MATCH_KW { put(out, "Match") }
+    if k == TK_IMPL_KW { put(out, "Impl") }
+    if k == TK_PUB_KW { put(out, "Pub") }
+    if k == TK_PRIV_KW { put(out, "Priv") }
+    if k == TK_REQUIRES_KW { put(out, "Requires") }
+    if k == TK_WHERE_KW { put(out, "Where") }
+    if k == TK_ENSURES_KW { put(out, "Ensures") }
+    if k == TK_INVARIANT_KW { put(out, "Invariant") }
+    if k == TK_EFFECTS_KW { put(out, "Effects") }
+    if k == TK_RETURN_KW { put(out, "Return") }
+    if k == TK_IF_KW { put(out, "If") }
+    if k == TK_ELSE_KW { put(out, "Else") }
+    if k == TK_FOR_KW { put(out, "For") }
+    if k == TK_WHILE_KW { put(out, "While") }
+    if k == TK_BREAK_KW { put(out, "Break") }
+    if k == TK_CONTINUE_KW { put(out, "Continue") }
+    if k == TK_NOT_KW { put(out, "Not") }
+    if k == TK_IMPLIES_KW { put(out, "Implies") }
+    if k == TK_IN_KW { put(out, "In") }
+}
+
+// The whole dump of `src`.
+pub fn tok_dump(src: *Bytes) -> *Bytes {
+    let out: *Bytes = bytes_new()
+    let l: *Lexer = lexer_new(src)
+    lexer_run(l)
+    if l.err == LX_ERR_CHAR {
+        put(out, "error ")
+        put_int(out, l.err_line)
+        bytes_push(out, 58)
+        put_int(out, l.err_col)
+        bytes_push(out, 10)
+        return out
+    }
+    if l.err != LX_OK {
+        put(out, "error panic\n")
+        return out
+    }
+    let t: *Toks = l.toks
+    let n = tok_count(t)
+    for i in 0..n {
+        let k = tok_kind(t, i)
+        put_int(out, tok_line(t, i))
+        bytes_push(out, 58)
+        put_int(out, tok_col(t, i))
+        bytes_push(out, 32)
+        put_kind(out, k)
+        if k == TK_INT {
+            bytes_push(out, 32)
+            put_int(out, tok_val(t, i))
+        }
+        if k == TK_BOOL {
+            if tok_val(t, i) == 1 { put(out, " true") } else { put(out, " false") }
+        }
+        if k == TK_IDENT || k == TK_DECIMAL {
+            bytes_push(out, 32)
+            bytes_append(out, tok_text(t, i))
+        }
+        if k == TK_STR {
+            bytes_push(out, 32)
+            put_quoted(out, tok_text(t, i))
+        }
+        bytes_push(out, 10)
+    }
+    put(out, "end ")
+    put_int(out, n)
+    bytes_push(out, 10)
+    out
+}
+
+// Everything on stdin.
+fn read_stdin() -> *Bytes {
+    let src: *Bytes = bytes_new()
+    let chunk: u8[4096]
+    for {
+        let n = os_read(0, chunk, 4096)
+        if n <= 0 { break }
+        for i in 0..4096 {
+            if i >= n { break }
+            bytes_push(src, chunk[i])
+        }
+    }
+    src
+}
+
+// Writes all of `b` to stdout.
+fn write_stdout(b: Bytes) {
+    let chunk: u8[4096]
+    let total = bytes_len(b)
+    let mut at = 0
+    for at < total {
+        let mut n = 0
+        for i in 0..4096 {
+            if at + i >= total { break }
+            chunk[i] = bytes_get(b, at + i)
+            n = n + 1
+        }
+        os_write(1, chunk, n)
+        at = at + n
+    }
+}
+
+fn main() -> i64 {
+    let src: *Bytes = read_stdin()
+    let out: *Bytes = tok_dump(src)
+    write_stdout(out)
+    0
+}

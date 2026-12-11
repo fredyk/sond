@@ -1,0 +1,30 @@
+# Commit lint: the release version is computed from Conventional Commits prefixes, so a pull
+# request's title (the subject of a squash merge) and each of its commits must carry one.
+# See ci/release/check-commit-title.sh for the accepted form.
+name: commit-lint
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+
+permissions:
+  contents: read
+
+jobs:
+  commit-lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Title and commits follow Conventional Commits
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          subjects=("$TITLE")
+          while IFS= read -r s; do subjects+=("$s"); done < <(git log --no-merges --format=%s "$BASE..$HEAD")
+          ci/release/check-commit-title.sh "${subjects[@]}"

@@ -1,0 +1,55 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Repro: engine_request_complete returned 0 for a complete request it should answer 1 for. Its
+// shape: a call, an early `return 0`, a second call, an early `return 1`, and an if-expression
+// as the tail value. Each variant here strips one more piece.
+include "x86_64/linux/bytes.snd"
+include "x86_64/linux/testing.snd"
+
+fn er_find(b: Bytes, c: i64) -> i64 {
+    let mut k = 0 - 1
+    for i in 0..bytes_len(b) {
+        if k < 0 && bytes_get(b, i) == c { k = i }
+    }
+    k
+}
+
+fn er_neg(b: Bytes) -> i64 {
+    0 - bytes_len(b)
+}
+
+test "find returns the index of the first slash" {
+    assert_eq(er_find(bytes_from_str("ab/c"), 47), 2)
+}
+
+test "one early return not taken, then the tail value" {
+    let er_one_return = fn(b: *Bytes) -> i64 {
+        let head_end = er_find(b, 47)
+        if head_end < 0 { return 0 }
+        1
+    }
+    assert_eq(er_one_return(bytes_from_str("ab/c")), 1)
+}
+
+test "two early returns, the second taken" {
+    let er_two_returns = fn(b: *Bytes) -> i64 {
+        let head_end = er_find(b, 47)
+        if head_end < 0 { return 0 }
+        let cl = er_neg(b)
+        if cl < 0 { return 1 }
+        2
+    }
+    assert_eq(er_two_returns(bytes_from_str("ab/c")), 1)
+}
+
+test "the engine_request_complete shape returns 1 through its second early return" {
+    let er_complete = fn(b: *Bytes) -> i64 {
+        let head_end = er_find(b, 47)
+        if head_end < 0 { return 0 }
+        let cl = er_neg(b)
+        if cl < 0 { return 1 }
+        if bytes_len(b) >= head_end + 4 + cl { 1 } else { 0 }
+    }
+    assert_eq(er_complete(bytes_from_str("ab/c")), 1)
+}

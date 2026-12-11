@@ -1,0 +1,280 @@
+# Release: build sondc and sond for Linux (x86-64 and arm64) and the standard library from a release
+# tag, smoke-test every build, and publish what passed to dist.sond.dev as signed,
+# content-addressed packages:
+#
+#   sondc-linux-amd64, sondc-linux-arm64  bin/sondc and bin/sond, static musl binaries
+#   sond-stdlib                           lib/sond (no tests), Sond.md and the man pages
+#
+# Started by a published GitHub Release, by the versioning workflow (release-please.yml) when it
+# creates a release, or by hand (workflow_dispatch, a dry run unless told otherwise). Every job runs
+# on GitHub-hosted runners. Only the publish job sees a secret, and only when it publishes.
+# See docs/release-process.md.
+name: release
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to build (vX.Y.Z, must match compiler/Cargo.toml)
+        required: true
+        type: string
+      dry_run:
+        description: Build, smoke-test and check against dist.sond.dev, but publish nothing
+        type: boolean
+        default: true
+  workflow_call:
+    inputs:
+      tag:
+        description: Release tag to build (vX.Y.Z, must match compiler/Cargo.toml)
+        required: true
+        type: string
+      dry_run:
+        description: Build, smoke-test and check against dist.sond.dev, but publish nothing
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event.release.tag_name || inputs.tag }}
+  cancel-in-progress: false
+
+env:
+  # Pinned, so a re-run of the same tag rebuilds the same bytes. 1.93 and later link musl 1.2.5.
+  RUSTUP_TOOLCHAIN: 1.100.1
+  # The sond-distro-pkg commit whose sondpkg checks the bundles before anything is published.
+  SONDPKG_COMMIT: 82d248273695022c2ac52bb958a98d6ce51bb1fa
+  # The library test every target runs with `sond test` in its smoke test.
+  SMOKE_TEST_FILE: lib/any/words_test.snd
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+      version: ${{ steps.release.outputs.version }}
+      commit: ${{ steps.release.outputs.commit }}
+      dry_run: ${{ steps.release.outputs.dry_run }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ github.event.release.tag_name || inputs.tag }}
+          persist-credentials: false
+      - name: The tag matches the compiler version
+        id: release
+        env:
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+          # A published Release publishes; a call or a manual run only when dry_run is false.
+          DRY_RUN: ${{ (github.event_name == 'release' || inputs.dry_run == false) && 'false' || 'true' }}
+        run: |
+          version=$(ci/release/check-version.sh "$TAG" compiler/Cargo.toml)
+          {
+            echo "tag=$TAG"
+            echo "version=$version"
+            echo "commit=$(git rev-parse HEAD)"
+            echo "dry_run=$DRY_RUN"
+          } >>"$GITHUB_OUTPUT"
+          echo "release $TAG: version $version, commit $(git rev-parse HEAD), dry run: $DRY_RUN"
+
+  build:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [linux-amd64, linux-arm64]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Rust toolchain
+        id: rust
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal \
+            --target x86_64-unknown-linux-musl --target aarch64-unknown-linux-musl
+          echo "version=$(rustc -V | cut -d' ' -f2)" >>"$GITHUB_OUTPUT"
+      - name: Cross linker for arm64
+        if: matrix.target == 'linux-arm64'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends gcc-aarch64-linux-gnu
+      - id: package
+        uses: fredyk/sond-build-action@v1
+        with:
+          name: sondc-${{ matrix.target }}
+          version: ${{ needs.prepare.outputs.version }}
+          license: Apache-2.0
+          upstream: github.com/${{ github.repository }}@${{ needs.prepare.outputs.commit }}
+          linkage: static musl 1.2.5 (MIT) and Rust std, rustc ${{ steps.rust.outputs.version }}
+          license-files: |
+            LICENSE=share/licenses/sondc-${{ matrix.target }}/COPYING
+            NOTICE
+          build: ci/release/build-compiler.sh ${{ matrix.target }} "$SOND_PAYLOAD/bin"
+          upload-artifact: "false"
+      # An artifact does not keep file modes, and the bundle's hash covers them: it travels as a tar.
+      - name: Keep the bundle
+        env:
+          BUNDLE: ${{ steps.package.outputs.bundle }}
+        run: tar -C "$(dirname "$BUNDLE")" -cf "$RUNNER_TEMP/bundle.tar" "$(basename "$BUNDLE")"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bundle-sondc-${{ matrix.target }}
+          path: ${{ runner.temp }}/bundle.tar
+          if-no-files-found: error
+          retention-days: 14
+
+  stdlib:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          fetch-depth: 0
+          persist-credentials: false
+      - id: package
+        uses: fredyk/sond-build-action@v1
+        with:
+          name: sond-stdlib
+          version: ${{ needs.prepare.outputs.version }}
+          license: Apache-2.0
+          upstream: github.com/${{ github.repository }}@${{ needs.prepare.outputs.commit }}
+          linkage: "none: Sond source library, architecture independent"
+          license-files: |
+            LICENSE=share/licenses/sond-stdlib/COPYING
+            NOTICE
+          build: ci/release/stage-stdlib-package.sh . "$SOND_PAYLOAD"
+          upload-artifact: "false"
+      - name: Keep the bundle
+        env:
+          BUNDLE: ${{ steps.package.outputs.bundle }}
+        run: tar -C "$(dirname "$BUNDLE")" -cf "$RUNNER_TEMP/bundle.tar" "$(basename "$BUNDLE")"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bundle-sond-stdlib
+          path: ${{ runner.temp }}/bundle.tar
+          if-no-files-found: error
+          retention-days: 14
+
+  smoke:
+    needs: [prepare, build, stdlib]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [linux-amd64, linux-arm64]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: bundle-*
+          path: ${{ runner.temp }}/artifacts
+      - name: qemu-user for arm64
+        if: matrix.target == 'linux-arm64'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends qemu-user
+      - name: Smoke test
+        env:
+          TARGET: ${{ matrix.target }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          b="$RUNNER_TEMP/bundles"
+          mkdir -p "$b"
+          for t in "$RUNNER_TEMP"/artifacts/*/bundle.tar; do tar -C "$b" -xf "$t"; done
+          ci/release/smoke.sh "$TARGET" "$(echo "$b"/sondc-"$TARGET"-*/payload/bin)" \
+            "$(echo "$b"/sond-stdlib-*/payload/lib/sond)" "$SMOKE_TEST_FILE" "$VERSION"
+
+  preflight:
+    needs: [prepare, smoke]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: bundle-*
+          path: ${{ runner.temp }}/artifacts
+      # Every bundle verifies, carries no test and no source, and its version is either new on
+      # dist.sond.dev or already logged with the same object; otherwise nothing is published.
+      - name: What dist.sond.dev would accept (nothing is sent)
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          b="$RUNNER_TEMP/bundles"
+          mkdir -p "$b"
+          for t in "$RUNNER_TEMP"/artifacts/*/bundle.tar; do tar -C "$b" -xf "$t"; done
+          dp="$RUNNER_TEMP/sond-distro-pkg"
+          git clone -q https://github.com/fredyk/sond-distro-pkg "$dp"
+          git -C "$dp" checkout -q "$SONDPKG_COMMIT"
+          OBJECTS_OUT="$RUNNER_TEMP/objects" SONDPKG="python3 $dp/sondpkg/bin/sondpkg" \
+            ci/release/publish.sh --dry-run --url https://dist.sond.dev "$b"/*/
+          echo "Homebrew formula of this release:"
+          ci/release/brew-formula.sh "$VERSION" "$RUNNER_TEMP/objects"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-objects
+          path: ${{ runner.temp }}/objects
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    needs: [prepare, preflight]
+    if: needs.prepare.outputs.dry_run == 'false'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: ${{ runner.temp }}/artifacts
+      - name: Unpack the bundles
+        id: bundles
+        run: |
+          b="$RUNNER_TEMP/bundles"
+          mkdir -p "$b"
+          for t in "$RUNNER_TEMP"/artifacts/bundle-*/bundle.tar; do tar -C "$b" -xf "$t"; done
+          {
+            echo "stdlib=$(echo "$b"/sond-stdlib-*)"
+            echo "amd64=$(echo "$b"/sondc-linux-amd64-*)"
+            echo "arm64=$(echo "$b"/sondc-linux-arm64-*)"
+          } >>"$GITHUB_OUTPUT"
+      # The library first: a compiler is of no use without it.
+      - uses: fredyk/sond-publish-action@v1
+        with:
+          bundle: ${{ steps.bundles.outputs.stdlib }}
+          token: ${{ secrets.SOND_PUBLISH_TOKEN }}
+          signing-key: ${{ secrets.SOND_SIGNING_KEY }}
+      - uses: fredyk/sond-publish-action@v1
+        with:
+          bundle: ${{ steps.bundles.outputs.amd64 }}
+          token: ${{ secrets.SOND_PUBLISH_TOKEN }}
+          signing-key: ${{ secrets.SOND_SIGNING_KEY }}
+      - uses: fredyk/sond-publish-action@v1
+        with:
+          bundle: ${{ steps.bundles.outputs.arm64 }}
+          token: ${{ secrets.SOND_PUBLISH_TOKEN }}
+          signing-key: ${{ secrets.SOND_SIGNING_KEY }}
+      - name: Homebrew tap (pushed only when HOMEBREW_TAP_TOKEN is set)
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: ci/release/update-tap.sh "$VERSION" "$RUNNER_TEMP/artifacts/release-objects/objects"

@@ -1,0 +1,20 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// A slice-returning call passed as the argument of a call that is itself an argument: the inner
+// call's slice must keep its length. The direct form (f(heap_alloc(2)) as a statement) works.
+
+include "x86_64/linux/heap.snd"
+include "x86_64/linux/testing.snd"
+
+fn size_of_slice(key: u8[]) -> i64 {
+    key.len
+}
+
+fn twice(key: u8[]) -> i64 {
+    size_of_slice(key) + size_of_slice(key)
+}
+
+test "a slice from a call passed through a call inside another call keeps its length" {
+    assert_eq(twice(heap_alloc(2)), 4)
+}

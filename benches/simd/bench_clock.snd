@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// benches/simd/bench_clock.snd: the monotonic clock the benchmarks time themselves with.
+
+// Nanoseconds on CLOCK_MONOTONIC (clock_gettime is syscall 228 on x86-64 Linux).
+fn now_ns() -> i64 {
+    let ts[2]
+    syscall(228, 1, ts)
+    *(ts as *i64) * 1000000000 + *((ts + 8) as *i64)
+}

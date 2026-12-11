@@ -1,0 +1,68 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Conformance of the Sond engine (RFC-0021) as the Sond Docker client sees it: these tests call
+// lib/any/cloud/docker.snd against an engine process that ci/engine-conformance.sh started on
+// ENGINE_SOCK. The assertions that ci/docker-e2e.snd makes of a real dockerd are made here of the
+// engine, phase by phase; the rest of that file joins as the engine grows (RFC-0021, Phases).
+//   sond test ci/engine-conformance.snd      (with the engine listening on ENGINE_SOCK)
+
+include "any/cloud/docker.snd"
+include "x86_64/linux/testing.snd"
+
+let ENGINE_SOCK: string = "/run/sond-engine-ci/engine.sock"
+
+fn eng() -> *DockerClient {
+    docker_connect_unix(ENGINE_SOCK)
+}
+
+test "the engine answers ping with OK" {
+    let r = docker_ping(eng())
+    assert_eq(r.err, 0)
+    assert_eq(docker_ok(r), 1)
+    assert_eq(bytes_eq(r.body, bytes_from_str("OK")), 1)
+}
+
+test "the engine reports its version and API version" {
+    let r = docker_version(eng())
+    assert_eq(docker_ok(r), 1)
+    assert(bytes_len(docker_json_string(r.body, "Version")) > 0)
+    assert_eq(bytes_eq(docker_json_string(r.body, "ApiVersion"), bytes_from_str("1.46")), 1)
+}
+
+test "the engine's info has no containers and the OS type" {
+    let r = docker_info(eng())
+    assert_eq(docker_ok(r), 1)
+    assert_eq(docker_json_int(r.body, "Containers", 0 - 1), 0)
+    assert_eq(bytes_eq(docker_json_string(r.body, "OSType"), bytes_from_str("linux")), 1)
+}
+
+// Red until lib/any/global_const_slice_end_repro_test.snd is fixed (NCPU comes from cgroup.snd).
+test "the engine's info has the host's CPUs" {
+    let r = docker_info(eng())
+    assert(docker_json_int(r.body, "NCPU", 0) >= 1)
+}
+
+test "the container list is empty, running or all" {
+    let c = eng()
+    let a = docker_containers(c, 0)
+    assert_eq(docker_ok(a), 1)
+    assert_eq(bytes_eq(a.body, bytes_from_str("[]")), 1)
+    let b = docker_containers(c, 1)
+    assert_eq(docker_ok(b), 1)
+    assert_eq(bytes_eq(b.body, bytes_from_str("[]")), 1)
+}
+
+test "a route the engine does not serve yet is a Docker 404 with its message" {
+    let r = docker_image_remove(eng(), "alpine:3.20")
+    assert_eq(r.err, 0)
+    assert_eq(r.status, 404)
+    assert_eq(bytes_eq(r.message, bytes_from_str("page not found")), 1)
+}
+
+test "many requests in a row are each answered on their own connection" {
+    let c = eng()
+    for i in 0..50 {
+        assert_eq(docker_ok(docker_ping(c)), 1)
+    }
+}

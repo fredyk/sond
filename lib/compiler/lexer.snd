@@ -1,0 +1,544 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// The Sond lexer, written in Sond: a port of compiler/src/lexer.rs (RFC-0020 step 1).
+//
+// `tokenize(src)` turns the source bytes into a `*Toks` of tokens, four words each:
+//   [kind, value, line, column]
+// `kind` is a TK_* constant of token.snd. `value` is the number for TK_INT, 1 or 0 for TK_BOOL,
+// and a `*Bytes` (stored with int_from_ptr) for TK_IDENT (the name), TK_DECIMAL (the lexeme) and
+// TK_STR (the bytes after escapes); 0 for every other kind. `line` and `column` are 1-based, the
+// column counted in characters, and they are where the token starts. An implicit `;` carries the
+// position of the newline that produced it.
+//
+// A character with no meaning in Sond stops the lexer: `tokenize` then returns the tokens read so
+// far and the Lexer's `err` says why (LX_ERR_CHAR with the position, or LX_ERR_NUMBER for an
+// integer literal that does not fit). The Rust lexer panics in both cases; the token dump prints
+// `error LINE:COL` and `error panic` for them (RFC-0020 §6.1).
+//
+// Its equality with the Rust lexer is checked over the whole corpus by
+// compiler/tests/selfhost_lexer.rs, through tokdump.snd.
+
+include "token.snd"
+include "x86_64/linux/vec.snd"
+include "x86_64/linux/bytes.snd"
+
+let LX_OK = 0
+let LX_ERR_CHAR = 1
+let LX_ERR_NUMBER = 2
+
+// The words of one token in the token vector.
+let TOK_WORDS = 4
+
+// The lexer's cursor: the source, the byte offset, the position of that byte, the tokens so far
+// and the first error.
+// The token stream: 4 words per token, and the text of the tokens that carry one (names, strings,
+// decimal lexemes) kept as pointers in a vector of their own; such a token's value is its index there.
+struct Toks { words: *Vec<i64>, texts: *Vec<*Bytes> }
+
+struct Lexer { src: *Bytes, pos: i64, len: i64, line: i64, col: i64, toks: *Toks, err: i64, err_line: i64, err_col: i64 }
+
+// --- tokens ---
+
+pub fn tok_count(toks: Toks) -> i64 { vec_len(toks.words) / TOK_WORDS }
+pub fn tok_kind(toks: Toks, i: i64) -> i64 { vec_get(toks.words, i * TOK_WORDS) }
+pub fn tok_val(toks: Toks, i: i64) -> i64 { vec_get(toks.words, i * TOK_WORDS + 1) }
+pub fn tok_line(toks: Toks, i: i64) -> i64 { vec_get(toks.words, i * TOK_WORDS + 2) }
+pub fn tok_col(toks: Toks, i: i64) -> i64 { vec_get(toks.words, i * TOK_WORDS + 3) }
+
+// The text of a TK_IDENT, TK_DECIMAL or TK_STR token.
+pub fn tok_text(toks: Toks, i: i64) -> *Bytes {
+    vec_get(toks.texts, tok_val(toks, i))
+}
+
+fn push_tok(l: Lexer, kind: i64, val: i64, line: i64, col: i64) {
+    let t: *Toks = l.toks
+    let w = t.words
+    vec_push(w, kind)
+    vec_push(w, val)
+    vec_push(w, line)
+    vec_push(w, col)
+}
+
+// A token that carries text: the text goes to `texts`, the token's value is where it went.
+fn push_text_tok(l: Lexer, kind: i64, text: *Bytes, line: i64, col: i64) {
+    let t: *Toks = l.toks
+    let at = vec_len(t.texts)
+    vec_push(t.texts, text)
+    push_tok(l, kind, at, line, col)
+}
+
+// --- characters ---
+
+// The byte at offset `i`, or -1 past the end.
+fn byte_at(l: Lexer, i: i64) -> i64 {
+    if i < l.len { bytes_get(l.src, i) } else { 0 - 1 }
+}
+
+// How many bytes the UTF-8 sequence starting with `b0` takes.
+fn utf8_width(b0: i64) -> i64 {
+    if b0 < 128 { return 1 }
+    if b0 >= 240 { return 4 }
+    if b0 >= 224 { return 3 }
+    if b0 >= 192 { return 2 }
+    1
+}
+
+// The character (Unicode scalar value) at offset `i`, or -1 past the end.
+fn char_at(l: Lexer, i: i64) -> i64 {
+    let b0 = byte_at(l, i)
+    if b0 < 128 { return b0 }
+    let w = utf8_width(b0)
+    let mut cp = 0
+    if w == 2 { cp = b0 & 31 }
+    if w == 3 { cp = b0 & 15 }
+    if w == 4 { cp = b0 & 7 }
+    if w == 1 { return b0 }
+    for k in 1..w {
+        cp = (cp << 6) | (byte_at(l, i + k) & 63)
+    }
+    cp
+}
+
+fn peek(l: Lexer) -> i64 { char_at(l, l.pos) }
+
+// Consumes the character under the cursor; a newline moves to the first column of the next line.
+fn advance(l: *Lexer) {
+    let b0 = byte_at(l, l.pos)
+    if b0 < 0 { return }
+    l.pos = l.pos + utf8_width(b0)
+    if b0 == 10 {
+        l.line = l.line + 1
+        l.col = 1
+    } else {
+        l.col = l.col + 1
+    }
+}
+
+fn is_digit(c: i64) -> i64 { if c >= 48 && c <= 57 { 1 } else { 0 } }
+
+fn hex_value(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    if c >= 65 && c <= 70 { return c - 55 }
+    0 - 1
+}
+
+// Rust's `char::is_whitespace`: the ASCII and the Unicode White_Space characters.
+pub fn lx_is_space(c: i64) -> i64 {
+    if c == 32 || (c >= 9 && c <= 13) { return 1 }
+    if c == 133 || c == 160 || c == 5760 { return 1 }
+    if c >= 8192 && c <= 8202 { return 1 }
+    if c == 8232 || c == 8233 || c == 8239 || c == 8287 || c == 12288 { return 1 }
+    0
+}
+
+// Rust's `char::is_alphabetic`, exactly for ASCII and Latin-1, by script block above that
+// (Latin Extended, IPA, Greek, Cyrillic, Armenian, Hebrew, Arabic letters, CJK, Hangul). A
+// letter outside those blocks is refused here and accepted by Rust; the corpus differential is
+// what says whether that ever matters.
+pub fn lx_is_alpha(c: i64) -> i64 {
+    if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) { return 1 }
+    if c < 128 { return 0 }
+    if c == 170 || c == 181 || c == 186 { return 1 }
+    if c >= 192 && c <= 214 { return 1 }
+    if c >= 216 && c <= 246 { return 1 }
+    if c >= 248 && c <= 705 { return 1 }
+    if c >= 880 && c <= 1023 {
+        if c == 885 || c == 894 || c == 900 || c == 901 || c == 903 || c == 1014 { return 0 }
+        return 1
+    }
+    if c >= 1024 && c <= 1153 { return 1 }
+    if c >= 1162 && c <= 1327 { return 1 }
+    if c >= 1329 && c <= 1366 { return 1 }
+    if c >= 1376 && c <= 1416 { return 1 }
+    if c >= 1488 && c <= 1514 { return 1 }
+    if c >= 1568 && c <= 1610 { return 1 }
+    if c >= 7680 && c <= 8188 { return 1 }
+    if c >= 19968 && c <= 40959 { return 1 }
+    if c >= 44032 && c <= 55203 { return 1 }
+    0
+}
+
+fn is_ident_start(c: i64) -> i64 { if c == 95 || lx_is_alpha(c) == 1 { 1 } else { 0 } }
+
+// --- keywords ---
+
+// 1 when the bytes of `b` are exactly the literal `s`.
+pub fn bytes_is(b: Bytes, s: string) -> i64 {
+    let n = bytes_len(b)
+    let t: u8[] = text_view(s)
+    if t.len != n { return 0 }
+    let mut i = 0
+    for i < t.len {
+        if t[i] != bytes_get(b, i) { return 0 }
+        i = i + 1
+    }
+    1
+}
+
+// The keyword token of a word, or TK_IDENT. `true` and `false` are TK_BOOL (the value is set by
+// the caller).
+fn keyword(w: Bytes) -> i64 {
+    let n = bytes_len(w)
+    if n < 2 || n > 9 { return TK_IDENT }
+    if bytes_is(w, "let") == 1 { return TK_LET_KW }
+    if bytes_is(w, "fn") == 1 { return TK_FN_KW }
+    if bytes_is(w, "interrupt") == 1 { return TK_INTERRUPT_KW }
+    if bytes_is(w, "wrapping") == 1 { return TK_WRAPPING_KW }
+    if bytes_is(w, "struct") == 1 { return TK_STRUCT_KW }
+    if bytes_is(w, "test") == 1 { return TK_TEST }
+    if bytes_is(w, "enum") == 1 { return TK_ENUM_KW }
+    if bytes_is(w, "use") == 1 { return TK_USE_KW }
+    if bytes_is(w, "match") == 1 { return TK_MATCH_KW }
+    if bytes_is(w, "as") == 1 { return TK_AS_KW }
+    if bytes_is(w, "impl") == 1 { return TK_IMPL_KW }
+    if bytes_is(w, "pub") == 1 { return TK_PUB_KW }
+    if bytes_is(w, "priv") == 1 { return TK_PRIV_KW }
+    if bytes_is(w, "requires") == 1 { return TK_REQUIRES_KW }
+    if bytes_is(w, "where") == 1 { return TK_WHERE_KW }
+    if bytes_is(w, "ensures") == 1 { return TK_ENSURES_KW }
+    if bytes_is(w, "invariant") == 1 { return TK_INVARIANT_KW }
+    if bytes_is(w, "effects") == 1 { return TK_EFFECTS_KW }
+    if bytes_is(w, "return") == 1 { return TK_RETURN_KW }
+    if bytes_is(w, "if") == 1 { return TK_IF_KW }
+    if bytes_is(w, "else") == 1 { return TK_ELSE_KW }
+    if bytes_is(w, "for") == 1 { return TK_FOR_KW }
+    if bytes_is(w, "while") == 1 { return TK_WHILE_KW }
+    if bytes_is(w, "break") == 1 { return TK_BREAK_KW }
+    if bytes_is(w, "continue") == 1 { return TK_CONTINUE_KW }
+    if bytes_is(w, "spawn") == 1 { return TK_SPAWN_KW }
+    if bytes_is(w, "fork") == 1 { return TK_FORK_KW }
+    if bytes_is(w, "par") == 1 { return TK_PAR_KW }
+    if bytes_is(w, "graph") == 1 { return TK_GRAPH_KW }
+    if bytes_is(w, "implies") == 1 { return TK_IMPLIES_KW }
+    if bytes_is(w, "in") == 1 { return TK_IN_KW }
+    if bytes_is(w, "true") == 1 { return TK_BOOL }
+    if bytes_is(w, "false") == 1 { return TK_BOOL }
+    TK_IDENT
+}
+
+// --- the scanners, one per token family; each starts on its first character ---
+
+fn fail(l: *Lexer, why: i64, line: i64, col: i64) {
+    if l.err == LX_OK {
+        l.err = why
+        l.err_line = line
+        l.err_col = col
+    }
+}
+
+// `0x...`: the digits read as an unsigned 64-bit pattern, so 0xFFFFFFFFFFFFFFFF is -1.
+wrapping fn scan_hex(l: *Lexer, line: i64, col: i64) {
+    advance(l)
+    advance(l)
+    let mut v = 0
+    let mut digits = 0
+    let mut overflow = 0
+    for hex_value(peek(l)) >= 0 {
+        if (v >>> 60) != 0 { overflow = 1 }
+        v = (v << 4) | hex_value(peek(l))
+        digits = digits + 1
+        advance(l)
+    }
+    if digits == 0 || overflow == 1 {
+        fail(l, LX_ERR_NUMBER, line, col)
+        return
+    }
+    push_tok(l, TK_INT, v, line, col)
+}
+
+// A decimal integer, or a decimal literal when a `.` is followed by a digit (kept as its lexeme).
+wrapping fn scan_number(l: *Lexer, line: i64, col: i64) {
+    let lexeme: *Bytes = bytes_new()
+    let mut v = 0
+    let mut overflow = 0
+    for is_digit(peek(l)) == 1 {
+        let d = peek(l) - 48
+        if v > 922337203685477580 || (v == 922337203685477580 && d > 7) { overflow = 1 }
+        v = v * 10 + d
+        bytes_push(lexeme, peek(l))
+        advance(l)
+    }
+    if peek(l) == 46 && is_digit(byte_at(l, l.pos + 1)) == 1 {
+        bytes_push(lexeme, 46)
+        advance(l)
+        for is_digit(peek(l)) == 1 {
+            bytes_push(lexeme, peek(l))
+            advance(l)
+        }
+        push_text_tok(l, TK_DECIMAL, lexeme, line, col)
+        return
+    }
+    if overflow == 1 {
+        fail(l, LX_ERR_NUMBER, line, col)
+        return
+    }
+    push_tok(l, TK_INT, v, line, col)
+}
+
+// `'A'`, `'\n'`: the character's code as an integer. The closing quote is optional.
+fn scan_char(l: *Lexer, line: i64, col: i64) {
+    advance(l)
+    let mut code = 0
+    let c = peek(l)
+    if c >= 0 {
+        advance(l)
+        code = c
+        if c == 92 {
+            let e = peek(l)
+            if e >= 0 { advance(l) }
+            code = if e < 0 { 0 } else { e }
+            if e == 110 { code = 10 }
+            if e == 116 { code = 9 }
+            if e == 114 { code = 13 }
+            if e == 48 { code = 0 }
+        }
+    }
+    if peek(l) == 39 { advance(l) }
+    push_tok(l, TK_INT, code, line, col)
+}
+
+// Appends the bytes of the character under the cursor, then consumes it.
+fn copy_char(l: *Lexer, out: *Bytes) {
+    let w = utf8_width(byte_at(l, l.pos))
+    for k in 0..w {
+        if l.pos + k < l.len { bytes_push(out, byte_at(l, l.pos + k)) }
+    }
+    advance(l)
+}
+
+// `"..."` with the escapes \n \t \r \0 \\ \"; any other escaped character stands for itself. An
+// unterminated string runs to the end of the input.
+fn scan_string(l: *Lexer, line: i64, col: i64) {
+    advance(l)
+    let s: *Bytes = bytes_new()
+    for peek(l) >= 0 {
+        let d = peek(l)
+        if d == 34 {
+            advance(l)
+            break
+        }
+        if d == 92 {
+            advance(l)
+            let e = peek(l)
+            if e < 0 {
+                bytes_push(s, 92)
+            } else if e == 110 {
+                bytes_push(s, 10)
+                advance(l)
+            } else if e == 116 {
+                bytes_push(s, 9)
+                advance(l)
+            } else if e == 114 {
+                bytes_push(s, 13)
+                advance(l)
+            } else if e == 48 {
+                bytes_push(s, 0)
+                advance(l)
+            } else {
+                copy_char(l, s)
+            }
+        } else {
+            copy_char(l, s)
+        }
+    }
+    push_text_tok(l, TK_STR, s, line, col)
+}
+
+// `"""..."""`: raw, every character kept as written up to the first `"""`. One never closed is
+// refused where it opens.
+fn scan_triple_string(l: *Lexer, line: i64, col: i64) {
+    for j in 0..3 { advance(l) }
+    let s: *Bytes = bytes_new()
+    for 1 == 1 {
+        if peek(l) < 0 {
+            fail(l, LX_ERR_CHAR, line, col)
+            return
+        }
+        if byte_at(l, l.pos) == 34 && byte_at(l, l.pos + 1) == 34 && byte_at(l, l.pos + 2) == 34 {
+            for j in 0..3 { advance(l) }
+            break
+        }
+        copy_char(l, s)
+    }
+    push_text_tok(l, TK_STR, s, line, col)
+}
+
+// `/* .. */`: skipped up to the first `*/` (they do not nest). One that spans lines ends the line
+// it started on, as a newline would; one never closed is refused where it opens.
+fn skip_block_comment(l: *Lexer, line: i64, col: i64) {
+    advance(l)
+    advance(l)
+    let mut spans = 0
+    for 1 == 1 {
+        let c = peek(l)
+        if c < 0 {
+            fail(l, LX_ERR_CHAR, line, col)
+            return
+        }
+        advance(l)
+        if c == 42 && peek(l) == 47 {
+            advance(l)
+            break
+        }
+        if c == 10 { spans = 1 }
+    }
+    let t: *Toks = l.toks
+    let n = tok_count(t)
+    if spans == 1 && n > 0 && ends_stmt(tok_kind(t, n - 1)) == 1 {
+        push_tok(l, TK_SEMICOLON, 0, line, col)
+    }
+}
+
+fn scan_word(l: *Lexer, line: i64, col: i64) {
+    let w: *Bytes = bytes_new()
+    let is_ident_char = fn(c: i64) -> i64 { if is_ident_start(c) == 1 || is_digit(c) == 1 { 1 } else { 0 } }
+    for is_ident_char(peek(l)) == 1 {
+        copy_char(l, w)
+    }
+    let k = keyword(w)
+    if k == TK_IDENT {
+        push_text_tok(l, TK_IDENT, w, line, col)
+    } else if k == TK_BOOL {
+        push_tok(l, TK_BOOL, if bytes_is(w, "true") == 1 { 1 } else { 0 }, line, col)
+    } else {
+        push_tok(l, k, 0, line, col)
+    }
+}
+
+// The operator or delimiter starting with `c`, longest match first. 0 when `c` starts none.
+fn scan_symbol(l: *Lexer, c: i64, line: i64, col: i64) -> i64 {
+    let n = byte_at(l, l.pos + 1)
+    let mut k = 0
+    let mut w = 1
+    if c == 45 { k = TK_MINUS  if n == 62 { k = TK_ARROW  w = 2 } }
+    if c == 61 { k = TK_EQ  if n == 61 { k = TK_EQEQ  w = 2 } else if n == 62 { k = TK_FAT_ARROW  w = 2 } }
+    if c == 33 { k = TK_NOT_KW  if n == 61 { k = TK_NE  w = 2 } }
+    if c == 60 { k = TK_LT  if n == 61 { k = TK_LE  w = 2 } else if n == 60 { k = TK_SHL  w = 2 } }
+    if c == 62 {
+        k = TK_GT
+        if n == 61 { k = TK_GE  w = 2 }
+        if n == 62 {
+            k = TK_SHR
+            w = 2
+            if byte_at(l, l.pos + 2) == 62 { k = TK_LSHR  w = 3 }
+        }
+    }
+    if c == 38 { k = TK_AMP  if n == 38 { k = TK_AMP_AMP  w = 2 } }
+    if c == 124 { k = TK_PIPE  if n == 124 { k = TK_PIPE_PIPE  w = 2 } }
+    if c == 126 { k = TK_TILDE  if n == 126 { k = TK_TILDE_TILDE  w = 2 } }
+    if c == 46 { k = TK_DOT  if n == 46 { k = TK_DOT_DOT  w = 2 } }
+    if c == 47 { k = TK_SLASH }
+    if c == 43 { k = TK_PLUS  if n == 43 { k = TK_PLUS_PLUS  w = 2 } }
+    if c == 63 { k = TK_QUESTION }
+    if c == 42 { k = TK_STAR }
+    if c == 37 { k = TK_PERCENT }
+    if c == 94 { k = TK_CARET }
+    if c == 40 { k = TK_LPAREN }
+    if c == 41 { k = TK_RPAREN }
+    if c == 123 { k = TK_LBRACE }
+    if c == 125 { k = TK_RBRACE }
+    if c == 91 { k = TK_LBRACKET }
+    if c == 93 { k = TK_RBRACKET }
+    if c == 35 { k = TK_HASH }
+    if c == 44 { k = TK_COMMA }
+    if c == 58 { k = TK_COLON }
+    if c == 59 { k = TK_SEMICOLON }
+    if k == 0 { return 0 }
+    for j in 0..w { advance(l) }
+    push_tok(l, k, 0, line, col)
+    k
+}
+
+// Whether the last token read lets a newline end the statement (RFC-0002 §3.5).
+
+pub fn ends_stmt(k: i64) -> i64 {
+    if tk_is_value(k) == 1 { return 1 }
+    if k == TK_RPAREN || k == TK_RBRACE || k == TK_RBRACKET || k == TK_QUESTION { return 1 }
+    if k == TK_RETURN_KW || k == TK_BREAK_KW || k == TK_CONTINUE_KW { return 1 }
+    0
+}
+
+// `test` is a keyword only in `test "name" { .. }`, when a string follows it; anywhere else it
+// is a name. Decided once, after the scan, as lexer.rs does.
+fn reclassify_test(l: Lexer) {
+    let t: *Toks = l.toks
+    let n = tok_count(t)
+    for i in 0..n {
+        if tok_kind(t, i) == TK_TEST {
+            if i + 1 >= n || tok_kind(t, i + 1) != TK_STR {
+                let name: *Bytes = bytes_from_str("test")
+                let at = vec_len(t.texts)
+                vec_push(t.texts, name)
+                vec_set(t.words, i * TOK_WORDS, TK_IDENT)
+                vec_set(t.words, i * TOK_WORDS + 1, at)
+            }
+        }
+    }
+}
+
+// The lexer state for `src`, ready to run.
+pub fn lexer_new(src: *Bytes) -> *Lexer {
+    let l: *Lexer = heap_alloc(72) as *Lexer
+    let toks: *Toks = heap_alloc(16) as *Toks
+    toks.words = vec_new<i64>()
+    toks.texts = vec_new<*Bytes>()
+    l.src = src
+    l.pos = 0
+    l.len = bytes_len(src)
+    l.line = 1
+    l.col = 1
+    l.toks = toks
+    l.err = LX_OK
+    l
+}
+
+// Runs the lexer to the end of the input or to the first error.
+pub fn lexer_run(l: *Lexer) {
+    for l.err == LX_OK && peek(l) >= 0 {
+        let c = peek(l)
+        let line = l.line
+        let col = l.col
+        if c == 10 {
+            let last_ends_statement = fn(l: *Lexer) -> i64 {
+                let t: *Toks = l.toks
+                let n = tok_count(t)
+                if n == 0 { return 0 }
+                ends_stmt(tok_kind(t, n - 1))
+            }
+            if last_ends_statement(l) == 1 { push_tok(l, TK_SEMICOLON, 0, line, col) }
+            advance(l)
+        } else if lx_is_space(c) == 1 {
+            advance(l)
+        } else if c == 48 && (byte_at(l, l.pos + 1) == 120 || byte_at(l, l.pos + 1) == 88) {
+            scan_hex(l, line, col)
+        } else if is_digit(c) == 1 {
+            scan_number(l, line, col)
+        } else if c == 39 {
+            scan_char(l, line, col)
+        } else if c == 34 && byte_at(l, l.pos + 1) == 34 && byte_at(l, l.pos + 2) == 34 {
+            scan_triple_string(l, line, col)
+        } else if c == 34 {
+            scan_string(l, line, col)
+        } else if is_ident_start(c) == 1 {
+            scan_word(l, line, col)
+        } else if c == 47 && byte_at(l, l.pos + 1) == 47 {
+            for peek(l) >= 0 && peek(l) != 10 { advance(l) }
+        } else if c == 47 && byte_at(l, l.pos + 1) == 42 {
+            skip_block_comment(l, line, col)
+        } else if scan_symbol(l, c, line, col) == 0 {
+            fail(l, LX_ERR_CHAR, line, col)
+        }
+    }
+    if l.err == LX_OK { reclassify_test(l) }
+}
+
+// Tokenizes `src`. On an error the tokens read so far are returned; a caller that must know
+// runs `lexer_new` + `lexer_run` itself and reads the Lexer's `err`, `err_line`, `err_col`.
+pub fn tokenize(src: *Bytes) -> *Toks {
+    let l: *Lexer = lexer_new(src)
+    lexer_run(l)
+    let t: *Toks = l.toks
+    t
+}

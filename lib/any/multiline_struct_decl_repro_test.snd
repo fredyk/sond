@@ -1,0 +1,16 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+include "x86_64/linux/testing.snd"
+// Repro (red): a struct declared over several lines fails to parse.
+struct Frame {
+    seq: i64,
+    len: i64
+}
+
+test "a struct declared over several lines: its fields are read and written" {
+    let f: Frame
+    f.seq = 3
+    f.len = 4
+    assert_eq(f.seq + f.len, 7)
+}

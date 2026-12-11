@@ -1,0 +1,159 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Repro with no sockets and no Docker code. A forked child calls a function that declares a
+// stack array and pushes its bytes into a heap Bytes; the function returns in-process, but in the
+// forked child the process dies inside the call, before the child's next write. The parent reads
+// the child's marker and the wait status: the value is bytes_read * 100000 + exit code * 1000 + the terminating signal
+// (WIFEXITED is signal 0; a child killed by a signal shows its signal number).
+
+unsafe
+
+include "x86_64/linux/bytes.snd"
+include "x86_64/linux/testing.snd"
+
+fn sys_read(fd: i64, buf: u8[], n: i64) -> i64 {
+    unsafe { syscall(SYS_read, fd, buf, n) }
+}
+
+fn sys_write(fd: i64, buf: u8[], n: i64) -> i64 {
+    unsafe { syscall(SYS_write, fd, buf, n) }
+}
+
+fn read_to_eof(fd: i64) -> i64 {
+    let buf: u8[16]
+    let mut total = 0
+    let mut k = 1
+    for k > 0 {
+        k = sys_read(fd, buf, 16)
+        if k > 0 { total = total + k }
+    }
+    total
+}
+
+fn put(fd: i64, s: string) -> i64 {
+    let b = bytes_from_str(s)
+    sys_write(fd, bytes_data(b), bytes_len(b))
+}
+
+fn fill_small(n: i64) -> *Bytes {
+    let raw = bytes_new()
+    let buf: u8[64]
+    for i in 0..64 {
+        buf[i] = 65
+    }
+    for i in 0..64 {
+        if i < n { bytes_push(raw, buf[i]) }
+    }
+    raw
+}
+
+fn fill_big(n: i64) -> *Bytes {
+    let raw = bytes_new()
+    let buf: u8[4096]
+    for i in 0..4096 {
+        buf[i] = 65
+    }
+    for i in 0..4096 {
+        if i < n { bytes_push(raw, buf[i]) }
+    }
+    raw
+}
+
+
+
+fn fill_mid(n: i64) -> *Bytes {
+    let raw = bytes_new()
+    let buf: u8[1024]
+    for i in 0..1024 {
+        buf[i] = 65
+    }
+    for i in 0..1024 {
+        if i < n { bytes_push(raw, buf[i]) }
+    }
+    raw
+}
+
+
+fn run_child_flat(size: i64) -> i64 {
+    let res: i64[1]
+    unsafe {
+        syscall(SYS_pipe, res)
+        let pid = syscall(SYS_fork)
+    }
+    if pid == 0 {
+        let child_flat = fn(res_w: i64, size: i64) {
+            put(res_w, "S")
+            if size == 4096 {
+                let r = fill_big(5)
+            } else {
+                let r = fill_mid(5)
+            }
+            put(res_w, "E")
+        }
+        unsafe {
+            child_flat(*((res + 4) as *u32), size)
+            syscall(SYS_exit, 0)
+        }
+    }
+    unsafe {
+        syscall(SYS_close, *((res + 4) as *u32))
+        let n = read_to_eof(*(res as *u32))
+        let st: i64[1]
+        syscall(SYS_wait4, pid, st, 0, 0)
+        let sig = *(st as *u32) & 127
+        let code = (*(st as *u32) >>> 8) & 255
+    }
+    n * 100000 + code * 1000 + sig
+}
+
+test "flat 1024-byte helper in a forked child reaches its end marker" {
+    assert_eq(run_child_flat(1024), 200000)
+}
+
+test "flat 4096-byte helper in a forked child reaches its end marker" {
+    assert_eq(run_child_flat(4096), 200000)
+}
+
+fn run_child(big: i64) -> i64 {
+    let res: i64[1]
+    unsafe {
+        syscall(SYS_pipe, res)
+        let pid = syscall(SYS_fork)
+    }
+    if pid == 0 {
+        let child_big = fn(res_w: i64) -> i64 {
+            put(res_w, "S")
+            let r = fill_big(5)
+            put(res_w, "E")
+            0
+        }
+        unsafe {
+            if big == 1 { syscall(SYS_exit, child_big(*((res + 4) as *u32))) }
+            let child_small = fn(res_w: i64) -> i64 {
+                put(res_w, "S")
+                let r = fill_small(5)
+                put(res_w, "E")
+                0
+            }
+            syscall(SYS_exit, child_small(*((res + 4) as *u32)))
+        }
+    }
+    unsafe {
+        syscall(SYS_close, *((res + 4) as *u32))
+        let n = read_to_eof(*(res as *u32))
+        let st: i64[1]
+        syscall(SYS_wait4, pid, st, 0, 0)
+        let sig = *(st as *u32) & 127
+        let code = (*(st as *u32) >>> 8) & 255
+    }
+    n * 100000 + code * 1000 + sig
+}
+
+test "control: a forked child that calls a function with a 64-byte stack array exits normally after it" {
+    assert_eq(run_child(0), 200000 + 0 + 0)
+}
+
+test "a forked child that calls a function with a 4096-byte stack array exits normally after it" {
+    assert_eq(run_child(1), 200000 + 0 + 0)
+}

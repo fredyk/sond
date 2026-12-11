@@ -1,0 +1,70 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+include "x86_64/linux/testing.snd"
+// Repro (red): a stack array passed to a `u8[]` slice parameter is COPIED: the writes the callee makes
+// through the slice never reach the caller's array.
+fn fill_slice(buf: u8[]) {
+    let mut i = 0
+    for i < buf.len {
+        buf[i] = 65
+        i = i + 1
+    }
+}
+
+
+test "a stack array passed to a u8[] parameter: the callee's writes reach the caller's array" {
+    let buf: u8[8]
+    fill_slice(buf)
+    assert_eq(buf[0], 65)
+    assert_eq(buf[7], 65)
+}
+
+test "a stack array passed through a second u8[] parameter: the writes still reach the caller" {
+    let buf: u8[8]
+    let fill_via_helper = fn(buf: u8[]) {
+        fill_slice(buf)
+    }
+    fill_via_helper(buf)
+    assert_eq(buf[0], 65)
+    assert_eq(buf[7], 65)
+}
+
+// The shape of the S3 signer's sha256: a stack array passed to a fixed-size view parameter, and
+// written through a helper that takes the same view.
+fn put_digest(out: u8[8]) {
+    for k in 0..8 {
+        out[k] = 65
+    }
+}
+
+
+
+test "a stack array passed to a u8[8] view parameter: the writes reach the caller" {
+    let d: u8[8]
+    put_digest(d)
+    assert_eq(d[0], 65)
+    assert_eq(d[7], 65)
+}
+
+test "a stack array passed to a u8[8] view through a helper: the writes reach the caller" {
+    let src: u8[4]
+    let d: u8[8]
+    let digest_via_helper = fn(src: u8[], n: i64, out: u8[8]) {
+        put_digest(out)
+    }
+    digest_via_helper(src, 4, d)
+    assert_eq(d[0], 65)
+    assert_eq(d[7], 65)
+}
+
+test "a stack i64 array passed to an i64[4] view: the writes reach the caller" {
+    let h: i64[4]
+    let set_iv = fn(h: i64[4]) {
+        h[0] = 7
+        h[3] = 9
+    }
+    set_iv(h)
+    assert_eq(h[0], 7)
+    assert_eq(h[3], 9)
+}

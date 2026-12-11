@@ -1,0 +1,55 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// A slice field read through a LOCAL pointer, or through a chain of fields, and passed to a u8[n]
+// parameter hands over the bytes of the slice, as it does through a parameter. The slice holds a
+// heap buffer, as json.snd's parsed keys do.
+
+include "any/text.snd"
+include "any/strings.snd"
+include "x86_64/linux/heap.snd"
+include "x86_64/linux/testing.snd"
+
+struct Item {
+    text: u8[],
+    next: *Item,
+}
+
+fn copy_text(s: string) -> u8[] {
+    let n = strlen(s.utf8)
+    let b = heap_alloc(n)
+    for i in 0..b.len {
+        b[i] = text_byte(s, i)
+    }
+    b
+}
+
+fn lead(v: u8[n], n: i64) -> i64 {
+    if n < 1 { return -1 }
+    v[0]
+}
+
+fn second_lead(head: Item) -> i64 {
+    let e = head.next
+    lead(e.text, e.text.len)
+}
+
+
+test "a slice field of a local pointer passed to a u8[n] parameter hands over its bytes" {
+    let head = heap_alloc(32) as *Item
+    let tail = heap_alloc(32) as *Item
+    tail.text = copy_text("AB")
+    head.next = tail
+    assert_eq(second_lead(head), 65)
+}
+
+test "a slice field reached through a chain of fields, passed to a u8[n] parameter, hands over its bytes" {
+    let head = heap_alloc(32) as *Item
+    let tail = heap_alloc(32) as *Item
+    tail.text = copy_text("AB")
+    head.next = tail
+    let second_lead_by_chain = fn(head: *Item) -> i64 {
+        lead(head.next.text, head.next.text.len)
+    }
+    assert_eq(second_lead_by_chain(head), 65)
+}
