@@ -1,0 +1,24 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Waiting for ripemd160: address decoding over key_io_valid.json (needs base58, bech32 and ripemd160). Included by lib/any/ledger_signature_vectors_test.snd only with
+// --feature=waiting_for_ripemd160, so these tests compile once the primitive exists in lib/.
+// Kept out of the host file because the compiler counts every `test` block of the spliced
+// source, gated or not, while a gated-out include is never spliced.
+
+test "signature vectors: every valid key_io address decodes to its scriptPubKey (needs base58, bech32, ripemd160)" {
+    let t = table_open(KEY_IO_VALID)
+    let mut ok = 0
+    for table_next(t) == 1 {
+        table_int(t)
+        let text = table_hex(t)
+        let script = table_hex(t)
+        let is_priv = table_int(t)
+        if is_priv == 0 {
+            let out: u8[] = heap_alloc(64)
+            let n = address_to_script(text, out)
+            if n >= 0 && equal_bytes(out[0:n], script) == 1 { ok = ok + 1 }
+        } else { ok = ok + 1 }
+    }
+    assert_eq(ok, 70)
+}

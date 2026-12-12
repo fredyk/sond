@@ -1,0 +1,48 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Tests for lib/any/cloud/podman-socket.snd: the order in which the Podman socket is chosen. The
+// rule is a pure function of its three inputs, so nothing here reads the environment or a socket.
+
+include "any/cloud/docker.snd"
+include "any/cloud/podman-socket.snd"
+include "x86_64/linux/bytes.snd"
+include "x86_64/linux/testing.snd"
+
+test "an explicit path wins over CONTAINER_HOST and XDG_RUNTIME_DIR" {
+    let p = podman_socket_path(bytes_from_str("/x/explicit.sock"), bytes_from_str("unix:///x/host.sock"), bytes_from_str("/run/user/1000"))
+    assert_eq(bytes_eq(p, bytes_from_str("/x/explicit.sock")), 1)
+}
+
+test "CONTAINER_HOST in the unix:// form gives its path, without the scheme" {
+    let p = podman_socket_path(bytes_new(), bytes_from_str("unix:///run/user/7/podman/podman.sock"), bytes_from_str("/run/user/1000"))
+    assert_eq(bytes_eq(p, bytes_from_str("/run/user/7/podman/podman.sock")), 1)
+}
+
+test "a CONTAINER_HOST that is not a unix socket is skipped, and discovery goes on" {
+    let p = podman_socket_path(bytes_new(), bytes_from_str("tcp://127.0.0.1:8080"), bytes_from_str("/run/user/1000"))
+    assert_eq(bytes_eq(p, bytes_from_str("/run/user/1000/podman/podman.sock")), 1)
+}
+
+test "without an explicit path or CONTAINER_HOST, the rootless socket under XDG_RUNTIME_DIR" {
+    let p = podman_socket_path(bytes_new(), bytes_new(), bytes_from_str("/run/user/1000"))
+    assert_eq(bytes_eq(p, bytes_from_str("/run/user/1000/podman/podman.sock")), 1)
+}
+
+test "an empty XDG_RUNTIME_DIR counts as not set, so the rootful socket is used" {
+    let p = podman_socket_path(bytes_new(), bytes_new(), bytes_new())
+    assert_eq(bytes_eq(p, bytes_from_str("/run/podman/podman.sock")), 1)
+}
+
+test "CONTAINER_HOST with a unix:// scheme but no path is not a socket and is skipped" {
+    let p = podman_socket_path(bytes_new(), bytes_from_str("unix://"), bytes_from_str("/run/user/1000"))
+    assert_eq(bytes_eq(p, bytes_from_str("/run/user/1000/podman/podman.sock")), 1)
+}
+
+test "a client on a socket path held in a *Bytes reports a missing socket as a transport error" {
+    let c = docker_connect_unix_bytes(bytes_from_str("/tmp/sond-podman-no-such-socket.sock"))
+    let r = docker_ping(c)
+    assert_eq(r.status, 0)
+    assert_eq(r.err, 0 - 2)
+    assert_eq(docker_ok(r), 0)
+}

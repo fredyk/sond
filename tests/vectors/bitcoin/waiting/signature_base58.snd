@@ -1,0 +1,23 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Waiting for base58: base58 over base58_encode_decode.json. Included by lib/any/ledger_signature_vectors_test.snd only with
+// --feature=waiting_for_base58, so these tests compile once the primitive exists in lib/.
+// Kept out of the host file because the compiler counts every `test` block of the spliced
+// source, gated or not, while a gated-out include is never spliced.
+
+test "signature vectors: base58 encodes and decodes all 21 of base58_encode_decode.json" {
+    let t = table_open(BASE58_VECTORS)
+    let mut ok = 0
+    for table_next(t) == 1 {
+        table_int(t)
+        let raw = table_hex(t)
+        let text = table_hex(t)
+        let enc: u8[] = heap_alloc(raw.len * 2 + 8)
+        let n = base58_encode(raw, enc)
+        let dec: u8[] = heap_alloc(text.len + 8)
+        let m = base58_decode(text, dec)
+        if equal_bytes(enc[0:n], text) == 1 && equal_bytes(dec[0:m], raw) == 1 { ok = ok + 1 }
+    }
+    assert_eq(ok, 21)
+}

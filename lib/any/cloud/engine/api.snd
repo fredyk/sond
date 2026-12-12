@@ -1,0 +1,336 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// lib/any/cloud/engine/api.snd: the Docker Engine API of the Sond container engine (RFC-0021),
+// as bytes in, bytes out. A complete raw HTTP/1.1 request goes in, a complete response comes out;
+// nothing here touches a socket (lib/any/cloud/engine/server.snd does).
+//
+// API:
+//   engine_new() -> *Engine                       the engine's state (host facts read once)
+//   engine_handle(e, raw) -> *Bytes               the whole response to one raw request
+//   engine_request_complete(raw) -> 0 | 1         1 once the head and its Content-Length body are in
+//   engine_parse_request(raw) -> *EngineReq       method, path, query, API version, body; ok 0 or 1
+//   engine_header(raw, name) -> *Bytes            a header's value (name lower-case), or empty
+//   engine_version_code("1.46") -> 1046           major * 1000 + minor, or -1
+//
+// The engine advertises API version ENGINE_API_VERSION and accepts a /vX.Y prefix from
+// ENGINE_MIN_API_VERSION up to it; a version outside is a 400 with Docker's own message. Every
+// response says Connection: close: one request per connection in this phase.
+//
+// Routes (phase 0): GET|HEAD /_ping, GET /version, GET /info, GET /containers/json. Anything else
+// is Docker's 404 {"message":"page not found"}.
+
+include "any/cloud/http1-client.snd"
+include "any/json.snd"
+include "x86_64/linux/os.snd"
+include "x86_64/linux/bytes.snd"
+
+let ENGINE_VERSION: string = "0.1.0"
+let ENGINE_API_VERSION: string = "1.46"
+let ENGINE_MIN_API_VERSION: string = "1.24"
+let ENGINE_API_CODE = 1046
+let ENGINE_MIN_API_CODE = 1024
+let ENGINE_SERVER: string = "sond-engine/0.1.0 (linux)"
+let ENGINE_ROOT_DIR: string = "/var/lib/sond-engine"
+let ENGINE_UTS_FIELD = 65
+
+struct Engine { kernel: *Bytes, hostname: *Bytes, ncpu: i64, mem: i64 }
+
+struct EngineReq { ok: i64, method: *Bytes, path: *Bytes, query: *Bytes, version: *Bytes, body: *Bytes }
+
+// ── host facts ──────────────────────────────────────────────────────────────────
+
+// Field `index` of struct utsname (six 65-byte NUL-terminated fields: sysname, nodename, release,
+// version, machine, domainname), or an empty buffer when uname fails.
+fn engine_uname_field(index: i64) -> *Bytes {
+    let out = bytes_new()
+    let u: u8[390]
+    if os_uname(u) < 0 { return out }
+    let base = index * ENGINE_UTS_FIELD
+    let mut i = 0
+    let mut more = 1
+    for more == 1 && i < ENGINE_UTS_FIELD - 1 {
+        let k = base + i
+        if k >= 0 && k < 390 {
+            if u[k] == 0 {
+                more = 0
+            } else {
+                bytes_push(out, u[k])
+                i = i + 1
+            }
+        } else {
+            more = 0
+        }
+    }
+    out
+}
+
+pub fn engine_new() -> *Engine {
+    let e: *Engine = heap_alloc(32) as *Engine
+    e.kernel = engine_uname_field(2)
+    e.hostname = engine_uname_field(1)
+    // NCPU and MemTotal are to come from lib/x86_64/linux/cgroup.snd (cg_effective_cpus,
+    // cg_host_mem), which does not compile on this compiler until
+    // lib/any/global_const_slice_end_repro_test.snd is fixed; 0 until then.
+    e.ncpu = 0
+    e.mem = 0
+    e
+}
+
+// ── request parsing ─────────────────────────────────────────────────────────────
+
+// The value of header `name` (lower-case) in the head of `raw`, blanks trimmed, or empty.
+pub fn engine_header(raw: Bytes, name: string) -> *Bytes {
+    let head_end = h1_find_crlfcrlf(raw)
+    let stop = if head_end < 0 { bytes_len(raw) } else { head_end }
+    let mut pos = h1_line_end(raw, 0) + 2
+    for pos < stop {
+        let le = h1_line_end(raw, pos)
+        let colon = h1_index_of(raw, 58, pos, le)
+        if colon > pos {
+            if h1_name_is(raw, pos, colon, name) == 1 {
+                let vs = h1_skip_blanks(raw, colon + 1, le)
+                let mut ve = le
+                for ve > vs && (bytes_get(raw, ve - 1) == 32 || bytes_get(raw, ve - 1) == 9) {
+                    ve = ve - 1
+                }
+                return bytes_slice(raw, vs, ve)
+            }
+        }
+        pos = le + 2
+    }
+    bytes_new()
+}
+
+// The Content-Length of the request head, 0 when absent, -1 when it is not a number.
+fn engine_content_length(raw: Bytes) -> i64 {
+    let v = engine_header(raw, "content-length")
+    if bytes_len(v) == 0 { return 0 }
+    h1_decimal(v, 0, bytes_len(v))
+}
+
+// 1 once the head and its whole Content-Length body are in `raw`, else 0.
+pub fn engine_request_complete(raw: Bytes) -> i64 {
+    let head_end = h1_find_crlfcrlf(raw)
+    if head_end < 0 { return 0 }
+    let cl = engine_content_length(raw)
+    if cl < 0 { return 1 }
+    if bytes_len(raw) >= head_end + 4 + cl { 1 } else { 0 }
+}
+
+// major * 1000 + minor of an API version "M.m", or -1 when it is not two decimal numbers.
+pub fn engine_version_code(v: Bytes) -> i64 {
+    let dot = bytes_index_of(v, 46)
+    if dot < 1 { return 0 - 1 }
+    let major = h1_decimal(v, 0, dot)
+    let minor = h1_decimal(v, dot + 1, bytes_len(v))
+    if major < 0 || minor < 0 || minor > 999 { return 0 - 1 }
+    major * 1000 + minor
+}
+
+
+// Splits `raw` into a request. ok is 1 for a request line METHOD SP TARGET SP HTTP/x.y with a
+// complete head, else 0. A target /vX.Y/rest has version X.Y and path /rest.
+pub fn engine_parse_request(raw: Bytes) -> *EngineReq {
+    let q: *EngineReq = heap_alloc(48) as *EngineReq
+    q.ok = 0
+    q.method = bytes_new()
+    q.path = bytes_new()
+    q.query = bytes_new()
+    q.version = bytes_new()
+    q.body = bytes_new()
+    let head_end = h1_find_crlfcrlf(raw)
+    if head_end < 0 { return q }
+    let le = h1_line_end(raw, 0)
+    let sp1 = h1_index_of(raw, 32, 0, le)
+    if sp1 < 1 { return q }
+    let sp2 = h1_index_of(raw, 32, sp1 + 1, le)
+    if sp2 < sp1 + 2 { return q }
+    if le - sp2 - 1 < 8 { return q }
+    if h1_value_is(raw, sp2 + 1, sp2 + 6, "http/") == 0 { return q }
+    if bytes_get(raw, sp1 + 1) != 47 { return q }
+    q.method = bytes_slice(raw, 0, sp1)
+    let qm = h1_index_of(raw, 63, sp1 + 1, sp2)
+    let target_end = if qm < 0 { sp2 } else { qm }
+    if qm >= 0 { q.query = bytes_slice(raw, qm + 1, sp2) }
+    let mut path_start = sp1 + 1
+    let engine_is_digit = fn(c: i64) -> i64 {
+        if c >= 48 && c <= 57 { 1 } else { 0 }
+    }
+    if bytes_get(raw, sp1 + 2) == 118 && engine_is_digit(bytes_get(raw, sp1 + 3)) == 1 {
+        let slash = h1_index_of(raw, 47, sp1 + 2, target_end)
+        let vend = if slash < 0 { target_end } else { slash }
+        q.version = bytes_slice(raw, sp1 + 3, vend)
+        path_start = vend
+    }
+    q.path = bytes_slice(raw, path_start, target_end)
+    let cl = engine_content_length(raw)
+    if cl < 0 { return q }
+    let body_end = if head_end + 4 + cl < bytes_len(raw) { head_end + 4 + cl } else { bytes_len(raw) }
+    q.body = bytes_slice(raw, head_end + 4, body_end)
+    q.ok = 1
+    q
+}
+
+// ── responses ───────────────────────────────────────────────────────────────────
+
+// A whole response with the headers every Docker Engine response carries. A HEAD response
+// (head_only) keeps the headers and sends Content-Length 0 and no body.
+fn engine_reply(status: string, ctype: string, body: Bytes, head_only: bool) -> *Bytes {
+    let out = bytes_new()
+    bytes_append_str(out, "HTTP/1.1 ")
+    bytes_append_str(out, status)
+    bytes_append_str(out, "\r\nApi-Version: ")
+    bytes_append_str(out, ENGINE_API_VERSION)
+    bytes_append_str(out, "\r\nContent-Type: ")
+    bytes_append_str(out, ctype)
+    bytes_append_str(out, "\r\nDocker-Experimental: false\r\nOstype: linux\r\nServer: ")
+    bytes_append_str(out, ENGINE_SERVER)
+    bytes_append_str(out, "\r\nConnection: close\r\nContent-Length: ")
+    if head_only {
+        bytes_append_str(out, "0\r\n\r\n")
+        return out
+    }
+    bytes_append_int(out, bytes_len(body))
+    bytes_append_str(out, "\r\n\r\n")
+    bytes_append(out, body)
+    out
+}
+
+fn engine_json(status: string, node: JNode) -> *Bytes {
+    engine_reply(status, "application/json", json_encode(node), false)
+}
+
+// Docker's error body, {"message": text}.
+fn engine_error(status: string, text: Bytes) -> *Bytes {
+    let o = json_new_obj()
+    let t: u8[] = bytes_data(text)
+    json_obj_put(o, "message", json_new_bytes(t))
+    engine_json(status, o)
+}
+
+fn engine_bytes_node(b: Bytes) -> *JNode {
+    let s: u8[] = bytes_data(b)
+    json_new_bytes(s)
+}
+
+fn engine_ping(head_only: bool) -> *Bytes {
+    let out = bytes_new()
+    bytes_append_str(out, "HTTP/1.1 200 OK\r\nApi-Version: ")
+    bytes_append_str(out, ENGINE_API_VERSION)
+    bytes_append_str(out, "\r\nBuilder-Version: 1\r\nCache-Control: no-cache, no-store, must-revalidate\r\nContent-Type: text/plain; charset=utf-8\r\nDocker-Experimental: false\r\nOstype: linux\r\nPragma: no-cache\r\nServer: ")
+    bytes_append_str(out, ENGINE_SERVER)
+    bytes_append_str(out, "\r\nConnection: close\r\nContent-Length: ")
+    if head_only {
+        bytes_append_str(out, "0\r\n\r\n")
+    } else {
+        bytes_append_str(out, "2\r\n\r\nOK")
+    }
+    out
+}
+
+fn engine_version(e: Engine) -> *Bytes {
+    let o = json_new_obj()
+    let platform = json_new_obj()
+    json_obj_put(platform, "Name", json_new_str("Sond Engine"))
+    json_obj_put(o, "Platform", platform)
+    let comp = json_new_obj()
+    json_obj_put(comp, "Name", json_new_str("Engine"))
+    json_obj_put(comp, "Version", json_new_str(ENGINE_VERSION))
+    let details = json_new_obj()
+    json_obj_put(details, "ApiVersion", json_new_str(ENGINE_API_VERSION))
+    json_obj_put(details, "MinAPIVersion", json_new_str(ENGINE_MIN_API_VERSION))
+    json_obj_put(details, "Os", json_new_str("linux"))
+    json_obj_put(details, "Arch", json_new_str("amd64"))
+    json_obj_put(details, "KernelVersion", engine_bytes_node(e.kernel))
+    json_obj_put(comp, "Details", details)
+    let comps = json_new_arr()
+    json_arr_push(comps, comp)
+    json_obj_put(o, "Components", comps)
+    json_obj_put(o, "Version", json_new_str(ENGINE_VERSION))
+    json_obj_put(o, "ApiVersion", json_new_str(ENGINE_API_VERSION))
+    json_obj_put(o, "MinAPIVersion", json_new_str(ENGINE_MIN_API_VERSION))
+    json_obj_put(o, "GitCommit", json_new_str(""))
+    json_obj_put(o, "GoVersion", json_new_str(""))
+    json_obj_put(o, "Os", json_new_str("linux"))
+    json_obj_put(o, "Arch", json_new_str("amd64"))
+    json_obj_put(o, "KernelVersion", engine_bytes_node(e.kernel))
+    json_obj_put(o, "BuildTime", json_new_str(""))
+    engine_json("200 OK", o)
+}
+
+fn engine_info(e: Engine) -> *Bytes {
+    let o = json_new_obj()
+    json_obj_put(o, "ID", json_new_str(""))
+    json_obj_put(o, "Containers", json_new_int(0))
+    json_obj_put(o, "ContainersRunning", json_new_int(0))
+    json_obj_put(o, "ContainersPaused", json_new_int(0))
+    json_obj_put(o, "ContainersStopped", json_new_int(0))
+    json_obj_put(o, "Images", json_new_int(0))
+    json_obj_put(o, "Driver", json_new_str("vfs"))
+    json_obj_put(o, "DockerRootDir", json_new_str(ENGINE_ROOT_DIR))
+    json_obj_put(o, "OperatingSystem", json_new_str("linux"))
+    json_obj_put(o, "OSType", json_new_str("linux"))
+    json_obj_put(o, "Architecture", json_new_str("x86_64"))
+    json_obj_put(o, "NCPU", json_new_int(e.ncpu))
+    json_obj_put(o, "MemTotal", json_new_int(e.mem))
+    json_obj_put(o, "Name", engine_bytes_node(e.hostname))
+    json_obj_put(o, "ServerVersion", json_new_str(ENGINE_VERSION))
+    json_obj_put(o, "KernelVersion", engine_bytes_node(e.kernel))
+    json_obj_put(o, "CgroupDriver", json_new_str("cgroupfs"))
+    json_obj_put(o, "DefaultRuntime", json_new_str("runc"))
+    let runtimes = json_new_obj()
+    let runc = json_new_obj()
+    json_obj_put(runc, "path", json_new_str("runc"))
+    json_obj_put(runtimes, "runc", runc)
+    json_obj_put(o, "Runtimes", runtimes)
+    json_obj_put(o, "SecurityOptions", json_new_arr())
+    engine_json("200 OK", o)
+}
+
+// "client version X is too new|old ..." in Docker's words, or an empty buffer when `v` is
+// empty or within [ENGINE_MIN_API_VERSION, ENGINE_API_VERSION].
+fn engine_version_problem(v: Bytes) -> *Bytes {
+    let out = bytes_new()
+    if bytes_len(v) == 0 { return out }
+    let code = engine_version_code(v)
+    if code > ENGINE_API_CODE {
+        bytes_append_str(out, "client version ")
+        bytes_append(out, v)
+        bytes_append_str(out, " is too new. Maximum supported API version is ")
+        bytes_append_str(out, ENGINE_API_VERSION)
+        return out
+    }
+    if code < ENGINE_MIN_API_CODE {
+        bytes_append_str(out, "client version ")
+        bytes_append(out, v)
+        bytes_append_str(out, " is too old. Minimum supported API version is ")
+        bytes_append_str(out, ENGINE_MIN_API_VERSION)
+        bytes_append_str(out, ", please upgrade your client to a newer version")
+    }
+    out
+}
+
+fn engine_is(b: Bytes, s: string) -> i64 {
+    let t = bytes_from_str(s)
+    bytes_eq(b, t)
+}
+
+// The whole response to one raw request.
+pub fn engine_handle(e: Engine, raw: Bytes) -> *Bytes {
+    let q = engine_parse_request(raw)
+    if q.ok == 0 { return engine_error("400 Bad Request", bytes_from_str("malformed request")) }
+    let problem = engine_version_problem(q.version)
+    if bytes_len(problem) > 0 { return engine_error("400 Bad Request", problem) }
+    let get = engine_is(q.method, "GET")
+    if engine_is(q.path, "/_ping") == 1 {
+        if get == 1 { return engine_ping(false) }
+        if engine_is(q.method, "HEAD") == 1 { return engine_ping(true) }
+    }
+    if get == 1 && engine_is(q.path, "/version") == 1 { return engine_version(e) }
+    if get == 1 && engine_is(q.path, "/info") == 1 { return engine_info(e) }
+    if get == 1 && engine_is(q.path, "/containers/json") == 1 {
+        return engine_json("200 OK", json_new_arr())
+    }
+    engine_error("404 Not Found", bytes_from_str("page not found"))
+}

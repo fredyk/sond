@@ -1,0 +1,425 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Bitcoin transactions as bytes: CompactSize, parsing with and without segwit witness data,
+// serialization back to the same bytes, sizes and weight, and the context-free rules
+// (CheckTransaction) over a parsed transaction.
+//
+// The wire format and the rules follow Bitcoin Core (serialize.h ReadCompactSize,
+// primitives/transaction.h UnserializeTransaction / SerializeTransaction,
+// consensus/tx_check.cpp); the code is Sond's own. A parse never trusts a count it read: it
+// reserves nothing ahead and stops at the first byte that is not there, so a forged count costs
+// the bytes that were really sent and no more.
+
+include "ledger_utxo.snd"
+include "x86_64/linux/heap.snd"
+include "x86_64/linux/vec.snd"
+
+let MAX_BLOCK_WEIGHT = 4000000
+let WITNESS_SCALE_FACTOR = 4
+let MAX_SIZE = 33554432
+
+// Parse errors.
+let RD_TRUNCATED = 1
+let RD_NONCANONICAL = 2
+let RD_SIZE_TOO_LARGE = 3
+let RD_SUPERFLUOUS_WITNESS = 4
+let RD_UNKNOWN_OPTIONAL_DATA = 5
+
+// ---- reading ------------------------------------------------------------------------------------
+
+struct Rd { b: u8[], pos: i64, err: i64 }
+
+pub fn rd_new(b: u8[]) -> *Rd {
+    let r: *Rd = heap_alloc(32) as *Rd
+    r.b = b
+    r.pos = 0
+    r.err = 0
+    r
+}
+
+pub fn rd_error(r: Rd) -> i64 { r.err }
+
+fn rd_fail(r: *Rd, e: i64) {
+    if r.err == 0 { r.err = e }
+}
+
+// Skips `n` bytes and returns where they start; flags truncation when they are not all there.
+fn rd_skip(r: *Rd, n: i64) -> i64 {
+    let at = r.pos
+    if r.err != 0 { return at }
+    let b = r.b
+    if n < 0 || n > b.len - at {
+        rd_fail(r, RD_TRUNCATED)
+        return at
+    }
+    r.pos = at + n
+    at
+}
+
+// An unsigned little-endian number of `n` bytes (n <= 8); 0 once anything failed.
+fn rd_le(r: *Rd, n: i64) -> i64 {
+    let at = rd_skip(r, n)
+    if r.err != 0 { return 0 }
+    let b = r.b
+    let mut v = 0
+    for k in 0..n {
+        let i = at + k
+        if i >= 0 && i < b.len { v = v | (b[i] << (8 * k)) }
+    }
+    v
+}
+
+// A CompactSize: refused when written wider than it needs or above MAX_SIZE.
+pub fn rd_compact(r: *Rd) -> i64 {
+    let first = rd_le(r, 1)
+    if r.err != 0 { return 0 }
+    let mut v = first
+    if first == 253 {
+        v = rd_le(r, 2)
+        if r.err == 0 && v < 253 { rd_fail(r, RD_NONCANONICAL) }
+    } else if first == 254 {
+        v = rd_le(r, 4)
+        if r.err == 0 && v < 65536 { rd_fail(r, RD_NONCANONICAL) }
+    } else if first == 255 {
+        v = rd_le(r, 8)
+        if r.err == 0 && v >= 0 && v < 4294967296 { rd_fail(r, RD_NONCANONICAL) }
+    }
+    if r.err == 0 && (v < 0 || v > MAX_SIZE) { rd_fail(r, RD_SIZE_TOO_LARGE) }
+    if r.err != 0 { return 0 }
+    v
+}
+
+// ---- writing ------------------------------------------------------------------------------------
+
+// Writes the low `n` bytes of `v` little-endian at `at`; returns the position after them.
+fn put_bytes_le(b: u8[], at: i64, v: i64, n: i64) -> i64 {
+    for i in 0..n {
+        let p = at + i
+        if p >= 0 && p < b.len { b[p] = (v >>> (8 * i)) & 255 }
+    }
+    at + n
+}
+
+// The bytes a CompactSize of `v` takes.
+pub fn compact_size_len(v: i64) -> i64 {
+    if v < 253 { return 1 }
+    if v <= 65535 { return 3 }
+    if v <= 4294967295 { return 5 }
+    9
+}
+
+// Writes `v` as a CompactSize at `at`; returns the position after it.
+pub fn compact_write(v: i64, b: u8[], at: i64) -> i64 {
+    let n = compact_size_len(v)
+    if n == 1 { return put_bytes_le(b, at, v, 1) }
+    let mark = if n == 3 { 253 } else if n == 5 { 254 } else { 255 }
+    let next = put_bytes_le(b, at, mark, 1)
+    put_bytes_le(b, next, v, n - 1)
+}
+
+// A byte buffer that grows as it is written.
+struct ByteBuf { data: u8[], len: i64 }
+
+pub fn bb_new(cap: i64) -> *ByteBuf {
+    let bb: *ByteBuf = heap_alloc(24) as *ByteBuf
+    let c = if cap < 16 { 16 } else { cap }
+    bb.data = heap_alloc(c)
+    bb.len = 0
+    bb
+}
+
+fn bb_reserve(bb: *ByteBuf, extra: i64) {
+    let need = bb.len + extra
+    let d = bb.data
+    if need <= d.len { return }
+    let mut cap = d.len * 2
+    if cap < need { cap = need }
+    let nd = heap_alloc(cap)
+    for i in 0..bb.len {
+        if i < d.len && i < nd.len { nd[i] = d[i] }
+    }
+    bb.data = nd
+}
+
+pub fn bb_le(bb: *ByteBuf, v: i64, n: i64) {
+    bb_reserve(bb, n)
+    bb.len = put_bytes_le(bb.data, bb.len, v, n)
+}
+
+pub fn bb_compact(bb: *ByteBuf, v: i64) {
+    bb_reserve(bb, 9)
+    bb.len = compact_write(v, bb.data, bb.len)
+}
+
+pub fn bb_bytes(bb: *ByteBuf, src: u8[]) {
+    bb_reserve(bb, src.len)
+    let d = bb.data
+    for i in 0..src.len {
+        let p = bb.len + i
+        if p >= 0 && p < d.len { d[p] = src[i] }
+    }
+    bb.len = bb.len + src.len
+}
+
+// The written bytes.
+pub fn bb_view(bb: ByteBuf) -> u8[] {
+    let d = bb.data
+    if bb.len >= 0 && bb.len <= d.len { return d[0:bb.len] }
+    d[0:0]
+}
+
+// ---- transactions -------------------------------------------------------------------------------
+
+// The words of one input in BTx.ins: prevout txid offset, prevout n, scriptSig offset and
+// length, sequence, witness offset, length and item count.
+let IN_WORDS = 8
+// The words of one output in BTx.outs: value, scriptPubKey offset and length.
+let OUT_WORDS = 3
+
+struct BTx { raw: u8[], err: i64, consumed: i64, version: i64, locktime: i64, ins: *Vec<i64>, outs: *Vec<i64> }
+
+pub fn btx_error(t: BTx) -> i64 { t.err }
+pub fn btx_consumed(t: BTx) -> i64 { t.consumed }
+pub fn btx_input_count(t: BTx) -> i64 { vec_len(t.ins) / IN_WORDS }
+pub fn btx_output_count(t: BTx) -> i64 { vec_len(t.outs) / OUT_WORDS }
+pub fn btx_version(t: BTx) -> i64 { t.version }
+pub fn btx_locktime(t: BTx) -> i64 { t.locktime }
+
+fn in_word(t: BTx, i: i64, w: i64) -> i64 { vec_get(t.ins, i * IN_WORDS + w) }
+fn out_word(t: BTx, i: i64, w: i64) -> i64 { vec_get(t.outs, i * OUT_WORDS + w) }
+
+pub fn btx_output_value(t: BTx, i: i64) -> i64 { out_word(t, i, 0) }
+pub fn btx_set_output_value(t: BTx, i: i64, v: i64) { vec_set(t.outs, i * OUT_WORDS, v) }
+pub fn btx_input_n(t: BTx, i: i64) -> i64 { in_word(t, i, 1) }
+pub fn btx_input_sequence(t: BTx, i: i64) -> i64 { in_word(t, i, 4) }
+
+// A sub-slice of the raw bytes, empty when out of range.
+fn raw_part(t: BTx, off: i64, len: i64) -> u8[] {
+    let raw = t.raw
+    if off >= 0 && len >= 0 && off <= raw.len && len <= raw.len - off { return raw[off:off + len] }
+    raw[0:0]
+}
+
+pub fn btx_input_prevout(t: BTx, i: i64) -> u8[] { raw_part(t, in_word(t, i, 0), 32) }
+pub fn btx_input_script(t: BTx, i: i64) -> u8[] { raw_part(t, in_word(t, i, 2), in_word(t, i, 3)) }
+pub fn btx_output_script(t: BTx, i: i64) -> u8[] { raw_part(t, out_word(t, i, 1), out_word(t, i, 2)) }
+
+// Reads a vector of inputs into t.ins.
+fn read_inputs(r: *Rd, t: BTx) {
+    let n = rd_compact(r)
+    let mut i = 0
+    for i < n && r.err == 0 {
+        let prev = rd_skip(r, 32)
+        let pn = rd_le(r, 4)
+        let slen = rd_compact(r)
+        let soff = rd_skip(r, slen)
+        let seq = rd_le(r, 4)
+        if r.err == 0 {
+            vec_push(t.ins, prev)
+            vec_push(t.ins, pn)
+            vec_push(t.ins, soff)
+            vec_push(t.ins, slen)
+            vec_push(t.ins, seq)
+            vec_push(t.ins, 0)
+            vec_push(t.ins, 0)
+            vec_push(t.ins, 0)
+        }
+        i = i + 1
+    }
+}
+
+fn read_outputs(r: *Rd, t: BTx) {
+    let n = rd_compact(r)
+    let mut i = 0
+    for i < n && r.err == 0 {
+        let v = rd_le(r, 8)
+        let slen = rd_compact(r)
+        let soff = rd_skip(r, slen)
+        if r.err == 0 {
+            vec_push(t.outs, v)
+            vec_push(t.outs, soff)
+            vec_push(t.outs, slen)
+        }
+        i = i + 1
+    }
+}
+
+// 1 when some input carries a non-empty witness stack.
+pub fn btx_has_witness(t: BTx) -> i64 {
+    for i in 0..btx_input_count(t) {
+        if in_word(t, i, 7) > 0 { return 1 }
+    }
+    0
+}
+
+// Parses a transaction, with witness data allowed. btx_error says whether it worked;
+// btx_consumed how many bytes it took.
+pub fn btx_parse(raw: u8[]) -> *BTx {
+    let t: *BTx = heap_alloc(64) as *BTx
+    t.raw = raw
+    t.err = 0
+    t.consumed = 0
+    t.ins = vec_new<i64>()
+    t.outs = vec_new<i64>()
+    let r = rd_new(raw)
+    t.version = rd_le(r, 4)
+    let mut flags = 0
+    read_inputs(r, t)
+    if r.err == 0 && btx_input_count(t) == 0 {
+        flags = rd_le(r, 1)
+        if flags != 0 {
+            read_inputs(r, t)
+            read_outputs(r, t)
+        }
+    } else {
+        read_outputs(r, t)
+    }
+    if r.err == 0 && flags & 1 != 0 {
+        flags = flags ^ 1
+        for i in 0..btx_input_count(t) {
+            let start = r.pos
+            let items = rd_compact(r)
+            let mut k = 0
+            for k < items && r.err == 0 {
+                let len = rd_compact(r)
+                rd_skip(r, len)
+                k = k + 1
+            }
+            vec_set(t.ins, i * IN_WORDS + 5, start)
+            vec_set(t.ins, i * IN_WORDS + 6, r.pos - start)
+            vec_set(t.ins, i * IN_WORDS + 7, items)
+        }
+        if r.err == 0 && btx_has_witness(t) == 0 { rd_fail(r, RD_SUPERFLUOUS_WITNESS) }
+    }
+    if r.err == 0 && flags != 0 { rd_fail(r, RD_UNKNOWN_OPTIONAL_DATA) }
+    t.locktime = rd_le(r, 4)
+    t.err = r.err
+    t.consumed = r.pos
+    t
+}
+
+// Bytes reserved for the parsed inputs and outputs: grows with what was really read, never with
+// a count that was claimed.
+pub fn btx_bytes_reserved(t: BTx) -> i64 {
+    (vec_len(t.ins) + vec_len(t.outs)) * 8
+}
+
+// Appends the serialization of `t` (with its witness data when with_witness is 1 and it has
+// any) to `bb`.
+pub fn btx_write(t: BTx, with_witness: i64, bb: *ByteBuf) {
+    let wit = if with_witness == 1 { btx_has_witness(t) } else { 0 }
+    bb_le(bb, t.version, 4)
+    if wit == 1 {
+        bb_compact(bb, 0)
+        bb_le(bb, 1, 1)
+    }
+    let n_in = btx_input_count(t)
+    bb_compact(bb, n_in)
+    for i in 0..n_in {
+        let prevout = btx_input_prevout(t, i)
+        bb_bytes(bb, prevout)
+        bb_le(bb, in_word(t, i, 1), 4)
+        let s = btx_input_script(t, i)
+        bb_compact(bb, s.len)
+        bb_bytes(bb, s)
+        bb_le(bb, in_word(t, i, 4), 4)
+    }
+    let n_out = btx_output_count(t)
+    bb_compact(bb, n_out)
+    for i in 0..n_out {
+        bb_le(bb, out_word(t, i, 0), 8)
+        let s = btx_output_script(t, i)
+        bb_compact(bb, s.len)
+        bb_bytes(bb, s)
+    }
+    if wit == 1 {
+        for i in 0..n_in {
+            let wit = raw_part(t, in_word(t, i, 5), in_word(t, i, 6))
+            bb_bytes(bb, wit)
+        }
+    }
+    bb_le(bb, t.locktime, 4)
+}
+
+// Serializes `t` into `out`; returns the full length (bytes past out.len are not written).
+pub fn btx_serialize(t: BTx, with_witness: i64, out: u8[]) -> i64 {
+    let raw = t.raw
+    let bb = bb_new(raw.len + 16)
+    btx_write(t, with_witness, bb)
+    let v = bb_view(bb)
+    for i in 0..v.len {
+        if i < out.len { out[i] = v[i] }
+    }
+    v.len
+}
+
+fn serialized_len(t: BTx, with_witness: i64) -> i64 {
+    let raw = t.raw
+    let bb = bb_new(raw.len + 16)
+    btx_write(t, with_witness, bb)
+    bb.len
+}
+
+// The size without witness data.
+pub fn btx_base_size(t: BTx) -> i64 { serialized_len(t, 0) }
+
+// Weight: base size * 3 + total size (BIP141).
+pub fn btx_weight(t: BTx) -> i64 {
+    btx_base_size(t) * (WITNESS_SCALE_FACTOR - 1) + serialized_len(t, 1)
+}
+
+fn prevout_is_null(t: BTx, i: i64) -> i64 {
+    if in_word(t, i, 1) != 4294967295 { return 0 }
+    let p = btx_input_prevout(t, i)
+    for k in 0..p.len {
+        if p[k] != 0 { return 0 }
+    }
+    1
+}
+
+
+// CheckTransaction: inputs and outputs present, base size within a block, every output and
+// their total in range, no prevout twice, a coinbase's scriptSig of 2 to 100 bytes, and no null
+// prevout outside a coinbase.
+pub fn btx_check(t: *BTx) -> i64 {
+    let n_in = btx_input_count(t)
+    let n_out = btx_output_count(t)
+    if n_in == 0 { return BAD_TXNS_VIN_EMPTY }
+    if n_out == 0 { return BAD_TXNS_VOUT_EMPTY }
+    if btx_base_size(t) * WITNESS_SCALE_FACTOR > MAX_BLOCK_WEIGHT { return BAD_TXNS_OVERSIZE }
+    let mut total = 0
+    for i in 0..n_out {
+        let v = btx_output_value(t, i)
+        if v < 0 { return BAD_TXNS_VOUT_NEGATIVE }
+        if v > MAX_MONEY { return BAD_TXNS_VOUT_TOOLARGE }
+        total = total + v
+        if money_range(total) == 0 { return BAD_TXNS_TXOUTTOTAL_TOOLARGE }
+    }
+    for i in 0..n_in {
+        for j in 0..i {
+            let same_prevout = fn(t: *BTx, i: i64, j: i64) -> i64 {
+                if in_word(t, i, 1) != in_word(t, j, 1) { return 0 }
+                let a = btx_input_prevout(t, i)
+                let b = btx_input_prevout(t, j)
+                if a.len != b.len { return 0 }
+                for k in 0..a.len {
+                    if k < b.len {
+                        if a[k] != b[k] { return 0 }
+                    }
+                }
+                1
+            }
+            if same_prevout(t, i, j) == 1 { return BAD_TXNS_INPUTS_DUPLICATE }
+        }
+    }
+    if n_in == 1 && prevout_is_null(t, 0) == 1 {
+        let len = in_word(t, 0, 3)
+        if len < 2 || len > 100 { return BAD_CB_LENGTH }
+    } else {
+        for i in 0..n_in {
+            if prevout_is_null(t, i) == 1 { return BAD_TXNS_PREVOUT_NULL }
+        }
+    }
+    LEDGER_OK
+}

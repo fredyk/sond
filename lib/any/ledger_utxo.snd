@@ -1,0 +1,399 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// A pure model of a UTXO ledger with Bitcoin's money rules: the coin set, the context-free
+// transaction rules (CheckTransaction), the input rules (CheckTxInputs) and all-or-nothing block
+// connection (ConnectBlock: BIP30, BIP34, accumulated fees, the coinbase limit), recording the
+// undo data that lib/any/ledger_reorg.snd uses to disconnect a block.
+//
+// A coin is identified by its outpoint (txid, n) and holds a value, the height of the block
+// that created it and whether a coinbase created it. Transactions, blocks and undo data are
+// handles to word vectors. The rules follow Bitcoin Core's consensus/tx_check.cpp,
+// consensus/tx_verify.cpp, coins.cpp and validation.cpp; the code is Sond's own.
+//
+// Connection works on a copy of the coin set and replaces the ledger's set only when every rule
+// held, so a refused block changes nothing: no partial spend survives a failure.
+
+include "ledger_amount.snd"
+include "x86_64/linux/heap.snd"
+include "x86_64/linux/vec.snd"
+
+let LEDGER_OK = 0
+let BAD_TXNS_VIN_EMPTY = 1
+let BAD_TXNS_VOUT_EMPTY = 2
+let BAD_TXNS_OVERSIZE = 3
+let BAD_TXNS_VOUT_NEGATIVE = 4
+let BAD_TXNS_VOUT_TOOLARGE = 5
+let BAD_TXNS_TXOUTTOTAL_TOOLARGE = 6
+let BAD_TXNS_INPUTS_DUPLICATE = 7
+let BAD_CB_LENGTH = 8
+let BAD_TXNS_PREVOUT_NULL = 9
+let BAD_TXNS_INPUTS_MISSINGORSPENT = 10
+let BAD_TXNS_PREMATURE_SPEND_OF_COINBASE = 11
+let BAD_TXNS_INPUTVALUES_OUTOFRANGE = 12
+let BAD_TXNS_IN_BELOWOUT = 13
+let BAD_TXNS_FEE_OUTOFRANGE = 14
+let BAD_OVERWRITE_UNSPENT = 15
+let BAD_CB_MISSING = 16
+let BAD_CB_MULTIPLE = 17
+let BAD_CB_HEIGHT = 18
+let BAD_CB_AMOUNT = 19
+let BAD_TXNS_BIP30 = 20
+let BAD_TXNS_ACCUMULATED_FEE_OUTOFRANGE = 21
+
+let COINBASE_MATURITY = 100
+
+// Flags of ledger_add_coin.
+let COIN_COINBASE = 1
+let COIN_OVERWRITE = 2
+
+// The words of one coin in the ledger's vector.
+let COIN_WORDS = 5
+
+// coins: COIN_WORDS words per coin (txid, n, value, height, coinbase). interval: blocks per
+// subsidy halving.
+struct Ledger { coins: *Vec<i64>, interval: i64 }
+
+// ins: two words per input (txid, n); outs: one value per output. height: the coinbase's
+// committed height (BIP34), -1 for an ordinary transaction.
+struct Tx { id: i64, ins: *Vec<i64>, outs: *Vec<i64>, height: i64 }
+
+struct Block { height: i64, txs: *Vec<*Tx> }
+
+// coins: the spent coins, COIN_WORDS words each, in spending order. counts: how many inputs
+// each non-coinbase transaction of the block spent.
+struct Undo { coins: *Vec<i64>, counts: *Vec<i64> }
+
+// ---- transactions -------------------------------------------------------------------------------
+
+pub fn tx_new(id: i64) -> *Tx {
+    let t: *Tx = heap_alloc(32) as *Tx
+    t.id = id
+    t.ins = vec_new<i64>()
+    t.outs = vec_new<i64>()
+    t.height = 0 - 1
+    t
+}
+
+// A coinbase: one null input (txid 0, n -1) and the block height it commits to.
+pub fn tx_new_coinbase(id: i64, height: i64) -> *Tx {
+    let t = tx_new(id)
+    tx_add_input(t, 0, 0 - 1)
+    t.height = height
+    t
+}
+
+pub fn tx_add_input(t: Tx, txid: i64, n: i64) {
+    vec_push(t.ins, txid)
+    vec_push(t.ins, n)
+}
+
+pub fn tx_add_output(t: Tx, value: i64) {
+    vec_push(t.outs, value)
+}
+
+pub fn tx_id(t: Tx) -> i64 { t.id }
+pub fn tx_input_count(t: Tx) -> i64 { vec_len(t.ins) / 2 }
+pub fn tx_input_txid(t: Tx, i: i64) -> i64 { vec_get(t.ins, 2 * i) }
+pub fn tx_input_n(t: Tx, i: i64) -> i64 { vec_get(t.ins, 2 * i + 1) }
+pub fn tx_output_count(t: Tx) -> i64 { vec_len(t.outs) }
+pub fn tx_output_value(t: Tx, i: i64) -> i64 { vec_get(t.outs, i) }
+
+// a + b as a valid amount, or -1 (never an amount) when it is not one: the caller turns the -1
+// into its own reject code on the next line.
+fn sum_or_minus_one(a: i64, b: i64) -> i64 {
+    match amount_add(a, b) {
+        SumOk(s) => s,
+        SumOutOfRange => 0 - 1,
+    }
+}
+
+fn is_null_prevout(txid: i64, n: i64) -> i64 {
+    if txid == 0 && n == 0 - 1 { 1 } else { 0 }
+}
+
+// A coinbase has exactly one input and it is the null prevout.
+pub fn tx_is_coinbase(t: Tx) -> i64 {
+    if tx_input_count(t) != 1 { return 0 }
+    is_null_prevout(tx_input_txid(t, 0), tx_input_n(t, 0))
+}
+
+// The context-free rules, in Bitcoin's order: inputs and outputs present, every output and their
+// total in range, no input twice, and a null prevout only as a coinbase's single input.
+pub fn tx_check(t: Tx) -> i64 {
+    let n_in = tx_input_count(t)
+    let n_out = tx_output_count(t)
+    if n_in == 0 { return BAD_TXNS_VIN_EMPTY }
+    if n_out == 0 { return BAD_TXNS_VOUT_EMPTY }
+    let mut total = 0
+    for i in 0..n_out {
+        let v = tx_output_value(t, i)
+        if v < 0 { return BAD_TXNS_VOUT_NEGATIVE }
+        if v > MAX_MONEY { return BAD_TXNS_VOUT_TOOLARGE }
+        total = sum_or_minus_one(total, v)
+        if total < 0 { return BAD_TXNS_TXOUTTOTAL_TOOLARGE }
+    }
+    for i in 0..n_in {
+        for j in 0..i {
+            if tx_input_txid(t, i) == tx_input_txid(t, j) && tx_input_n(t, i) == tx_input_n(t, j) {
+                return BAD_TXNS_INPUTS_DUPLICATE
+            }
+        }
+    }
+    if tx_is_coinbase(t) == 0 {
+        for i in 0..n_in {
+            if is_null_prevout(tx_input_txid(t, i), tx_input_n(t, i)) == 1 { return BAD_TXNS_PREVOUT_NULL }
+        }
+    }
+    LEDGER_OK
+}
+
+// ---- the coin set -------------------------------------------------------------------------------
+
+pub fn ledger_new() -> *Ledger {
+    let l: *Ledger = heap_alloc(16) as *Ledger
+    l.coins = vec_new<i64>()
+    l.interval = 210000
+    l
+}
+
+pub fn ledger_set_halving_interval(l: *Ledger, interval: i64) {
+    l.interval = interval
+}
+
+pub fn ledger_count(l: Ledger) -> i64 { vec_len(l.coins) / COIN_WORDS }
+
+fn coin_word(l: Ledger, i: i64, w: i64) -> i64 { vec_get(l.coins, i * COIN_WORDS + w) }
+
+pub fn ledger_coin_txid_at(l: Ledger, i: i64) -> i64 { coin_word(l, i, 0) }
+pub fn ledger_coin_n_at(l: Ledger, i: i64) -> i64 { coin_word(l, i, 1) }
+pub fn ledger_coin_value_at(l: Ledger, i: i64) -> i64 { coin_word(l, i, 2) }
+pub fn ledger_coin_height_at(l: Ledger, i: i64) -> i64 { coin_word(l, i, 3) }
+pub fn ledger_coin_coinbase_at(l: Ledger, i: i64) -> i64 { coin_word(l, i, 4) }
+
+// The index of the coin at (txid, n), or -1 when there is none.
+pub fn ledger_find(l: Ledger, txid: i64, n: i64) -> i64 {
+    let count = ledger_count(l)
+    for i in 0..count {
+        if coin_word(l, i, 0) == txid && coin_word(l, i, 1) == n { return i }
+    }
+    0 - 1
+}
+
+pub fn ledger_have(l: Ledger, txid: i64, n: i64) -> i64 {
+    if ledger_find(l, txid, n) >= 0 { 1 } else { 0 }
+}
+
+// The value of the coin at (txid, n), or -1 when there is none.
+pub fn ledger_coin_value(l: Ledger, txid: i64, n: i64) -> i64 {
+    let i = ledger_find(l, txid, n)
+    if i < 0 { return 0 - 1 }
+    coin_word(l, i, 2)
+}
+
+// The height of the coin at (txid, n), or -1 when there is none.
+pub fn ledger_coin_height(l: Ledger, txid: i64, n: i64) -> i64 {
+    let i = ledger_find(l, txid, n)
+    if i < 0 { return 0 - 1 }
+    coin_word(l, i, 3)
+}
+
+// Adds a coin. `flags` may hold COIN_COINBASE (a coinbase created it) and COIN_OVERWRITE. Over an
+// unspent coin of the same outpoint it is refused unless COIN_OVERWRITE is set (Bitcoin's
+// AddCoin with possible_overwrite: only a coinbase from before BIP30 may replace one), in which
+// case the new coin replaces the old.
+pub fn ledger_add_coin(l: Ledger, txid: i64, n: i64, value: i64, height: i64, flags: i64) -> i64 {
+    let coinbase = if flags & COIN_COINBASE != 0 { 1 } else { 0 }
+    let i = ledger_find(l, txid, n)
+    if i >= 0 {
+        if flags & COIN_OVERWRITE == 0 { return BAD_OVERWRITE_UNSPENT }
+        vec_set(l.coins, i * COIN_WORDS + 2, value)
+        vec_set(l.coins, i * COIN_WORDS + 3, height)
+        vec_set(l.coins, i * COIN_WORDS + 4, coinbase)
+        return LEDGER_OK
+    }
+    vec_push(l.coins, txid)
+    vec_push(l.coins, n)
+    vec_push(l.coins, value)
+    vec_push(l.coins, height)
+    vec_push(l.coins, coinbase)
+    LEDGER_OK
+}
+
+// Removes the coin at (txid, n): 1 when it was there, 0 when there was nothing to spend.
+pub fn ledger_spend_coin(l: Ledger, txid: i64, n: i64) -> i64 {
+    let i = ledger_find(l, txid, n)
+    if i < 0 { return 0 }
+    // Move the last coin into the hole.
+    let last = ledger_count(l) - 1
+    for w in 0..COIN_WORDS {
+        vec_set(l.coins, i * COIN_WORDS + w, coin_word(l, last, w))
+    }
+    for w in 0..COIN_WORDS {
+        vec_pop(l.coins)
+    }
+    1
+}
+
+// The sum of every coin's value.
+pub fn ledger_supply(l: Ledger) -> i64 {
+    let mut s = 0
+    for i in 0..ledger_count(l) {
+        s = s + coin_word(l, i, 2)
+    }
+    s
+}
+
+pub fn ledger_clone(l: Ledger) -> *Ledger {
+    let c = ledger_new()
+    c.interval = l.interval
+    let n = vec_len(l.coins)
+    for i in 0..n {
+        vec_push(c.coins, vec_get(l.coins, i))
+    }
+    c
+}
+
+// 1 when both hold exactly the same coins (outpoint, value, height and coinbase flag), in any
+// order.
+pub fn ledger_same(a: Ledger, b: Ledger) -> i64 {
+    if ledger_count(a) != ledger_count(b) { return 0 }
+    for i in 0..ledger_count(a) {
+        let j = ledger_find(b, coin_word(a, i, 0), coin_word(a, i, 1))
+        if j < 0 { return 0 }
+        for w in 2..COIN_WORDS {
+            if coin_word(a, i, w) != coin_word(b, j, w) { return 0 }
+        }
+    }
+    1
+}
+
+// ---- inputs ---------------------------------------------------------------------------------------
+
+// The input rules of `t` against the coin set, for a spend in the block at `spend_height`: every
+// input exists, a coinbase coin is 100 blocks deep, each input value and their total are valid
+// amounts, the outputs do not exceed the inputs, and the fee is a valid amount.
+pub fn tx_check_inputs(l: Ledger, t: Tx, spend_height: i64) -> i64 {
+    let n_in = tx_input_count(t)
+    for i in 0..n_in {
+        if ledger_have(l, tx_input_txid(t, i), tx_input_n(t, i)) == 0 { return BAD_TXNS_INPUTS_MISSINGORSPENT }
+    }
+    let mut value_in = 0
+    for i in 0..n_in {
+        let k = ledger_find(l, tx_input_txid(t, i), tx_input_n(t, i))
+        if coin_word(l, k, 4) == 1 && spend_height - coin_word(l, k, 3) < COINBASE_MATURITY {
+            return BAD_TXNS_PREMATURE_SPEND_OF_COINBASE
+        }
+        value_in = sum_or_minus_one(value_in, coin_word(l, k, 2))
+        if value_in < 0 { return BAD_TXNS_INPUTVALUES_OUTOFRANGE }
+    }
+    let mut value_out = 0
+    for i in 0..tx_output_count(t) {
+        value_out = sum_or_minus_one(value_out, tx_output_value(t, i))
+        if value_out < 0 { return BAD_TXNS_TXOUTTOTAL_TOOLARGE }
+    }
+    if value_in < value_out { return BAD_TXNS_IN_BELOWOUT }
+    if money_range(value_in - value_out) == 0 { return BAD_TXNS_FEE_OUTOFRANGE }
+    LEDGER_OK
+}
+
+// Inputs minus outputs of `t` against the coin set (meaningful once tx_check_inputs passed).
+pub fn tx_fee(l: Ledger, t: Tx) -> i64 {
+    let mut fee = 0
+    for i in 0..tx_input_count(t) {
+        fee = fee + ledger_coin_value(l, tx_input_txid(t, i), tx_input_n(t, i))
+    }
+    for i in 0..tx_output_count(t) {
+        fee = fee - tx_output_value(t, i)
+    }
+    fee
+}
+
+// ---- blocks ---------------------------------------------------------------------------------------
+
+pub fn block_new(height: i64) -> *Block {
+    let b: *Block = heap_alloc(16) as *Block
+    b.height = height
+    b.txs = vec_new<*Tx>()
+    b
+}
+
+pub fn block_add_tx(b: Block, t: *Tx) {
+    vec_push(b.txs, t)
+}
+
+pub fn block_ntx(b: Block) -> i64 { vec_len(b.txs) }
+
+pub fn block_tx_at(b: Block, i: i64) -> *Tx {
+    vec_get(b.txs, i)
+}
+
+pub fn block_height(b: Block) -> i64 { b.height }
+
+pub fn undo_new() -> *Undo {
+    let u: *Undo = heap_alloc(16) as *Undo
+    u.coins = vec_new<i64>()
+    u.counts = vec_new<i64>()
+    u
+}
+
+pub fn undo_tx_count(u: Undo) -> i64 { vec_len(u.counts) }
+pub fn undo_inputs_of(u: Undo, i: i64) -> i64 { vec_get(u.counts, i) }
+pub fn undo_coin_count(u: Undo) -> i64 { vec_len(u.coins) / COIN_WORDS }
+pub fn undo_coin_word(u: Undo, i: i64, w: i64) -> i64 { vec_get(u.coins, i * COIN_WORDS + w) }
+
+// Connects block `b` to the ledger, recording into `u` the coins it spends. Returns LEDGER_OK
+// and changes the ledger only when the whole block is valid; otherwise returns the first rule
+// broken and leaves the ledger and `u` as they were.
+pub fn ledger_connect_block(l: *Ledger, b: Block, u: *Undo) -> i64 {
+    let n = block_ntx(b)
+    if n == 0 { return BAD_CB_MISSING }
+    if tx_is_coinbase(block_tx_at(b, 0)) == 0 { return BAD_CB_MISSING }
+    for i in 0..n {
+        if i > 0 && tx_is_coinbase(block_tx_at(b, i)) == 1 { return BAD_CB_MULTIPLE }
+    }
+    let w = ledger_clone(l)
+    let spent = vec_new<i64>()
+    let counts = vec_new<i64>()
+    let mut fees = 0
+    for i in 0..n {
+        let t = block_tx_at(b, i)
+        let r = tx_check(t)
+        if r != LEDGER_OK { return r }
+        for o in 0..tx_output_count(t) {
+            if ledger_have(w, tx_id(t), o) == 1 { return BAD_TXNS_BIP30 }
+        }
+        if i > 0 {
+            let ri = tx_check_inputs(w, t, b.height)
+            if ri != LEDGER_OK { return ri }
+            fees = sum_or_minus_one(fees, tx_fee(w, t))
+            if fees < 0 { return BAD_TXNS_ACCUMULATED_FEE_OUTOFRANGE }
+            for k in 0..tx_input_count(t) {
+                let txid = tx_input_txid(t, k)
+                let nn = tx_input_n(t, k)
+                let c = ledger_find(w, txid, nn)
+                for x in 0..COIN_WORDS {
+                    vec_push(spent, coin_word(w, c, x))
+                }
+                ledger_spend_coin(w, txid, nn)
+            }
+            vec_push(counts, tx_input_count(t))
+        }
+        let flags = if i == 0 { COIN_COINBASE } else { 0 }
+        for o in 0..tx_output_count(t) {
+            ledger_add_coin(w, tx_id(t), o, tx_output_value(t, o), b.height, flags)
+        }
+    }
+    let c0 = block_tx_at(b, 0)
+    if c0.height != b.height { return BAD_CB_HEIGHT }
+    let mut claimed = 0
+    for o in 0..tx_output_count(c0) {
+        claimed = claimed + tx_output_value(c0, o)
+    }
+    if claimed > block_subsidy(b.height, l.interval) + fees { return BAD_CB_AMOUNT }
+    // Every rule held: the new set replaces the old, and the undo data is complete.
+    l.coins = w.coins
+    u.coins = spent
+    u.counts = counts
+    LEDGER_OK
+}

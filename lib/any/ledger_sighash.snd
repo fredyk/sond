@@ -1,0 +1,143 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// The legacy (pre-segwit) signature hash: the 32 bytes an ECDSA signature over input `n_in` of a
+// transaction commits to, for a script code and a hash type.
+//
+// Follows Bitcoin Core's SignatureHash for SigVersion::BASE (script/interpreter.cpp,
+// CTransactionSignatureSerializer), quirks included, because a signature hash that differs in
+// one byte is a different authorization:
+//   - an input index past the inputs, or SIGHASH_SINGLE with no output of that index, signs the
+//     constant 1 (byte 0 = 1, the rest 0) instead of failing;
+//   - OP_CODESEPARATOR opcodes are cut out of the script code, but the length written before it
+//     is the script's length minus their count even when a truncated push ends the parse early;
+//   - SIGHASH_NONE and SIGHASH_SINGLE zero the other inputs' sequences; SIGHASH_SINGLE blanks
+//     the outputs before n_in to value -1 and an empty script; ANYONECANPAY keeps one input.
+// The code is Sond's own.
+
+include "ledger_merkle.snd"
+include "x86_64/linux/heap.snd"
+
+let SIGHASH_ALL = 1
+let SIGHASH_NONE = 2
+let SIGHASH_SINGLE = 3
+let SIGHASH_ANYONECANPAY = 128
+let OP_CODESEPARATOR = 171
+
+// One script opcode from `pc`: returns pc_after * 512 + opcode * 2 + ok, where ok is 0 when the
+// opcode or its push does not fit (GetScriptOp's failure, pc_after where it stopped reading).
+fn script_op(s: u8[], pc: i64) -> i64 {
+    if pc < 0 || pc >= s.len { return pc * 512 }
+    let op = s[pc]
+    let mut p = pc + 1
+    if op <= 78 {
+        let mut size = 0
+        if op < 76 {
+            size = op
+        } else if op == 76 {
+            if s.len - p < 1 { return p * 512 + op * 2 }
+            if p >= 0 && p < s.len { size = s[p] }
+            p = p + 1
+        } else if op == 77 {
+            if s.len - p < 2 { return p * 512 + op * 2 }
+            if p >= 0 && p + 1 < s.len { size = s[p] | (s[p + 1] << 8) }
+            p = p + 2
+        } else {
+            if s.len - p < 4 { return p * 512 + op * 2 }
+            if p >= 0 && p + 3 < s.len { size = s[p] | (s[p + 1] << 8) | (s[p + 2] << 16) | (s[p + 3] << 24) }
+            p = p + 4
+        }
+        if s.len - p < size { return p * 512 + op * 2 }
+        p = p + size
+    }
+    p * 512 + op * 2 + 1
+}
+
+// Writes the script code with its OP_CODESEPARATORs cut out, the way SerializeScriptCode does.
+fn write_script_code(bb: *ByteBuf, s: u8[]) {
+    let mut separators = 0
+    let mut pc = 0
+    for {
+        let r = script_op(s, pc)
+        pc = r >> 9
+        if r & 1 == 0 { break }
+        if (r >> 1) & 255 == OP_CODESEPARATOR { separators = separators + 1 }
+    }
+    bb_compact(bb, s.len - separators)
+    let mut begin = 0
+    pc = 0
+    for {
+        let r = script_op(s, pc)
+        pc = r >> 9
+        if r & 1 == 0 { break }
+        if (r >> 1) & 255 == OP_CODESEPARATOR {
+            let stop = pc - 1
+            if begin >= 0 && begin <= stop && stop <= s.len { bb_bytes(bb, s[begin:stop]) }
+            begin = pc
+        }
+    }
+    if begin != s.len && begin >= 0 && begin <= pc && pc <= s.len { bb_bytes(bb, s[begin:pc]) }
+}
+
+fn write_one(out: u8[]) {
+    for k in 0..out.len {
+        if k < 32 { out[k] = 0 }
+    }
+    if 0 < out.len { out[0] = 1 }
+}
+
+// The legacy signature hash of input `n_in` of `t` for `script` and `hash_type`, into `out`
+// (32 bytes, hash order).
+pub fn sighash_legacy(t: BTx, script: u8[], n_in: i64, hash_type: i64, out: u8[]) {
+    let n_inputs = btx_input_count(t)
+    let n_outputs = btx_output_count(t)
+    let base = hash_type & 31
+    if n_in < 0 || n_in >= n_inputs {
+        write_one(out)
+        return
+    }
+    if base == SIGHASH_SINGLE && n_in >= n_outputs {
+        write_one(out)
+        return
+    }
+    let any_one = hash_type & SIGHASH_ANYONECANPAY != 0
+    let hash_single = base == SIGHASH_SINGLE
+    let hash_none = base == SIGHASH_NONE
+    let bb = bb_new(256 + script.len)
+    bb_le(bb, btx_version(t), 4)
+    let count_in = if any_one { 1 } else { n_inputs }
+    bb_compact(bb, count_in)
+    for k in 0..count_in {
+        let i = if any_one { n_in } else { k }
+        let prevout = btx_input_prevout(t, i)
+        bb_bytes(bb, prevout)
+        bb_le(bb, btx_input_n(t, i), 4)
+        if i != n_in {
+            bb_compact(bb, 0)
+        } else {
+            write_script_code(bb, script)
+        }
+        if i != n_in && (hash_single || hash_none) {
+            bb_le(bb, 0, 4)
+        } else {
+            bb_le(bb, btx_input_sequence(t, i), 4)
+        }
+    }
+    let count_out = if hash_none { 0 } else if hash_single { n_in + 1 } else { n_outputs }
+    bb_compact(bb, count_out)
+    for o in 0..count_out {
+        if hash_single && o != n_in {
+            bb_le(bb, 0 - 1, 8)
+            bb_compact(bb, 0)
+        } else {
+            bb_le(bb, btx_output_value(t, o), 8)
+            let s = btx_output_script(t, o)
+            bb_compact(bb, s.len)
+            bb_bytes(bb, s)
+        }
+    }
+    bb_le(bb, btx_locktime(t), 4)
+    bb_le(bb, hash_type, 4)
+    let bytes = bb_view(bb)
+    sha256d(bytes, out)
+}

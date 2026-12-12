@@ -1,0 +1,162 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Tests for lib/any/cloud/engine/server.snd. One process plays both ends, with no fork: the client
+// connects (the kernel queues the connection on the listening socket) and writes its request,
+// then engine_serve_one accepts it, answers and closes, and the client reads the reply. The
+// request and the reply fit the socket buffers, so nothing blocks.
+
+unsafe
+
+include "any/cloud/engine/server.snd"
+include "any/cloud/docker.snd"
+include "x86_64/linux/testing.snd"
+
+// A socket path unique to this test process: /tmp/sond-engine-<pid>-<tag>.sock.
+fn t_path(tag: string) -> *Bytes {
+    let p = bytes_from_str("/tmp/sond-engine-")
+    unsafe { bytes_append_int(p, syscall(SYS_getpid)) }
+    bytes_push(p, 45)
+    bytes_append_str(p, tag)
+    bytes_append_str(p, ".sock")
+    p
+}
+
+// The NUL-terminated copy of `b`, for a syscall that takes a C string.
+fn t_cstr(b: Bytes) -> *Bytes {
+    let c = bytes_new()
+    bytes_append(c, b)
+    bytes_push(c, 0)
+    c
+}
+
+// A client connected to the unix socket at `path`, or an invalid fd.
+fn t_connect(path: Bytes) -> fd {
+    let n = engine_sockaddr_len(path)
+    if n < 0 { return fd_from_int(n) }
+    let sa: u8[110]
+    engine_sockaddr_fill(sa, path)
+    unsafe {
+        let s = syscall(SYS_socket, 1, 1, 0)
+        if s < 0 { return fd_from_int(s) }
+        if syscall(SYS_connect, s, sa, n) < 0 {
+            syscall(SYS_close, s)
+            return fd_from_int(0 - 1)
+        }
+    }
+    fd_from_int(s)
+}
+
+
+// The decoded reply of the engine to `req`, sent over a real unix socket at a fresh path.
+fn t_roundtrip(tag: string, req: string) -> *H1Response {
+    let path = t_path(tag)
+    let lsn = engine_listen(path)
+    assert(lsn >= 0)
+    let c = t_connect(path)
+    assert(fd_is_valid(c))
+    let r = bytes_from_str(req)
+    assert_eq(unix_send_all(c, bytes_data(r), bytes_len(r)), 0)
+    unsafe {
+        syscall(SYS_shutdown, int_from_fd(c), 1)
+        assert_eq(engine_serve_one(engine_new(), lsn), 0)
+        let t_read_all = fn(f: fd) -> *Bytes {
+            let raw = bytes_new()
+            let buf: u8[4096]
+            let mut got = unix_recv(f, buf, 4096)
+            for got > 0 {
+                for i in 0..4096 {
+                    if i < got { bytes_push(raw, buf[i]) }
+                }
+                got = unix_recv(f, buf, 4096)
+            }
+            raw
+        }
+        let raw = t_read_all(c)
+        unix_close(c)
+        syscall(SYS_close, lsn)
+        let cp = t_cstr(path)
+        let cps: u8[] = bytes_data(cp)
+        syscall(SYS_unlink, cps)
+    }
+    let h = h1_response_new()
+    h1_parse_response(raw, h)
+    h
+}
+
+test "the socket is created with mode 0600: only its owner may connect" {
+    let path = t_path("mode")
+    let lsn = engine_listen(path)
+    assert(lsn >= 0)
+    let st: i64[18]
+    let cp = t_cstr(path)
+    let cps: u8[] = bytes_data(cp)
+    unsafe {
+        assert_eq(syscall(SYS_stat, cps, st), 0)
+        let mode = st[3] & 4095
+        assert_eq(mode, 384)
+        assert_eq((st[3] & 61440), 49152)
+        syscall(SYS_close, lsn)
+        syscall(SYS_unlink, cps)
+    }
+}
+
+test "a stale socket file at the path is replaced, not an error" {
+    let path = t_path("stale")
+    let a = engine_listen(path)
+    assert(a >= 0)
+    unsafe {
+        syscall(SYS_close, a)
+        let b = engine_listen(path)
+        assert(b >= 0)
+        syscall(SYS_close, b)
+        let cp = t_cstr(path)
+        let cps: u8[] = bytes_data(cp)
+        syscall(SYS_unlink, cps)
+    }
+}
+
+test "a path longer than sun_path is refused with -ENAMETOOLONG" {
+    let p = bytes_from_str("/tmp/")
+    for i in 0..120 { bytes_push(p, 120) }
+    assert_eq(engine_sockaddr_len(p), 0 - 36)
+    assert_eq(engine_listen(p), 0 - 36)
+}
+
+test "the sockaddr of a path is the family, the path and its NUL" {
+    let p = bytes_from_str("/run/x.sock")
+    assert_eq(engine_sockaddr_len(p), 2 + 11 + 1)
+    let sa: u8[110]
+    engine_sockaddr_fill(sa, p)
+    assert_eq(sa[0], 1)
+    assert_eq(sa[1], 0)
+    assert_eq(sa[2], 47)
+    assert_eq(sa[12], 107)
+    assert_eq(sa[13], 0)
+}
+
+test "one connection gets the ping reply over the socket" {
+    let h = t_roundtrip("ping", "GET /_ping HTTP/1.1\r\nHost: docker\r\nConnection: close\r\n\r\n")
+    assert_eq(h.err, 0)
+    assert_eq(h.status, 200)
+    assert_eq(bytes_eq(h.body, bytes_from_str("OK")), 1)
+}
+
+test "a request with a body is read whole before it is answered" {
+    let h = t_roundtrip("body", "POST /nope HTTP/1.1\r\nContent-Length: 5\r\n\r\nhello")
+    assert_eq(h.err, 0)
+    assert_eq(h.status, 404)
+}
+
+test "a client that sends a partial request and closes gets a 400" {
+    let h = t_roundtrip("short", "GET /_ping HTTP/1.1\r\nHost: x\r\n")
+    assert_eq(h.status, 400)
+}
+
+test "serving one connection on a bad descriptor returns accept's error, -EBADF" {
+    assert_eq(engine_serve_one(engine_new(), 0 - 1), 0 - 9)
+}
+
+test "the serve loop stops at accept's error and returns it" {
+    assert_eq(engine_serve(engine_new(), 0 - 1), 0 - 9)
+}

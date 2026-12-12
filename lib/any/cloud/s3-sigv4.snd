@@ -1,0 +1,212 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// lib/any/cloud/s3-sigv4.snd: AWS Signature Version 4 for S3 and S3-compatible servers.
+//
+// API (every string is a *Bytes; an empty one means "absent"):
+//   s3_sha256_hex(data) -> lowercase hex SHA-256 of the body, the x-amz-content-sha256 value
+//   s3_uri_encode(src, keep_slash) -> RFC 3986 percent-encoding (unreserved kept; '/' only when
+//                                     keep_slash is 1, so a path keeps its slashes and a query
+//                                     value does not)
+//   sigv4_authorization(S3Sign) -> the Authorization header value
+//   sigv4_presign_query(S3Sign, expires) -> the query string of a presigned GET (the
+//                                     X-Amz-* parameters, the signature last)
+//
+// The S3Sign fields are the request as it is sent: method, path (already percent-encoded, as on
+// the wire), query (the canonical query string, sorted and encoded, empty for none), host, range,
+// content_type, token (x-amz-security-token), payload_hash (hex), amz_date (YYYYMMDDTHHMMSSZ),
+// region, access (key id) and secret. Signed headers are fixed: content-type (when present),
+// host, range (when present), x-amz-content-sha256, x-amz-date and x-amz-security-token (when
+// present). They come out in that alphabetical order, so no sorting happens here. A header value
+// must not contain runs of spaces or leading and trailing spaces (SigV4 would fold them).
+//
+// Verified against the AWS published examples and independently computed SigV4 values in
+// s3-sigv4_test.snd.
+
+include "x86_64/linux/bytes.snd"
+include "any/crypto/hash/sha256.snd"
+include "any/crypto/mac/hmac-sha256.snd"
+
+struct S3Sign { method: *Bytes, path: *Bytes, query: *Bytes, host: *Bytes, range: *Bytes, content_type: *Bytes, token: *Bytes, payload_hash: *Bytes, amz_date: *Bytes, region: *Bytes, access: *Bytes, secret: *Bytes }
+
+// The lowercase hex of every byte of `b`.
+fn s3_hex(b: Bytes) -> *Bytes {
+    let out = bytes_new()
+    let hx: string = "0123456789abcdef"
+    let digits: u8[16] = hx.utf8
+    for i in 0..bytes_len(b) {
+        let c = bytes_get(b, i)
+        bytes_push(out, digits[(c >> 4) & 15])
+        bytes_push(out, digits[c & 15])
+    }
+    out
+}
+
+pub fn s3_sha256_hex(data: Bytes) -> *Bytes {
+    let d: u8[32]
+    let src: u8[] = bytes_data(data)
+    sha256_hash(src, bytes_len(data), d)
+    let out = bytes_new()
+    for i in 0..32 {
+        bytes_push(out, d[i])
+    }
+    s3_hex(out)
+}
+
+// HMAC-SHA256 of `msg` under `key`, both as Bytes; the 32-byte MAC comes back as Bytes.
+fn s3_hmac(key: Bytes, msg: Bytes) -> *Bytes {
+    let mac: u8[32]
+    let k: u8[] = bytes_data(key)
+    let m: u8[] = bytes_data(msg)
+    hmac_sha256(k, bytes_len(key), m, bytes_len(msg), mac)
+    let out = bytes_new()
+    for i in 0..32 {
+        bytes_push(out, mac[i])
+    }
+    out
+}
+
+pub fn s3_uri_encode(src: Bytes, keep_slash: i64) -> *Bytes {
+    let out = bytes_new()
+    let hx: string = "0123456789ABCDEF"
+    let digits: u8[16] = hx.utf8
+    for i in 0..bytes_len(src) {
+        let c = bytes_get(src, i)
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        let mark = c == '-' || c == '_' || c == '.' || c == '~'
+        let slash = c == '/' && keep_slash == 1
+        if plain || mark || slash {
+            bytes_push(out, c)
+        } else {
+            bytes_push(out, '%')
+            bytes_push(out, digits[(c >> 4) & 15])
+            bytes_push(out, digits[c & 15])
+        }
+    }
+    out
+}
+
+// Appends one signed header: its line for the canonical headers and its name for the list.
+fn s3_header(ch: *Bytes, sn: *Bytes, name: string, value: Bytes) {
+    bytes_append_str(ch, name)
+    bytes_push(ch, ':')
+    bytes_append(ch, value)
+    bytes_push(ch, 10)
+    bytes_append_str(sn, name)
+    bytes_push(sn, ';')
+}
+
+// The scope "YYYYMMDD/region/s3/aws4_request" of a request dated `amz_date`.
+fn s3_scope(amz_date: Bytes, region: Bytes) -> *Bytes {
+    let day = bytes_slice(amz_date, 0, 8)
+    let scope = bytes_new()
+    bytes_append(scope, day)
+    bytes_push(scope, '/')
+    bytes_append(scope, region)
+    bytes_append_str(scope, "/s3/aws4_request")
+    scope
+}
+
+fn s3_canonical_request(method: Bytes, path: Bytes, query: Bytes, ch: Bytes, signed: Bytes, payload: Bytes) -> *Bytes {
+    let cr = bytes_new()
+    bytes_append(cr, method)
+    bytes_push(cr, 10)
+    bytes_append(cr, path)
+    bytes_push(cr, 10)
+    bytes_append(cr, query)
+    bytes_push(cr, 10)
+    bytes_append(cr, ch)
+    bytes_push(cr, 10)
+    bytes_append(cr, signed)
+    bytes_push(cr, 10)
+    bytes_append(cr, payload)
+    cr
+}
+
+// "AWS4-HMAC-SHA256\n<amz_date>\n<scope>\n<hex SHA-256 of the canonical request>".
+fn s3_string_to_sign(amz_date: Bytes, scope: Bytes, cr: Bytes) -> *Bytes {
+    let sts = bytes_from_str("AWS4-HMAC-SHA256\n")
+    bytes_append(sts, amz_date)
+    bytes_push(sts, 10)
+    bytes_append(sts, scope)
+    bytes_push(sts, 10)
+    let h = s3_sha256_hex(cr)
+    bytes_append(sts, h)
+    sts
+}
+
+// The four-step derived key: HMAC chain over the date, region, service and "aws4_request".
+fn s3_signing_key(secret: Bytes, amz_date: Bytes, region: Bytes) -> *Bytes {
+    let k0 = bytes_from_str("AWS4")
+    bytes_append(k0, secret)
+    let day = bytes_slice(amz_date, 0, 8)
+    let k1 = s3_hmac(k0, day)
+    let k2 = s3_hmac(k1, region)
+    let k3 = s3_hmac(k2, bytes_from_str("s3"))
+    s3_hmac(k3, bytes_from_str("aws4_request"))
+}
+
+pub fn sigv4_authorization(s: S3Sign) -> *Bytes {
+    let ch = bytes_new()
+    let sn = bytes_new()
+    if bytes_len(s.content_type) > 0 {
+        s3_header(ch, sn, "content-type", s.content_type)
+    }
+    s3_header(ch, sn, "host", s.host)
+    if bytes_len(s.range) > 0 {
+        s3_header(ch, sn, "range", s.range)
+    }
+    s3_header(ch, sn, "x-amz-content-sha256", s.payload_hash)
+    s3_header(ch, sn, "x-amz-date", s.amz_date)
+    if bytes_len(s.token) > 0 {
+        s3_header(ch, sn, "x-amz-security-token", s.token)
+    }
+    let signed = bytes_slice(sn, 0, bytes_len(sn) - 1)
+    let cr = s3_canonical_request(s.method, s.path, s.query, ch, signed, s.payload_hash)
+    let scope = s3_scope(s.amz_date, s.region)
+    let sts = s3_string_to_sign(s.amz_date, scope, cr)
+    let key = s3_signing_key(s.secret, s.amz_date, s.region)
+    let sig = s3_hex(s3_hmac(key, sts))
+
+    let out = bytes_from_str("AWS4-HMAC-SHA256 Credential=")
+    bytes_append(out, s.access)
+    bytes_push(out, '/')
+    bytes_append(out, scope)
+    bytes_append_str(out, ", SignedHeaders=")
+    bytes_append(out, signed)
+    bytes_append_str(out, ", Signature=")
+    bytes_append(out, sig)
+    out
+}
+
+// The presigned query for a GET (or any method that carries no body): host is the only signed
+// header and the payload is UNSIGNED-PAYLOAD. `s.query` and `s.payload_hash` are not used.
+pub fn sigv4_presign_query(s: S3Sign, expires: i64) -> *Bytes {
+    let scope = s3_scope(s.amz_date, s.region)
+    let cred = bytes_new()
+    bytes_append(cred, s.access)
+    bytes_push(cred, '/')
+    bytes_append(cred, scope)
+    let encoded_cred = s3_uri_encode(cred, 0)
+
+    let q = bytes_from_str("X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=")
+    bytes_append(q, encoded_cred)
+    bytes_append_str(q, "&X-Amz-Date=")
+    bytes_append(q, s.amz_date)
+    bytes_append_str(q, "&X-Amz-Expires=")
+    bytes_append_int(q, expires)
+    bytes_append_str(q, "&X-Amz-SignedHeaders=host")
+
+    let ch = bytes_new()
+    let sn = bytes_new()
+    s3_header(ch, sn, "host", s.host)
+    let signed = bytes_from_str("host")
+    let cr = s3_canonical_request(s.method, s.path, q, ch, signed, bytes_from_str("UNSIGNED-PAYLOAD"))
+    let sts = s3_string_to_sign(s.amz_date, scope, cr)
+    let key = s3_signing_key(s.secret, s.amz_date, s.region)
+    let sig = s3_hex(s3_hmac(key, sts))
+
+    bytes_append_str(q, "&X-Amz-Signature=")
+    bytes_append(q, sig)
+    q
+}

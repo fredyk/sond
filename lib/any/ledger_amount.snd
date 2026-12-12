@@ -1,0 +1,264 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Amounts of a ledger in its smallest unit (1 coin = COIN units), with Bitcoin's rules:
+// the valid range [0, MAX_MONEY], sums that refuse to leave it, fee rates computed and compared
+// without losing precision or wrapping, the money text format, and the block subsidy schedule.
+//
+// The rules follow Bitcoin Core (consensus/amount.h, policy/feerate.cpp, util/feefrac.h,
+// util/moneystr.cpp, validation.cpp GetBlockSubsidy); the code is Sond's own. Every operation
+// that could leave the range returns an enum whose error variant has no number in it, so an
+// overflowed value cannot be used by mistake: the caller has to match it away.
+
+include "x86_64/linux/heap.snd"
+
+let COIN = 100000000
+let MAX_MONEY = 2100000000000000
+
+enum AmountSum { SumOk(i64), SumOutOfRange }
+enum FeeResult { FeeOk(i64), FeeOverflow }
+enum MoneyParse { MoneyOk(i64), MoneyBad }
+
+// Set by fee_units: 1 when the last fee did not fit.
+let mut fee_failed = 0
+
+// 1 when `v` is a valid amount: 0 <= v <= MAX_MONEY.
+pub fn money_range(v: i64) -> i64 {
+    if v >= 0 && v <= MAX_MONEY { 1 } else { 0 }
+}
+
+// total + v, when both and the sum are valid amounts. Both terms are at most MAX_MONEY, so the
+// sum cannot wrap before it is checked.
+pub fn amount_add(total: i64, v: i64) -> AmountSum {
+    let both = money_range(total) == 1 && money_range(v) == 1
+    let s = if both { total + v } else { 0 - 1 }
+    if money_range(s) == 1 { SumOk(s) } else { SumOutOfRange }
+}
+
+// Unsigned a < b on the 64 bits of two words.
+fn ult(a: i64, b: i64) -> i64 {
+    let m = 0 - 9223372036854775807 - 1
+    if (a ^ m) < (b ^ m) { 1 } else { 0 }
+}
+
+// Compares the signed 128-bit products a*b and c*d: -1, 0 or 1.
+
+// The quotient of the unsigned product a * v (a < 2^64 as bits, 0 <= v < 2^31) by d
+// (0 < d < 2^31), as quotient and a remainder flag: q * 2 + (remainder != 0); -1 when the
+// quotient does not fit 63 bits.
+fn mul_div_u(a: i64, v: i64, d: i64) -> i64 {
+    if d <= 0 { return 0 - 1 }
+    let hi = mulhi_u64(a, v)
+    let lo = mullo_u64(a, v)
+    // Long division by 32-bit limbs; every partial value is below d * 2^32 < 2^63.
+    let mask = 4294967295
+    let mut r = 0
+    let c3 = (r << 32) | (hi >>> 32)
+    let q3 = c3 / d
+    r = c3 % d
+    let c2 = (r << 32) | (hi & mask)
+    let q2 = c2 / d
+    r = c2 % d
+    let c1 = (r << 32) | (lo >>> 32)
+    let q1 = c1 / d
+    r = c1 % d
+    let c0 = (r << 32) | (lo & mask)
+    let q0 = c0 / d
+    r = c0 % d
+    // The quotient must fit 62 bits so that q * 2 + flag still fits a signed word.
+    if q3 != 0 || q2 != 0 || q1 >= 1073741824 { return 0 - 1 }
+    let q = (q1 << 32) | q0
+    let flag = if r != 0 { 1 } else { 0 }
+    q * 2 + flag
+}
+
+// The fee of `vbytes` at the rate fee/size, rounded up (Bitcoin's CFeeRate::GetFee). A size of
+// 0 or less is the empty rate and costs 0; a negative rate never rounds a nonzero size to 0.
+pub fn feerate_fee(fee: i64, size: i64, vbytes: i64) -> FeeResult {
+    let f = fee_units(fee, size, vbytes)
+    if fee_failed == 1 { FeeOverflow } else { FeeOk(f) }
+}
+
+// The fee of feerate_fee as a plain number, with fee_failed set when it does not fit.
+fn fee_units(fee: i64, size: i64, vbytes: i64) -> i64 {
+    fee_failed = 0
+    if size <= 0 || size > 2147483647 { return 0 }
+    if vbytes < 0 || vbytes > 2147483647 {
+        fee_failed = 1
+        return 0
+    }
+    let neg = fee < 0
+    let mag = if neg { 0 - fee } else { fee }
+    let qf = mul_div_u(mag, vbytes, size)
+    if qf < 0 {
+        fee_failed = 1
+        return 0
+    }
+    let q = qf >> 1
+    let inexact = qf & 1
+    let mut out = 0
+    if neg {
+        // Rounding up a negative value is rounding its magnitude down.
+        out = 0 - q
+        if out == 0 && vbytes != 0 { out = 0 - 1 }
+    } else {
+        out = q + inexact
+    }
+    out
+}
+
+// The rate fee/size per 1000 vbytes, rounded down (CFeeRate::GetFeePerK); 0 for the empty rate.
+pub fn feerate_per_k(fee: i64, size: i64) -> i64 {
+    if size <= 0 || size > 2147483647 { return 0 }
+    let neg = fee < 0
+    let mag = if neg { 0 - fee } else { fee }
+    let qf = mul_div_u(mag, 1000, size)
+    if qf < 0 { return if neg { 0 - 9223372036854775807 - 1 } else { 9223372036854775807 } }
+    let q = qf >> 1
+    if neg { 0 - q - (qf & 1) } else { q }
+}
+
+// Compares the rates f1/s1 and f2/s2 exactly, by cross products in 128 bits: -1, 0 or 1. A size
+// of 0 or less is the empty rate (0 over 0).
+pub fn feerate_cmp(f1: i64, s1: i64, f2: i64, s2: i64) -> i64 {
+    let a = if s1 > 0 { f1 } else { 0 }
+    let b = if s1 > 0 { s1 } else { 0 }
+    let c = if s2 > 0 { f2 } else { 0 }
+    let d = if s2 > 0 { s2 } else { 0 }
+    let cmp_products = fn(a: i64, b: i64, c: i64, d: i64) -> i64 {
+        let h1 = mulhi_i64(a, b)
+        let h2 = mulhi_i64(c, d)
+        if h1 < h2 { return 0 - 1 }
+        if h1 > h2 { return 1 }
+        let l1 = mullo_u64(a, b)
+        let l2 = mullo_u64(c, d)
+        if l1 == l2 { return 0 }
+        if ult(l1, l2) == 1 { 0 - 1 } else { 1 }
+    }
+    cmp_products(a, d, c, b)
+}
+
+// The byte at `i`, or -1 outside the slice.
+fn byte_at(b: u8[], i: i64) -> i64 {
+    if i >= 0 && i < b.len { b[i] } else { 0 - 1 }
+}
+
+// Writes `v` at `i` when `i` is inside the slice.
+fn byte_put(b: u8[], i: i64, v: i64) {
+    if i >= 0 && i < b.len { b[i] = v }
+}
+
+// Writes `v` as money text (at least two decimals, trailing zeros trimmed, "-" when negative)
+// into `out`; returns its length. `out` needs 21 bytes for any int64.
+pub fn format_money(v: i64, out: u8[]) -> i64 {
+    let mut q = v / COIN
+    let mut r = v % COIN
+    if v < 0 {
+        q = 0 - q
+        r = 0 - r
+    }
+    let digits: u8[] = heap_alloc(24)
+    let mut nd = 0
+    let mut qq = q
+    for {
+        byte_put(digits, nd, '0' + qq % 10)
+        nd = nd + 1
+        qq = qq / 10
+        if qq == 0 { break }
+    }
+    let mut n = 0
+    if v < 0 {
+        byte_put(out, n, '-')
+        n = n + 1
+    }
+    for k in 0..nd {
+        let i = nd - 1 - k
+        byte_put(out, n, byte_at(digits, i))
+        n = n + 1
+    }
+    byte_put(out, n, '.')
+    n = n + 1
+    // Eight decimals, then trim zeros down to two.
+    let frac: u8[] = heap_alloc(8)
+    let mut rr = r
+    for k in 0..8 {
+        let i = 7 - k
+        byte_put(frac, i, '0' + rr % 10)
+        rr = rr / 10
+    }
+    let mut keep = 8
+    for keep > 2 && byte_at(frac, keep - 1) == '0' {
+        keep = keep - 1
+    }
+    for i in 0..keep {
+        byte_put(out, n, byte_at(frac, i))
+        n = n + 1
+    }
+    n
+}
+
+fn is_space(c: i64) -> i64 {
+    if c == ' ' || c == 9 || c == 10 || c == 11 || c == 12 || c == 13 { 1 } else { 0 }
+}
+
+// Reads money text: outer whitespace trimmed, digits, an optional '.' and up to 8 decimals.
+// Refused: an embedded NUL, empty text, inner whitespace, a sign, a ninth decimal, more than
+// 10 whole digits, or a value outside [0, MAX_MONEY]. Never rounds.
+pub fn parse_money(s: u8[]) -> MoneyParse {
+    let v = money_units(s)
+    if v >= 0 { MoneyOk(v) } else { MoneyBad }
+}
+
+// parse_money as a plain number: the units, or -1 when the text is refused.
+fn money_units(s: u8[]) -> i64 {
+    for i in 0..s.len {
+        if s[i] == 0 { return 0 - 1 }
+    }
+    let mut a = 0
+    let mut b = s.len
+    for a < b && is_space(byte_at(s, a)) == 1 {
+        a = a + 1
+    }
+    for b > a && is_space(byte_at(s, b - 1)) == 1 {
+        b = b - 1
+    }
+    if a >= b { return 0 - 1 }
+    let mut whole = 0
+    let mut whole_digits = 0
+    let mut units = 0
+    let mut p = a
+    let mut seen_dot = 0
+    for p < b && seen_dot == 0 {
+        let c = byte_at(s, p)
+        if c == '.' {
+            seen_dot = 1
+        } else {
+            if c < '0' || c > '9' { return 0 - 1 }
+            whole_digits = whole_digits + 1
+            if whole_digits > 10 { return 0 - 1 }
+            whole = whole * 10 + (c - '0')
+        }
+        p = p + 1
+    }
+    if seen_dot == 1 {
+        let mut mult = COIN / 10
+        for p < b && mult > 0 && byte_at(s, p) >= '0' && byte_at(s, p) <= '9' {
+            units = units + mult * (byte_at(s, p) - '0')
+            mult = mult / 10
+            p = p + 1
+        }
+    }
+    if p < b { return 0 - 1 }
+    let value = whole * COIN + units
+    if money_range(value) == 0 { return 0 - 1 }
+    value
+}
+
+// The subsidy of the block at `height` when it halves every `interval` blocks: 50 coins, halved
+// once per interval, and 0 from the 64th halving on (a shift by 64 or more is not a halving).
+pub fn block_subsidy(height: i64, interval: i64) -> i64 {
+    if interval <= 0 || height < 0 { return 0 }
+    let halvings = height / interval
+    if halvings >= 64 { return 0 }
+    (50 * COIN) >> halvings
+}

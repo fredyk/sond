@@ -1,0 +1,272 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Property tests for lib/any/ledger_utxo.snd and lib/any/ledger_reorg.snd: long random sequences of blocks, attacks and
+// reorganisations against the model, with the money invariants checked after every step. Run
+// with:
+//   sond test lib/any/ledger_property_test.snd
+//
+// In the spirit of Bitcoin Core v32.1's simulation and fuzz targets (MIT, Copyright (c) The
+// Bitcoin Core developers; see tests/vectors/bitcoin/LICENSE): src/test/coins_tests.cpp
+// (coins_cache_simulation_test, updatecoins_simulation_test), src/test/fuzz/utxo_total_supply.cpp
+// (the supply never exceeds what the subsidy schedule paid) and src/test/fuzz/coinscache_sim.cpp.
+// The generator is a fixed-seed LCG, so any failure replays from its seed.
+//
+// Invariants, after every step:
+//   supply == issued - burned            no money is created or destroyed except by the coinbase
+//   issued <= sum of subsidies so far    the coinbase never pays itself more than the schedule
+//   a refused block changes nothing      every attack leaves the coin set exactly as it was
+//   disconnect(connect(S)) == S          a reorg gives back the exact prior set
+
+unsafe
+
+include "ledger_reorg.snd"
+include "x86_64/linux/testing.snd"
+
+let mut rng_state = 1
+
+fn rng_seed(s: i64) { rng_state = s }
+
+// The next value of a 64-bit LCG (Knuth's MMIX constants), its high 31 bits.
+fn rng() -> i64 {
+    rng_state = rng_state * 6364136223846793005 + 1442695040888963407
+    (rng_state >>> 33) & 0x7fffffff
+}
+
+// A value in 0..n-1 (n > 0).
+fn rng_below(n: i64) -> i64 {
+    if n <= 0 { return 0 }
+    rng() % n
+}
+
+// Index of a random coin spendable at `height` (mature if a coinbase), or -1 when none is.
+fn pick_spendable(l: Ledger, height: i64, avoid: Vec<i64>) -> i64 {
+    let n = ledger_count(l)
+    if n == 0 { return 0 - 1 }
+    let start = rng_below(n)
+    for k in 0..n {
+        let i = (start + k) % n
+        let mature = ledger_coin_coinbase_at(l, i) == 0 || height - ledger_coin_height_at(l, i) >= COINBASE_MATURITY
+        let mut taken = 0
+        for j in 0..vec_len(avoid) {
+            if vec_get(avoid, j) == i { taken = 1 }
+        }
+        if mature && taken == 0 { return i }
+    }
+    0 - 1
+}
+
+// The fee of the last transaction random_spend built.
+let mut last_fee = 0
+
+// A random valid spend at `height`: 1 to 3 distinct spendable coins into 1 to 3 outputs and a
+// random fee. Returns the transaction (no inputs when nothing is spendable) and leaves its fee in
+// `last_fee`.
+fn random_spend(l: Ledger, id: i64, height: i64) -> *Tx {
+    let t = tx_new(id)
+    let used = vec_new<i64>()
+    let mut total = 0
+    let n_in = 1 + rng_below(3)
+    for k in 0..n_in {
+        let i = pick_spendable(l, height, used)
+        if i >= 0 {
+            vec_push(used, i)
+            tx_add_input(t, ledger_coin_txid_at(l, i), ledger_coin_n_at(l, i))
+            total = total + ledger_coin_value_at(l, i)
+        }
+    }
+    let fee = if total > 0 { rng_below(total / 10 + 1) } else { 0 }
+    let mut left = total - fee
+    let n_out = 1 + rng_below(3)
+    for k in 0..n_out {
+        let v = if k == n_out - 1 { left } else { rng_below(left + 1) }
+        tx_add_output(t, v)
+        left = left - v
+    }
+    last_fee = fee
+    t
+}
+
+// A copy of `t` with output `which` raised by `delta`: the classic inflation attempt.
+fn inflated(t: Tx, id: i64, which: i64, delta: i64) -> *Tx {
+    let c = tx_new(id)
+    for i in 0..tx_input_count(t) {
+        tx_add_input(c, tx_input_txid(t, i), tx_input_n(t, i))
+    }
+    for i in 0..tx_output_count(t) {
+        let v = tx_output_value(t, i)
+        tx_add_output(c, if i == which { v + delta } else { v })
+    }
+    c
+}
+
+// A copy of `t` that repeats its first input: the 2018 duplicate-input shape.
+
+let mut issued = 0
+let mut burned = 0
+let mut paid_by_schedule = 0
+let mut next_id = 1000
+
+fn new_id() -> i64 {
+    next_id = next_id + 1
+    next_id
+}
+
+// One honest block at `height` with up to `max_tx` random spends. The coinbase claims the
+// subsidy plus all fees, minus a random amount it leaves unclaimed (burned). Asserts it connects.
+fn honest_block(l: *Ledger, height: i64, max_tx: i64, u: *Undo) -> *Block {
+    let b = block_new(height)
+    unsafe { let spends = vec_new<*Tx>() }
+    let mut fees = 0
+    let shadow = ledger_clone(l)
+    let n_tx = rng_below(max_tx + 1)
+    for k in 0..n_tx {
+        let t = random_spend(shadow, new_id(), height)
+        if tx_input_count(t) > 0 {
+            // Spend it in the shadow so that the next spend of this block picks other coins.
+            for i in 0..tx_input_count(t) {
+                assert_eq(ledger_spend_coin(shadow, tx_input_txid(t, i), tx_input_n(t, i)), 1)
+            }
+            vec_push(spends, t)
+            fees = fees + last_fee
+        }
+    }
+    let subsidy = block_subsidy(height, 150)
+    let unclaimed = rng_below(3) * rng_below(COIN)
+    let claim = if subsidy + fees > unclaimed { subsidy + fees - unclaimed } else { 0 }
+    let c = tx_new_coinbase(new_id(), height)
+    tx_add_output(c, claim)
+    block_add_tx(b, c)
+    for i in 0..vec_len(spends) {
+        let t: *Tx = vec_get(spends, i)
+        block_add_tx(b, t)
+    }
+    assert_eq(ledger_connect_block(l, b, u), LEDGER_OK)
+    issued = issued + subsidy
+    paid_by_schedule = paid_by_schedule + subsidy
+    burned = burned + (subsidy + fees - claim)
+    b
+}
+
+
+// Every attack on a block at `height`, each of which must be refused with the set unchanged.
+fn attack(l: *Ledger, height: i64) {
+    let before = ledger_clone(l)
+    let t = random_spend(l, new_id(), height)
+    if tx_input_count(t) == 0 { return }
+    let subsidy = block_subsidy(height, 150)
+    let f = last_fee
+
+    // 1. One satoshi more out than in.
+    let b1 = block_new(height)
+    let c1 = tx_new_coinbase(new_id(), height)
+    tx_add_output(c1, 0)
+    block_add_tx(b1, c1)
+    block_add_tx(b1, inflated(t, new_id(), 0, f + 1))
+    assert(ledger_connect_block(l, b1, undo_new()) != LEDGER_OK)
+    assert_eq(ledger_same(l, before), 1)
+
+    // 2. The same coin twice in one transaction.
+    let b2 = block_new(height)
+    let c2 = tx_new_coinbase(new_id(), height)
+    tx_add_output(c2, 0)
+    block_add_tx(b2, c2)
+    let with_duplicate_input = fn(t: *Tx, id: i64) -> *Tx {
+        let c = inflated(t, id, 0 - 1, 0)
+        if tx_input_count(t) > 0 {
+            tx_add_input(c, tx_input_txid(t, 0), tx_input_n(t, 0))
+        }
+        c
+    }
+    block_add_tx(b2, with_duplicate_input(t, new_id()))
+    assert_eq(ledger_connect_block(l, b2, undo_new()), BAD_TXNS_INPUTS_DUPLICATE)
+    assert_eq(ledger_same(l, before), 1)
+
+    // 3. The same spend twice in one block.
+    let b3 = block_new(height)
+    let c3 = tx_new_coinbase(new_id(), height)
+    tx_add_output(c3, 0)
+    block_add_tx(b3, c3)
+    block_add_tx(b3, t)
+    block_add_tx(b3, inflated(t, new_id(), 0 - 1, 0))
+    assert_eq(ledger_connect_block(l, b3, undo_new()), BAD_TXNS_INPUTS_MISSINGORSPENT)
+    assert_eq(ledger_same(l, before), 1)
+
+    // 4. A coinbase one satoshi over subsidy plus fees.
+    let b4 = block_new(height)
+    let c4 = tx_new_coinbase(new_id(), height)
+    tx_add_output(c4, subsidy + f + 1)
+    block_add_tx(b4, c4)
+    block_add_tx(b4, t)
+    assert_eq(ledger_connect_block(l, b4, undo_new()), BAD_CB_AMOUNT)
+    assert_eq(ledger_same(l, before), 1)
+}
+
+test "property: 300 random blocks keep supply == issued - burned and refuse every attack" {
+    rng_seed(20261212)
+    let l = ledger_new()
+    ledger_set_halving_interval(l, 150)
+    for h in 1..301 {
+        let u = undo_new()
+        honest_block(l, h, 4, u)
+        let check_invariants = fn(l: *Ledger) {
+            assert_eq(ledger_supply(l), issued - burned)
+            assert(issued <= paid_by_schedule)
+            assert_eq(money_range(ledger_supply(l)), 1)
+        }
+        check_invariants(l)
+        if h > 110 && h % 3 == 0 { attack(l, h + 1) }
+    }
+    // With a 150-block halving interval, heights 1..300 pay 149 blocks of 50 coins (1..149),
+    // 150 of 25 (150..299) and one of 12.5 (300).
+    assert_eq(paid_by_schedule, 149 * 50 * COIN + 150 * 25 * COIN + 25 * COIN / 2)
+}
+
+test "property: random reorgs of random depth always give back the exact earlier set" {
+    rng_seed(7)
+    let l = ledger_new()
+    ledger_set_halving_interval(l, 150)
+    unsafe {
+        let blocks = vec_new<*Block>()
+        let undos = vec_new<*Undo>()
+        let snaps = vec_new<*Ledger>()
+    }
+    let mut h = 1
+    for round in 0..40 {
+        // Grow by 1 to 6 blocks, keeping the set before each one.
+        let grow = 1 + rng_below(6)
+        for k in 0..grow {
+            vec_push(snaps, ledger_clone(l))
+            let u = undo_new()
+            let b = honest_block(l, h, 3, u)
+            vec_push(blocks, b)
+            vec_push(undos, u)
+            h = h + 1
+        }
+        // Then undo 0 to 4 of them, comparing with the stored set at every step.
+        let depth = rng_below(5)
+        for k in 0..depth {
+            if vec_len(blocks) > 0 {
+                let b: *Block = vec_pop(blocks)
+                let u: *Undo = vec_pop(undos)
+                let s: *Ledger = vec_pop(snaps)
+                assert_eq(ledger_disconnect_block(l, b, u), LEDGER_OK)
+                assert_eq(ledger_same(l, s), 1)
+                h = h - 1
+            }
+        }
+    }
+    assert_eq(money_range(ledger_supply(l)), 1)
+}
+
+test "property: the supply after any honest history never exceeds the subsidies paid so far" {
+    rng_seed(99)
+    let l = ledger_new()
+    ledger_set_halving_interval(l, 150)
+    let mut schedule = 0
+    for h in 1..400 {
+        honest_block(l, h, 2, undo_new())
+        schedule = schedule + block_subsidy(h, 150)
+        assert(ledger_supply(l) <= schedule)
+    }
+}

@@ -1,0 +1,172 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Tests for lib/any/ledger_sighash.snd: the legacy (pre-segwit) signature hash, the exact bytes
+// a signature commits to, over all 500 vectors of Bitcoin Core's sighash.json. Run with:
+//   sond test lib/any/ledger_sighash_test.snd
+//
+// Ported from Bitcoin Core v32.1 (MIT, Copyright (c) The Bitcoin Core developers; see
+// tests/vectors/bitcoin/LICENSE): src/test/sighash_tests.cpp (sighash_from_data, and the
+// reference SignatureHashOld it is checked against). The code is Sond's own.
+//
+// The signature hash decides which parts of a transaction a signature protects. Get it wrong and
+// either valid signatures fail (money locked) or a signature over one transaction also
+// authorises another (money stolen): SIGHASH_SINGLE with no matching output signing the constant
+// 1 is the historical example, and it is in these vectors.
+
+include "ledger_sighash.snd"
+include "ledger_table.snd"
+include "../../tests/vectors/bitcoin/gen/sighash_vectors.snd"
+include "x86_64/linux/heap.snd"
+include "x86_64/linux/testing.snd"
+
+// 1 when the 32 bytes of `h`, in display order (reversed, as uint256::GetHex), equal `want`.
+fn displays_as(h: u8[], want: u8[]) -> i64 {
+    if h.len < 32 || want.len != 32 { return 0 }
+    for i in 0..32 {
+        let j = 31 - i
+        if j >= 0 && j < h.len && i < want.len {
+            if h[j] != want[i] { return 0 }
+        }
+    }
+    1
+}
+
+test "sighash: all 500 sighash.json vectors parse, pass CheckTransaction and hash to the expected value" {
+    let t = table_open(SIGHASH_VECTORS)
+    let mut ok = 0
+    let mut n = 0
+    for table_next(t) == 1 {
+        let index = table_int(t)
+        let raw = table_hex(t)
+        let script = table_hex(t)
+        let n_in = table_int(t)
+        let hash_type = table_int(t)
+        let want = table_hex(t)
+        let tx = btx_parse(raw)
+        assert_eq(btx_error(tx), 0)
+        assert_eq(btx_check(tx), LEDGER_OK)
+        let out: u8[] = heap_alloc(32)
+        sighash_legacy(tx, script, n_in, hash_type, out)
+        if displays_as(out, want) == 1 { ok = ok + 1 } else {
+            print_int(index)
+            print(" <- sighash.json index differs\n")
+        }
+        n = n + 1
+    }
+    assert_eq(table_bad(t), 0)
+    assert_eq(n, 500)
+    assert_eq(ok, 500)
+}
+
+// The sighash of input `n_in` of the first vector's transaction with the given hash type.
+fn first_vector_sighash(n_in: i64, hash_type: i64, out: u8[]) -> *BTx {
+    let t = table_open(SIGHASH_VECTORS)
+    table_next(t)
+    table_int(t)
+    let tx_raw = table_hex(t)
+    let tx = btx_parse(tx_raw)
+    let script = table_hex(t)
+    sighash_legacy(tx, script, n_in, hash_type, out)
+    tx
+}
+
+test "sighash: an input index past the inputs signs the constant 1 (the SignatureHashOld quirk)" {
+    let out: u8[] = heap_alloc(32)
+    let tx = first_vector_sighash(1000, SIGHASH_ALL, out)
+    assert(btx_input_count(tx) < 1000)
+    if 31 < out.len {
+        assert_eq(out[0], 1)
+        for i in 1..out.len { assert_eq(out[i], 0) }
+    }
+}
+
+test "sighash: SIGHASH_SINGLE on an input with no output of its index signs the constant 1" {
+    let out: u8[] = heap_alloc(32)
+    let probe: u8[] = heap_alloc(32)
+    let tx = first_vector_sighash(0, SIGHASH_ALL, probe)
+    let k = btx_output_count(tx)
+    if k < btx_input_count(tx) {
+        first_vector_sighash(k, SIGHASH_SINGLE, out)
+        if 31 < out.len {
+            assert_eq(out[0], 1)
+            for i in 1..out.len { assert_eq(out[i], 0) }
+        }
+    }
+}
+
+test "sighash: changing an output changes SIGHASH_ALL but not SIGHASH_NONE" {
+    let t = table_open(SIGHASH_VECTORS)
+    table_next(t)
+    table_int(t)
+    let raw = table_hex(t)
+    let script = table_hex(t)
+    let a = btx_parse(raw)
+    let b = btx_parse(raw)
+    btx_set_output_value(b, 0, btx_output_value(b, 0) + 1)
+    let ha: u8[] = heap_alloc(32)
+    let hb: u8[] = heap_alloc(32)
+    sighash_legacy(a, script, 0, SIGHASH_ALL, ha)
+    sighash_legacy(b, script, 0, SIGHASH_ALL, hb)
+    let mut same = 1
+    for i in 0..ha.len { if i < hb.len { if ha[i] != hb[i] { same = 0 } } }
+    assert_eq(same, 0)
+    sighash_legacy(a, script, 0, SIGHASH_NONE, ha)
+    sighash_legacy(b, script, 0, SIGHASH_NONE, hb)
+    for i in 0..ha.len { if i < hb.len { assert_eq(ha[i], hb[i]) } }
+}
+
+// The script code as SignatureHash writes it for `script` (the `n` bytes of `src`), compared with
+// the `m` bytes of `want`: its CompactSize length, then the script with OP_CODESEPARATOR cut out.
+fn script_code_is(src: i64[], n: i64, want: i64[], m: i64) -> i64 {
+    let script: u8[] = heap_alloc(n + 1)
+    for i in 0..n {
+        if i < script.len && i < src.len { script[i] = src[i] }
+    }
+    let bb = bb_new(16)
+    let s = script[0:n]
+    write_script_code(bb, s)
+    let got = bb_view(bb)
+    if got.len != m { return 0 }
+    for i in 0..m {
+        if i < got.len && i < want.len {
+            if got[i] != want[i] { return 0 }
+        }
+    }
+    1
+}
+
+test "sighash: script code: OP_PUSHDATA1/2/4 are skipped whole, and OP_CODESEPARATOR is cut out" {
+    let a: i64[5] = {0x4c, 0x02, 0xab, 0xbb, 0xab}
+    let a_want: i64[5] = {0x04, 0x4c, 0x02, 0xab, 0xbb}
+    assert_eq(script_code_is(a[0:5], 5, a_want[0:5], 5), 1)
+    let b: i64[6] = {0x4d, 0x01, 0x00, 0xcc, 0xab, 0x51}
+    let b_want: i64[6] = {0x05, 0x4d, 0x01, 0x00, 0xcc, 0x51}
+    assert_eq(script_code_is(b[0:6], 6, b_want[0:6], 6), 1)
+    let c: i64[7] = {0x4e, 0x01, 0x00, 0x00, 0x00, 0xdd, 0xab}
+    let c_want: i64[7] = {0x06, 0x4e, 0x01, 0x00, 0x00, 0x00, 0xdd}
+    assert_eq(script_code_is(c[0:7], 7, c_want[0:7], 7), 1)
+}
+
+test "sighash: script code: a truncated push ends the parse where GetScriptOp stopped reading" {
+    // A separator, then OP_PUSHDATA1 with no size byte: length 2 - 1, then the 0x4c.
+    let a: i64[2] = {0xab, 0x4c}
+    let a_want: i64[2] = {0x01, 0x4c}
+    assert_eq(script_code_is(a[0:2], 2, a_want[0:2], 2), 1)
+    // OP_PUSHDATA2 with one size byte: the length says 2, but only the opcode is written.
+    let b: i64[2] = {0x4d, 0x05}
+    let b_want: i64[2] = {0x02, 0x4d}
+    assert_eq(script_code_is(b[0:2], 2, b_want[0:2], 2), 1)
+    // OP_PUSHDATA4 with two size bytes.
+    let c: i64[3] = {0x4e, 0x01, 0x02}
+    let c_want: i64[2] = {0x03, 0x4e}
+    assert_eq(script_code_is(c[0:3], 3, c_want[0:2], 2), 1)
+    // A direct push of 2 bytes with only 1 present.
+    let d: i64[2] = {0x02, 0xaa}
+    let d_want: i64[2] = {0x02, 0x02}
+    assert_eq(script_code_is(d[0:2], 2, d_want[0:2], 2), 1)
+    // OP_PUSHDATA1 announcing 5 bytes with 1 present.
+    let e: i64[3] = {0x4c, 0x05, 0xaa}
+    let e_want: i64[3] = {0x03, 0x4c, 0x05}
+    assert_eq(script_code_is(e[0:3], 3, e_want[0:3], 3), 1)
+}

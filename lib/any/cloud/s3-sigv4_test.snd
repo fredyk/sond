@@ -1,0 +1,62 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Tests for lib/any/cloud/s3-sigv4.snd. The expected signatures are published values, not values
+// read back from the code under test:
+//   - AWS, "Signature Calculations for the Authorization Header" S3 example (GET Object, Range);
+//   - AWS, "Authenticating Requests: Using Query Parameters" (presigned GET, 86400 s);
+//   - an independent implementation of the published SigV4 algorithm, checked against the AWS
+//     GET Object example above, with the same key pair, for a PUT and an encoded-path GET against
+//     an S3-compatible host in region "us-east-1".
+// The key pair below is AWS's documentation key. It is not a credential.
+
+include "any/cloud/s3-sigv4.snd"
+include "x86_64/linux/testing.snd"
+
+let AK_DOC: string = "AKIAIOSFODNN7EXAMPLE"
+let SK_DOC: string = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+let EMPTY_SHA: string = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+let HELLO_SHA: string = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+
+fn b(s: string) -> *Bytes {
+    bytes_from_str(s)
+}
+
+fn none() -> *Bytes {
+    bytes_new()
+}
+
+fn same(got: Bytes, want: string) -> i64 {
+    bytes_eq(got, bytes_from_str(want))
+}
+
+test "the payload hash is the lowercase hex SHA-256 of the body" {
+    assert_eq(same(s3_sha256_hex(b("hello")), HELLO_SHA), 1)
+    assert_eq(same(s3_sha256_hex(none()), EMPTY_SHA), 1)
+}
+
+test "a URI encoding keeps the unreserved set and encodes a slash in a query value" {
+    assert_eq(same(s3_uri_encode(b("a b/c+d~"), 0), "a%20b%2Fc%2Bd~"), 1)
+    assert_eq(same(s3_uri_encode(b("a b/c+d~"), 1), "a%20b/c%2Bd~"), 1)
+    assert_eq(same(s3_uri_encode(b("AZaz09-_.~"), 0), "AZaz09-_.~"), 1)
+}
+
+test "the AWS GET Object example with a Range header is signed as AWS publishes it" {
+    let s = S3Sign { method: b("GET"), path: b("/test.txt"), query: none(), host: b("examplebucket.s3.amazonaws.com"), range: b("bytes=0-9"), content_type: none(), token: none(), payload_hash: b(EMPTY_SHA), amz_date: b("20130524T000000Z"), region: b("us-east-1"), access: b(AK_DOC), secret: b(SK_DOC) }
+    assert_eq(same(sigv4_authorization(s), "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, SignedHeaders=host;range;x-amz-content-sha256;x-amz-date, Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"), 1)
+}
+
+test "a PUT with a body hash, signed as SigV4 specifies" {
+    let s = S3Sign { method: b("PUT"), path: b("/bucket/obj/2026-12-07.jsonl.gz"), query: none(), host: b("s3.example.com"), range: none(), content_type: none(), token: none(), payload_hash: b(HELLO_SHA), amz_date: b("20261208T153000Z"), region: b("us-east-1"), access: b(AK_DOC), secret: b(SK_DOC) }
+    assert_eq(same(sigv4_authorization(s), "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20261208/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=55f16469ff27739b3a31fd9b3e36a2756695bcf035df5c705876e94553692946"), 1)
+}
+
+test "a GET whose path is already percent-encoded is signed without encoding it again" {
+    let s = S3Sign { method: b("GET"), path: b("/bucket/a%20b/c.html.gz"), query: none(), host: b("s3.example.com"), range: none(), content_type: none(), token: none(), payload_hash: b(EMPTY_SHA), amz_date: b("20261208T153000Z"), region: b("us-east-1"), access: b(AK_DOC), secret: b(SK_DOC) }
+    assert_eq(same(sigv4_authorization(s), "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20261208/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=7e5db36495fedfd560b165816eaa9e429af90f66d45be6156c28312a39fcc027"), 1)
+}
+
+test "a presigned GET for 86400 seconds is the query AWS publishes" {
+    let s = S3Sign { method: b("GET"), path: b("/test.txt"), query: none(), host: b("examplebucket.s3.amazonaws.com"), range: none(), content_type: none(), token: none(), payload_hash: none(), amz_date: b("20130524T000000Z"), region: b("us-east-1"), access: b(AK_DOC), secret: b(SK_DOC) }
+    assert_eq(same(sigv4_presign_query(s, 86400), "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20130524%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20130524T000000Z&X-Amz-Expires=86400&X-Amz-SignedHeaders=host&X-Amz-Signature=aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404"), 1)
+}

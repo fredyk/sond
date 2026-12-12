@@ -1,0 +1,178 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// A key-value server in replicated mode (RFC-0018). One request per TCP connection, one line:
+//   set KEY VALUE   answers OK (keys and values are one to eight bytes, no spaces)
+//   get KEY         answers the value, or NONE
+//   served          answers how many requests this replica has processed, eight digits
+//
+// The table is replicated state: every replica computes it from the same log, so it survives the
+// loss of the leader. `served` is an unreplicated metric: each replica counts its own requests, the
+// count includes the replay after a restart, and nothing replicated depends on it.
+//
+//   sondc examples/host/replicated/key_value.snd --replicas=127.0.0.1:7401,127.0.0.1:7402,127.0.0.1:7403 -o replica
+//
+// The program reaches the network only through the rep_* interceptors of the runtime.
+
+include "any/text.snd"
+
+let KV_PORT = 9200
+
+unreplicated let mut served = 0
+
+// The table is 16 slots of 32 bytes. Byte 0 is 1 when the slot is used, byte 1 is the key length,
+// bytes 2 to 9 the key, byte 10 the value length, bytes 11 to 18 the value.
+
+// The length of the word at p: bytes up to a space, a newline or the end.
+// The byte of `b` at `i`, or 0 outside it.
+fn kv_at(b: u8[], i: i64) -> i64 {
+    if i < 0 || i >= b.len { return 0 }
+    b[i]
+}
+
+fn kv_put(b: u8[], i: i64, v: i64) {
+    if i >= 0 && i < b.len { b[i] = v }
+}
+
+// The length of the word of `b` that starts at `at`: up to a space, a newline or a NUL.
+fn kv_word_len(b: u8[], at: i64) -> i64 {
+    let mut n = 0
+    for kv_at(b, at + n) != 32 && kv_at(b, at + n) != 10 && kv_at(b, at + n) != 0 && at + n < b.len {
+        n = n + 1
+    }
+    n
+}
+
+// 1 when the n bytes of `a` from `at` equal the n bytes of `b` from `bt`.
+fn kv_same(a: u8[], at: i64, b: u8[], bt: i64, n: i64) -> i64 {
+    let mut k = 0
+    for k < n {
+        if kv_at(a, at + k) != kv_at(b, bt + k) { return 0 }
+        k = k + 1
+    }
+    1
+}
+
+// The table: 16 slots of 32 bytes: used, key length, key (8 bytes), value length, value (8 bytes).
+fn kv_find(t: u8[], kb: u8[], kp: i64, kl: i64) -> i64 {
+    let mut s = 0
+    for s < 16 {
+        if kv_at(t, s * 32) == 1 && kv_at(t, s * 32 + 1) == kl && kv_same(t, s * 32 + 2, kb, kp, kl) == 1 {
+            return s
+        }
+        s = s + 1
+    }
+    0 - 1
+}
+
+fn kv_set(t: u8[], b: u8[], kp: i64, kl: i64, vp: i64, vl: i64) -> i64 {
+    let mut s = kv_find(t, b, kp, kl)
+    let kv_free = fn(t: u8[]) -> i64 {
+        let mut slot = 0
+        for slot < 16 {
+            if kv_at(t, slot * 32) == 0 { return slot }
+            slot = slot + 1
+        }
+        0 - 1
+    }
+    if s < 0 { s = kv_free(t) }
+    if s < 0 { return 0 }
+    kv_put(t, s * 32, 1)
+    kv_put(t, s * 32 + 1, kl)
+    let mut k = 0
+    for k < kl {
+        kv_put(t, s * 32 + 2 + k, kv_at(b, kp + k))
+        k = k + 1
+    }
+    kv_put(t, s * 32 + 10, vl)
+    k = 0
+    for k < vl {
+        kv_put(t, s * 32 + 11 + k, kv_at(b, vp + k))
+        k = k + 1
+    }
+    1
+}
+
+// Writes the bytes of `text` into `rep` and sends them.
+fn kv_say(c: i64, rep: u8[], text: string) {
+    let tv: u8[] = text_view(text)
+    for i in 0..tv.len {
+        kv_put(rep, i, tv[i])
+    }
+    rep_write(c, rep, tv.len)
+}
+
+fn serve_one(l: i64, req: u8[], rep: u8[], t: u8[]) {
+    let c = rep_accept(l)
+    if c < 0 { return }
+    let n = rep_read(c, req, req.len)
+    if n > 0 {
+        served = served + 1
+        let st: string = "set "
+        let gt: string = "get "
+        let sv: string = "served"
+        let mut answered = 0
+        if kv_same(req, 0, text_view(st), 0, 4) == 1 {
+            answered = 1
+            let kl = kv_word_len(req, 4)
+            let vp = 4 + kl + 1
+            let vl = kv_word_len(req, vp)
+            let mut ok = 0
+            if kl > 0 && kl <= 8 && vl > 0 && vl <= 8 {
+                ok = kv_set(t, req, 4, kl, vp, vl)
+            }
+            if ok == 1 { kv_say(c, rep, "OK\n") }
+            if ok == 0 { kv_say(c, rep, "ERR\n") }
+        }
+        if kv_same(req, 0, text_view(gt), 0, 4) == 1 {
+            answered = 1
+            let kl = kv_word_len(req, 4)
+            let kv_get = fn(t: u8[], b: u8[], kp: i64, kl: i64, rep: u8[]) -> i64 {
+                let s = kv_find(t, b, kp, kl)
+                if s < 0 { return 0 - 1 }
+                let vl = kv_at(t, s * 32 + 10)
+                let mut k = 0
+                for k < vl {
+                    kv_put(rep, k, kv_at(t, s * 32 + 11 + k))
+                    k = k + 1
+                }
+                vl
+            }
+            let vl = kv_get(t, req, 4, kl, rep)
+            if vl < 0 {
+                kv_say(c, rep, "NONE\n")
+            }
+            if vl >= 0 {
+                kv_put(rep, vl, 10)
+                rep_write(c, rep, vl + 1)
+            }
+        }
+        if kv_same(req, 0, text_view(sv), 0, 6) == 1 {
+            answered = 1
+            let mut v = served
+            let mut d = 0
+            for d < 8 {
+                kv_put(rep, 7 - d, 48 + v % 10)
+                v = v / 10
+                d = d + 1
+            }
+            kv_put(rep, 8, 10)
+            rep_write(c, rep, 9)
+        }
+        if answered == 0 {
+            kv_say(c, rep, "ERR\n")
+        }
+    }
+    rep_close(c)
+}
+
+fn main() -> i64 {
+    let l = rep_listen(KV_PORT)
+    let req: u8[] = rep_bytes(4096)
+    let rep: u8[] = rep_bytes(16)
+    let t: u8[] = rep_bytes(512)
+    for {
+        serve_one(l, req, rep, t)
+    }
+    0
+}

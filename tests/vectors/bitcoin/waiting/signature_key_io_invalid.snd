@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Waiting for bech32: address refusal over key_io_invalid.json. Included by lib/any/ledger_signature_vectors_test.snd only with
+// --feature=waiting_for_bech32, so these tests compile once the primitive exists in lib/.
+// Kept out of the host file because the compiler counts every `test` block of the spliced
+// source, gated or not, while a gated-out include is never spliced.
+
+test "signature vectors: every invalid key_io string is refused as an address" {
+    let t = table_open(KEY_IO_INVALID)
+    let mut refused = 0
+    for table_next(t) == 1 {
+        table_int(t)
+        let text = table_hex(t)
+        let out: u8[] = heap_alloc(64)
+        if address_to_script(text, out) < 0 { refused = refused + 1 }
+    }
+    assert_eq(refused, 70)
+}

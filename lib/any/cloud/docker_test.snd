@@ -1,0 +1,330 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Tests for lib/any/cloud/docker.snd. Every request-level test talks to a fake Docker Engine that
+// runs in a fork, on a unix socket in this process: the fake listens before the fork, answers one
+// request per accept, and exits with 0 only if it served every request it was asked for. Nothing
+// here talks to a real daemon. The end-to-end test against a real dockerd is in
+// ci/docker-e2e.snd.
+
+unsafe
+
+include "any/cloud/docker.snd"
+include "any/cloud/fake_engine.snd"
+include "x86_64/linux/testing.snd"
+
+// ── fake Engine ─────────────────────────────────────────────────────────────────
+
+// Forks a child that answers `count` requests on `path` and returns its pid. The child's exit
+// status is 0 when every request was answered, 1 when accept failed.
+fn fake_spawn(path: string, count: i64) -> i64 {
+    let lsn = fake_listen(path)
+    if lsn < 0 { return 0 - 1 }
+    unsafe {
+        let pid = syscall(SYS_fork)
+        if pid == 0 { syscall(SYS_exit, fake_serve(lsn, count)) }
+    }
+    pid
+}
+
+fn fake_serve(lsn: i64, count: i64) -> i64 {
+    for i in 0..count {
+        unsafe {
+            let afd = syscall(SYS_accept, lsn, 0, 0)
+            if afd < 0 { return 1 }
+            let req = fake_read_request(afd)
+            let resp = fake_route(req)
+            unix_send_all(fd_from_int(afd), bytes_data(resp), bytes_len(resp))
+            syscall(SYS_close, afd)
+        }
+    }
+    0
+}
+
+fn fake_route(raw: Bytes) -> *Bytes {
+    let m = fake_method(raw)
+    let p = fake_path(raw)
+    let body = fake_body(raw)
+    if fake_is(m, "GET") == 1 && fake_is(p, "/_ping") == 1 {
+        return fake_reply("200 OK", "text/plain", bytes_from_str("OK"))
+    }
+    if fake_is(m, "GET") == 1 && fake_is(p, "/version") == 1 {
+        return fake_json("200 OK", "{\"Version\":\"27.0.0\",\"ApiVersion\":\"1.46\"}")
+    }
+    if fake_is(m, "POST") == 1 && fake_is(p, "/images/create") == 1 {
+        if fake_has(raw, "fromImage=nope") == 1 {
+            return fake_json("200 OK", "{\"status\":\"Pulling from library/nope\"}\n{\"error\":\"pull access denied for nope\"}\n")
+        }
+        return fake_json("200 OK", "{\"status\":\"Status: Downloaded newer image\"}\n")
+    }
+    if fake_is(m, "GET") == 1 && fake_is(p, "/images/json") == 1 {
+        return fake_json("200 OK", "[{\"Id\":\"sha256:1\",\"RepoTags\":[\"alpine:3.20\"]}]")
+    }
+    if fake_is(m, "DELETE") == 1 && fake_is(p, "/images/alpine:3.20") == 1 {
+        return fake_json("200 OK", "[{\"Untagged\":\"alpine:3.20\"}]")
+    }
+    if fake_is(m, "POST") == 1 && fake_is(p, "/containers/create") == 1 {
+        if fake_has(body, "nope") == 1 {
+            return fake_json("404 Not Found", "{\"message\":\"No such image: nope\"}")
+        }
+        return fake_json("201 Created", "{\"Id\":\"c1\",\"Warnings\":[]}")
+    }
+    if fake_is(m, "POST") == 1 && fake_is(p, "/containers/c1/start") == 1 {
+        return fake_reply("204 No Content", "text/plain", bytes_new())
+    }
+    if fake_is(m, "POST") == 1 && fake_is(p, "/containers/c1/stop") == 1 {
+        return fake_reply("204 No Content", "text/plain", bytes_new())
+    }
+    if fake_is(m, "POST") == 1 && fake_is(p, "/containers/c1/kill") == 1 {
+        return fake_reply("204 No Content", "text/plain", bytes_new())
+    }
+    if fake_is(m, "DELETE") == 1 && fake_is(p, "/containers/c1") == 1 {
+        return fake_reply("204 No Content", "text/plain", bytes_new())
+    }
+    if fake_is(m, "GET") == 1 && fake_is(p, "/containers/json") == 1 {
+        return fake_json("200 OK", "[{\"Id\":\"c1\",\"Image\":\"alpine\",\"State\":\"exited\"}]")
+    }
+    if fake_is(m, "GET") == 1 && fake_is(p, "/containers/c1/json") == 1 {
+        return fake_json("200 OK", "{\"Id\":\"c1\",\"Name\":\"/x\",\"State\":{\"Status\":\"exited\",\"ExitCode\":3}}")
+    }
+    if fake_is(m, "POST") == 1 && fake_is(p, "/containers/c1/wait") == 1 {
+        return fake_json("200 OK", "{\"StatusCode\":3,\"Error\":null}")
+    }
+    if fake_is(m, "GET") == 1 && fake_is(p, "/containers/c1/logs") == 1 {
+        let frames = bytes_new()
+        fake_frame(frames, 1, "hi\n")
+        fake_frame(frames, 2, "err\n")
+        return fake_chunked(frames)
+    }
+    if fake_is(m, "POST") == 1 && fake_is(p, "/containers/c1/exec") == 1 {
+        return fake_json("201 Created", "{\"Id\":\"e1\"}")
+    }
+    if fake_is(m, "POST") == 1 && fake_is(p, "/exec/e1/start") == 1 {
+        let frames = bytes_new()
+        fake_frame(frames, 1, "ok\n")
+        return fake_chunked(frames)
+    }
+    if fake_is(m, "GET") == 1 && fake_is(p, "/exec/e1/json") == 1 {
+        return fake_json("200 OK", "{\"ExitCode\":0,\"Running\":false}")
+    }
+    fake_json("404 Not Found", "{\"message\":\"page not found\"}")
+}
+
+// ── tests ───────────────────────────────────────────────────────────────────────
+
+test "ping answers OK and the call is ok" {
+    let path: string = "/tmp/sond-docker-ping.sock"
+    let pid = fake_spawn(path, 1)
+    assert(pid > 0)
+    let c = docker_connect_unix(path)
+    let r = docker_ping(c)
+    assert_eq(r.status, 200)
+    assert_eq(r.err, 0)
+    assert_eq(docker_ok(r), 1)
+    assert_eq(bytes_eq(r.body, bytes_from_str("OK")), 1)
+    let st: i64[1]
+    unsafe {
+        syscall(SYS_wait4, pid, st, 0, 0)
+        assert_eq(*(st as *u32) >>> 8, 0)
+    }
+}
+
+test "version reads Version and ApiVersion from the JSON body" {
+    let path: string = "/tmp/sond-docker-version.sock"
+    let pid = fake_spawn(path, 1)
+    let c = docker_connect_unix(path)
+    let r = docker_version(c)
+    assert_eq(docker_ok(r), 1)
+    assert_eq(bytes_eq(docker_json_string(r.body, "Version"), bytes_from_str("27.0.0")), 1)
+    assert_eq(bytes_eq(docker_json_string(r.body, "ApiVersion"), bytes_from_str("1.46")), 1)
+    assert_eq(bytes_len(docker_json_string(r.body, "Missing")), 0)
+    let st: i64[1]
+    unsafe { syscall(SYS_wait4, pid, st, 0, 0) }
+}
+
+test "a missing socket is a transport error with a negative err, status 0 and no message" {
+    let c = docker_connect_unix("/tmp/sond-docker-no-such-engine.sock")
+    let r = docker_ping(c)
+    assert_eq(r.status, 0)
+    assert_eq(r.err, 0 - 2)
+    assert_eq(docker_ok(r), 0)
+    assert_eq(bytes_len(r.message), 0)
+}
+
+test "a Docker error keeps its HTTP status and the message from the body" {
+    let path: string = "/tmp/sond-docker-create-err.sock"
+    let pid = fake_spawn(path, 1)
+    let c = docker_connect_unix(path)
+    let r = docker_container_create(c, docker_spec_new("nope"), "x")
+    assert_eq(r.status, 404)
+    assert_eq(docker_ok(r), 0)
+    assert_eq(bytes_eq(r.message, bytes_from_str("No such image: nope")), 1)
+    let st: i64[1]
+    unsafe { syscall(SYS_wait4, pid, st, 0, 0) }
+}
+
+test "an unknown route reports Docker's page not found message" {
+    let path: string = "/tmp/sond-docker-unknown.sock"
+    let pid = fake_spawn(path, 1)
+    let c = docker_connect_unix(path)
+    let r = docker_container_inspect(c, bytes_from_str("missing"))
+    assert_eq(r.status, 404)
+    assert_eq(bytes_eq(r.message, bytes_from_str("page not found")), 1)
+    let st: i64[1]
+    unsafe { syscall(SYS_wait4, pid, st, 0, 0) }
+}
+
+test "a pull whose stream carries an error line is not ok, whatever the 200 status" {
+    let path: string = "/tmp/sond-docker-pull-err.sock"
+    let pid = fake_spawn(path, 1)
+    let c = docker_connect_unix(path)
+    let r = docker_image_pull(c, "nope", "latest")
+    assert_eq(r.status, 200)
+    assert_eq(docker_ok(r), 0)
+    assert_eq(bytes_eq(r.message, bytes_from_str("pull access denied for nope")), 1)
+    let st: i64[1]
+    unsafe { syscall(SYS_wait4, pid, st, 0, 0) }
+}
+
+test "a pull with no error line is ok" {
+    let path: string = "/tmp/sond-docker-pull-ok.sock"
+    let pid = fake_spawn(path, 1)
+    let c = docker_connect_unix(path)
+    let r = docker_image_pull(c, "alpine", "3.20")
+    assert_eq(docker_ok(r), 1)
+    let st: i64[1]
+    unsafe { syscall(SYS_wait4, pid, st, 0, 0) }
+}
+
+test "images lists the body of GET /images/json and remove returns what Docker deleted" {
+    let path: string = "/tmp/sond-docker-images.sock"
+    let pid = fake_spawn(path, 2)
+    let c = docker_connect_unix(path)
+    let l = docker_images(c)
+    assert_eq(docker_ok(l), 1)
+    assert_eq(bytes_eq(l.body, bytes_from_str("[{\"Id\":\"sha256:1\",\"RepoTags\":[\"alpine:3.20\"]}]")), 1)
+    let d = docker_image_remove(c, "alpine:3.20")
+    assert_eq(docker_ok(d), 1)
+    assert_eq(bytes_eq(d.body, bytes_from_str("[{\"Untagged\":\"alpine:3.20\"}]")), 1)
+    let st: i64[1]
+    unsafe { syscall(SYS_wait4, pid, st, 0, 0) }
+}
+
+test "create returns the new id, and start, stop, kill and remove are ok on 204" {
+    let path: string = "/tmp/sond-docker-lifecycle.sock"
+    let pid = fake_spawn(path, 5)
+    let c = docker_connect_unix(path)
+    let cr = docker_container_create(c, docker_spec_new("alpine"), "x")
+    assert_eq(cr.status, 201)
+    assert_eq(bytes_eq(docker_json_string(cr.body, "Id"), bytes_from_str("c1")), 1)
+    let id = bytes_from_str("c1")
+    assert_eq(docker_ok(docker_container_start(c, id)), 1)
+    assert_eq(docker_ok(docker_container_stop(c, id, 10)), 1)
+    assert_eq(docker_ok(docker_container_kill(c, id, "SIGTERM")), 1)
+    assert_eq(docker_ok(docker_container_remove(c, id, 1)), 1)
+    let st: i64[1]
+    unsafe {
+        syscall(SYS_wait4, pid, st, 0, 0)
+        assert_eq(*(st as *u32) >>> 8, 0)
+    }
+}
+
+test "containers lists, inspect reads a field, and wait gives the exit status" {
+    let path: string = "/tmp/sond-docker-containers.sock"
+    let pid = fake_spawn(path, 3)
+    let c = docker_connect_unix(path)
+    let l = docker_containers(c, 1)
+    assert_eq(bytes_eq(l.body, bytes_from_str("[{\"Id\":\"c1\",\"Image\":\"alpine\",\"State\":\"exited\"}]")), 1)
+    let i = docker_container_inspect(c, bytes_from_str("c1"))
+    assert_eq(bytes_eq(docker_json_string(i.body, "Name"), bytes_from_str("/x")), 1)
+    let w = docker_container_wait(c, bytes_from_str("c1"))
+    assert_eq(docker_json_int(w.body, "StatusCode", 0 - 1), 3)
+    let st: i64[1]
+    unsafe { syscall(SYS_wait4, pid, st, 0, 0) }
+}
+
+test "logs demultiplexes stdout and stderr out of the chunked stream" {
+    let path: string = "/tmp/sond-docker-logs.sock"
+    let pid = fake_spawn(path, 1)
+    let c = docker_connect_unix(path)
+    let g = docker_logs(c, bytes_from_str("c1"), 0)
+    assert_eq(g.result.status, 200)
+    assert_eq(bytes_eq(g.stdout, bytes_from_str("hi\n")), 1)
+    assert_eq(bytes_eq(g.stderr, bytes_from_str("err\n")), 1)
+    let st: i64[1]
+    unsafe { syscall(SYS_wait4, pid, st, 0, 0) }
+}
+
+test "exec creates, starts and inspects, and returns stdout with the exit code" {
+    let path: string = "/tmp/sond-docker-exec.sock"
+    let pid = fake_spawn(path, 3)
+    let c = docker_connect_unix(path)
+    let spec = docker_spec_new("")
+    docker_spec_cmd(spec, "echo")
+    docker_spec_cmd(spec, "ok")
+    let e = docker_exec(c, bytes_from_str("c1"), spec)
+    assert_eq(docker_ok(e.result), 1)
+    assert_eq(bytes_eq(e.stdout, bytes_from_str("ok\n")), 1)
+    assert_eq(e.exit_code, 0)
+    let st: i64[1]
+    unsafe {
+        syscall(SYS_wait4, pid, st, 0, 0)
+        assert_eq(*(st as *u32) >>> 8, 0)
+    }
+}
+
+test "a transport failure on logs is reported in the result, with empty streams" {
+    let g = docker_logs(docker_connect_unix("/tmp/sond-docker-nobody.sock"), bytes_from_str("c1"), 0)
+    assert_eq(g.result.status, 0)
+    assert_eq(bytes_len(g.stdout), 0)
+}
+
+// ── pure pieces ─────────────────────────────────────────────────────────────────
+
+test "a container spec encodes to the Engine's JSON with the limits in HostConfig" {
+    let spec = docker_spec_new("alpine")
+    docker_spec_cmd(spec, "echo")
+    docker_spec_cmd(spec, "hi")
+    docker_spec_env(spec, "A=1")
+    docker_spec_publish(spec, 80, 8080)
+    docker_spec_bind(spec, "/host:/data")
+    docker_spec_memory(spec, 268435456)
+    docker_spec_nano_cpus(spec, 500000000)
+    docker_spec_pids(spec, 100)
+    let want: string = "{\"Image\":\"alpine\",\"Cmd\":[\"echo\",\"hi\"],\"Env\":[\"A=1\"],\"ExposedPorts\":{\"80/tcp\":{}},\"HostConfig\":{\"Binds\":[\"/host:/data\"],\"PortBindings\":{\"80/tcp\":[{\"HostPort\":\"8080\"}]},\"Memory\":268435456,\"NanoCpus\":500000000,\"PidsLimit\":100}}"
+    assert_eq(bytes_eq(docker_spec_body(spec), bytes_from_str(want)), 1)
+}
+
+test "an empty spec still names its image and sends empty lists and zero limits" {
+    let spec = docker_spec_new("busybox")
+    let want: string = "{\"Image\":\"busybox\",\"Cmd\":[],\"Env\":[],\"ExposedPorts\":{},\"HostConfig\":{\"Binds\":[],\"PortBindings\":{},\"Memory\":0,\"NanoCpus\":0,\"PidsLimit\":0}}"
+    assert_eq(bytes_eq(docker_spec_body(spec), bytes_from_str(want)), 1)
+}
+
+test "demux splits multiplexed frames into stdout and stderr" {
+    let raw = bytes_new()
+    fake_frame(raw, 1, "ab")
+    fake_frame(raw, 2, "c")
+    fake_frame(raw, 1, "d")
+    let out = bytes_new()
+    let errb = bytes_new()
+    assert_eq(docker_demux(raw, out, errb), 0)
+    assert_eq(bytes_eq(out, bytes_from_str("abd")), 1)
+    assert_eq(bytes_eq(errb, bytes_from_str("c")), 1)
+}
+
+test "demux refuses a frame that runs past the end, and an unknown stream kind" {
+    let short = bytes_new()
+    fake_frame(short, 1, "abc")
+    let cut = bytes_slice(short, 0, bytes_len(short) - 1)
+    assert_eq(docker_demux(cut, bytes_new(), bytes_new()), DOCKER_ERR_DEMUX)
+    let bad = bytes_new()
+    fake_frame(bad, 0, "x")
+    assert_eq(docker_demux(bad, bytes_new(), bytes_new()), 0 - 2)
+}
+
+test "json_int reads a number and gives the default for a missing key" {
+    let body = bytes_from_str("{\"StatusCode\":7}")
+    assert_eq(docker_json_int(body, "StatusCode", 0 - 1), 7)
+    assert_eq(docker_json_int(body, "Nope", 0 - 1), 0 - 1)
+}

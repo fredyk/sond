@@ -1,0 +1,71 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// lib/any/cloud/podman-socket.snd: which unix socket a Podman client talks to. The order is the
+// first candidate that is set:
+//   1. an explicit path
+//   2. CONTAINER_HOST, in its unix:// form (a tcp:// or ssh:// value is not a unix socket: skipped)
+//   3. $XDG_RUNTIME_DIR/podman/podman.sock (rootless)
+//   4. /run/podman/podman.sock (rootful)
+// Nothing checks that the socket exists: a missing one is a transport error (-2) from the first call.
+//
+// API:
+//   podman_socket_path(explicit, container_host, xdg_runtime) -> *Bytes   (pure; "" when not given)
+//   podman_socket_default() -> *Bytes                                      (reads the environment)
+//   podman_connect_path(path: string) -> *DockerClient
+//   podman_connect_default() -> *DockerClient
+//
+// The client is a DockerClient (lib/any/cloud/docker.snd): Podman serves the Docker Engine API on
+// the same socket, so every docker_* call works on it.
+
+include "any/cloud/docker.snd"
+include "x86_64/linux/bytes.snd"
+include "x86_64/linux/env.snd"
+
+// The path of the first candidate that is set, by the order in the header.
+pub fn podman_socket_path(explicit: *Bytes, container_host: *Bytes, xdg_runtime: Bytes) -> *Bytes {
+    if bytes_len(explicit) > 0 { return explicit }
+    let podman_unix_host = fn(host: *Bytes) -> *Bytes {
+        let n = bytes_len(host)
+        if n <= 7 { return bytes_new() }
+        if bytes_eq(bytes_slice(host, 0, 7), bytes_from_str("unix://")) == 0 { return bytes_new() }
+        bytes_slice(host, 7, n)
+    }
+    let host = podman_unix_host(container_host)
+    if bytes_len(host) > 0 { return host }
+    if bytes_len(xdg_runtime) > 0 {
+        let p = bytes_new()
+        bytes_append(p, xdg_runtime)
+        bytes_append_str(p, "/podman/podman.sock")
+        return p
+    }
+    bytes_from_str("/run/podman/podman.sock")
+}
+
+// The path in a CONTAINER_HOST value of the form unix://PATH, or empty when the value is not one.
+
+// The value of the environment variable `name` as a buffer, or empty when it is not set. The
+// value lives in the process environment; this copies it out.
+
+// The socket path from the environment (CONTAINER_HOST, XDG_RUNTIME_DIR), by the order above.
+pub fn podman_socket_default() -> *Bytes {
+    let podman_env = fn(name: string) -> *Bytes {
+        let out = bytes_new()
+        let v: u8[] = env_value(name)
+        for i in 0..v.len {
+            bytes_push(out, v[i])
+        }
+        out
+    }
+    podman_socket_path(bytes_new(), podman_env("CONTAINER_HOST"), podman_env("XDG_RUNTIME_DIR"))
+}
+
+// A client on the explicit socket path `path`.
+pub fn podman_connect_path(path: string) -> *DockerClient {
+    docker_connect_unix_bytes(bytes_from_str(path))
+}
+
+// A client on the socket that podman_socket_default finds.
+pub fn podman_connect_default() -> *DockerClient {
+    docker_connect_unix_bytes(podman_socket_default())
+}

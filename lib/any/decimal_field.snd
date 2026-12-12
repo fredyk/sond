@@ -1,0 +1,203 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// lib/any/decimal_field.snd: decimal FIELDS of a declared precision (RFC-0023 phase 1), COBOL's
+// PIC S9(P-S)V9(S), and their packed storage. Built on the decimal core, lib/any/decimal.snd
+// (RFC-0022 section 3.3), which owns the arithmetic, the rounding modes and the error codes; this
+// file adds only what a declared precision and a byte layout need.
+//
+// A field value is the core's pair: an integer of units and a scale, both kept by the caller (in
+// the language, by the type `decimal<P,S>`). P is the number of digits, 1..18.
+//
+// Public API (stable):
+//   dec_fits(v, p) -> 1 | 0                     v has at most p digits
+//   dec_field(v, p) -> DecResult                v, or DEC_OVERFLOW (COBOL ON SIZE ERROR)
+//   dec_cmp(a, b) -> -1 | 0 | 1                 same scale
+//   dec_add_p(a, b, p) / dec_sub_p(a, b, p)     same scale, exact, size-checked against p
+//   dec_mul_p(a, sa, b, sb, rs, p, mode)        exact product, narrowed once to scale rs
+//   dec_div_p(a, sa, b, sb, rs, p, mode)        quotient at scale rs, rounded once
+//   dec_to_packed(v, digits, out) -> bytes | -1 IBM packed decimal (COMP-3)
+//   dec_from_packed(b, digits) -> DecResult     bad nibbles are DEC_BAD_INPUT
+//
+// Limits of v1, refused with DEC_BAD_SCALE rather than approximated: scales outside 0..18, and a
+// product or quotient whose scale shift is more than 18 digits (it would need a power of ten above
+// 10^18, which the core's i64 divisor cannot hold).
+//
+// Shape of the code: every core call is made unconditionally and its result is picked as scalars,
+// and a DecResult is built once at the end. A struct value is never reassigned inside a branch,
+// and conditions are written in the `if`, not stored in a bool: both shapes were once miscompiled
+// (see RFC-0022's dec_rescale history). A struct returned by a call is
+// bound to a local before it is passed on, for the same reason.
+
+include "decimal.snd"
+
+// 1 when `v` has at most `p` digits and `p` is in 1..18, else 0.
+pub fn dec_fits(v: i64, p: i64) -> i64 {
+    if p < 1 || p > DEC_MAX_SCALE { return 0 }
+    let m = dec_pow10(p)
+    if v < m && v > 0 - m { 1 } else { 0 }
+}
+
+// 1 when `s` is a scale the core accepts (0..18), else 0.
+fn dec_scale_in(s: i64) -> i64 {
+    if s >= 0 && s <= DEC_MAX_SCALE { 1 } else { 0 }
+}
+
+// The error a value `v` with core error `err` has as a field of `p` digits: the core's error if it
+// has one, DEC_BAD_SCALE for a `p` outside 1..18, DEC_OVERFLOW (the size error) when `v` has more
+// than `p` digits, else DEC_OK.
+fn dec_field_err(v: i64, err: i64, p: i64) -> i64 {
+    if err != DEC_OK { return err }
+    if p < 1 || p > DEC_MAX_SCALE { return DEC_BAD_SCALE }
+    if dec_fits(v, p) == 0 { return DEC_OVERFLOW }
+    DEC_OK
+}
+
+// A core result checked against `p` digits; an error already in `r` is kept.
+fn dec_field_of(r: DecResult, p: i64) -> DecResult {
+    let err = dec_field_err(r.value, r.err, p)
+    let value = if err == DEC_OK { r.value } else { 0 }
+    DecResult { value: value, err: err }
+}
+
+// `v` as a value of a field of `p` digits: DEC_OVERFLOW when it does not fit (the size error),
+// DEC_BAD_SCALE when `p` is outside 1..18.
+pub fn dec_field(v: i64, p: i64) -> DecResult {
+    let err = dec_field_err(v, DEC_OK, p)
+    let value = if err == DEC_OK { v } else { 0 }
+    DecResult { value: value, err: err }
+}
+
+// `v` at scale `from`, as a value of a field of `p` digits at scale `to`: rescaled with `mode`, then
+// checked against the field. DEC_OVERFLOW is the size error; an error of the rescale is kept.
+pub fn dec_narrow(v: i64, from: i64, to: i64, p: i64, mode: Rounding) -> DecResult {
+    let r = dec_rescale(v, from, to, mode)
+    let err = dec_field_err(r.value, r.err, p)
+    let value = if err == DEC_OK { r.value } else { 0 }
+    DecResult { value: value, err: err }
+}
+
+// -1, 0 or 1 as `a` is less than, equal to or greater than `b` (same scale).
+pub fn dec_cmp(a: i64, b: i64) -> i64 {
+    if a < b { 0 - 1 } else { if a > b { 1 } else { 0 } }
+}
+
+// Same-scale sum, checked against `p` digits.
+pub fn dec_add_p(a: i64, b: i64, p: i64) -> DecResult {
+    let r = dec_add(a, b)
+    dec_field_of(r, p)
+}
+
+// Same-scale difference, checked against `p` digits.
+pub fn dec_sub_p(a: i64, b: i64, p: i64) -> DecResult {
+    let r = dec_sub(a, b)
+    dec_field_of(r, p)
+}
+
+// a (scale sa) times b (scale sb) at scale rs. The exact product has scale sa + sb. Narrowing
+// (k = sa + sb - rs >= 0) is one core division of the 128-bit product by 10^k, so it rounds once;
+// widening (k < 0) is the exact product times 10^-k.
+pub fn dec_mul_p(a: i64, sa: i64, b: i64, sb: i64, rs: i64, p: i64, mode: Rounding) -> DecResult {
+    let scales = dec_scale_in(sa) + dec_scale_in(sb) + dec_scale_in(rs)
+    let k = sa + sb - rs
+    let down = if k >= 0 { 1 } else { 0 }
+    let shift = if down == 1 { k } else { 0 - k }
+    let in_range = if scales == 3 && shift <= DEC_MAX_SCALE { 1 } else { 0 }
+    let used = if in_range == 1 { shift } else { 0 }
+    let pw = dec_pow10(used)
+    // Narrowing: a * b / 10^k. Widening: (a * b) * 10^-k / 1, where a * b must be exact first.
+    let ndiv = if down == 1 { pw } else { 1 }
+    let wmul = if down == 1 { 1 } else { pw }
+    let narrowed = dec_muldiv_round(a, b, ndiv, mode)
+    let exact = dec_mul(a, b)
+    let widened = dec_muldiv_round(exact.value, wmul, 1, RoundExact)
+    let core_value = if down == 1 { narrowed.value } else { widened.value }
+    let core_err0 = if down == 1 { narrowed.err } else { if exact.err != DEC_OK { exact.err } else { widened.err } }
+    let core_err = if in_range == 1 { core_err0 } else { DEC_BAD_SCALE }
+    let err = dec_field_err(core_value, core_err, p)
+    let value = if err == DEC_OK { core_value } else { 0 }
+    DecResult { value: value, err: err }
+}
+
+// a (scale sa) divided by b (scale sb) at scale rs. The quotient in units is
+// a * 10^(rs - sa + sb) / b. For a non-negative exponent that is one core call; for a negative one
+// the divisor becomes b * 10^-e, also one call, so it rounds once either way.
+pub fn dec_div_p(a: i64, sa: i64, b: i64, sb: i64, rs: i64, p: i64, mode: Rounding) -> DecResult {
+    let scales = dec_scale_in(sa) + dec_scale_in(sb) + dec_scale_in(rs)
+    let e = rs - sa + sb
+    let up = if e >= 0 { 1 } else { 0 }
+    let shift = if up == 1 { e } else { 0 - e }
+    let in_range = if scales == 3 && shift <= DEC_MAX_SCALE { 1 } else { 0 }
+    let used = if in_range == 1 { shift } else { 0 }
+    let pw = dec_pow10(used)
+    let bmul = if up == 1 { 1 } else { pw }
+    let amul = if up == 1 { pw } else { 1 }
+    let bigger = dec_mul(b, bmul)
+    let divisor = if bigger.err == DEC_OK { bigger.value } else { 1 }
+    let q = dec_muldiv_round(a, amul, divisor, mode)
+    let core_err0 = if bigger.err != DEC_OK { bigger.err } else { q.err }
+    let core_err1 = if in_range == 1 { core_err0 } else { DEC_BAD_SCALE }
+    let core_err = if b == 0 { DEC_DIV_ZERO } else { core_err1 }
+    let err = dec_field_err(q.value, core_err, p)
+    let value = if err == DEC_OK { q.value } else { 0 }
+    DecResult { value: value, err: err }
+}
+
+// Writes `v` as IBM packed decimal of `digits` digits (1..18): two digits per byte, the last nibble
+// the sign (C positive, D negative), digits / 2 + 1 bytes, an even count led by a zero nibble.
+// Returns the bytes written, or -1 when the value has more digits or `out` is too short.
+pub fn dec_to_packed(v: i64, digits: i64, out: u8[]) -> i64 {
+    if digits < 1 || digits > DEC_MAX_SCALE { return -1 }
+    if dec_fits(v, digits) == 0 { return -1 }
+    let nbytes = digits / 2 + 1
+    if nbytes > out.len { return -1 }
+    for i in 0..nbytes {
+        if i >= 0 && i < out.len { out[i] = 0 }
+    }
+    let sign = if v < 0 { 0xD } else { 0xC }
+    let last = nbytes - 1
+    if last >= 0 && last < out.len { out[last] = sign }
+    let mut m = if v < 0 { 0 - v } else { v }
+    for t in 0..(2 * nbytes - 1) {
+        let pos = 2 * nbytes - 2 - t
+        let dg = m % 10
+        m = m / 10
+        let at = pos / 2
+        if at >= 0 && at < out.len {
+            let old = out[at]
+            if pos % 2 == 0 { out[at] = old | (dg << 4) } else { out[at] = old | dg }
+        }
+    }
+    nbytes
+}
+
+// The nibble number `pos` (0 = high nibble of byte 0) of `b`, or 0x10 when it is outside `b`.
+fn dec_nibble(b: u8[], pos: i64) -> i64 {
+    let at = pos / 2
+    if pos < 0 || at >= b.len { return 0x10 }
+    let byte = if at >= 0 && at < b.len { b[at] } else { 0 }
+    if pos % 2 == 0 { (byte >> 4) & 0xF } else { byte & 0xF }
+}
+
+// Reads `digits` digits of IBM packed decimal from `b`. Sign nibbles C and F are positive, D and B
+// negative; any other sign, a nibble above 9, or a nonzero lead nibble on an even digit count is
+// DEC_BAD_INPUT, and a `digits` outside 1..18 is DEC_BAD_SCALE.
+pub fn dec_from_packed(b: u8[], digits: i64) -> DecResult {
+    if digits < 1 || digits > DEC_MAX_SCALE { return DecResult { value: 0, err: DEC_BAD_SCALE } }
+    let nbytes = digits / 2 + 1
+    if nbytes > b.len { return DecResult { value: 0, err: DEC_BAD_INPUT } }
+    let mut v = 0
+    let mut bad = 0
+    for pos in 0..(2 * nbytes - 1) {
+        let nib = dec_nibble(b, pos)
+        if nib > 9 { bad = 1 }
+        if pos == 0 && digits % 2 == 0 && nib != 0 { bad = 1 }
+        if bad == 0 { v = v * 10 + nib }
+    }
+    let s = dec_nibble(b, 2 * nbytes - 1)
+    let positive = if s == 0xC || s == 0xF { 1 } else { 0 }
+    let negative = if s == 0xD || s == 0xB { 1 } else { 0 }
+    let err = if bad == 0 && positive + negative == 1 { DEC_OK } else { DEC_BAD_INPUT }
+    let value = if err == DEC_OK { if negative == 1 { 0 - v } else { v } } else { 0 }
+    DecResult { value: value, err: err }
+}

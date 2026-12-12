@@ -1,0 +1,30 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+// Reactivity (RFC-0019): `on write` sees every write, a same-value one included, and two blocks on
+// one variable run in source order, each before the statement after the write.
+
+let mut level = 1
+
+on write level(old, new) {
+    print("write ")
+    print_int(new)
+    print("\n")
+}
+
+on change level(old, new) {
+    print("changed from ")
+    print_int(old)
+    print("\n")
+}
+
+fn raise(by: i64) -> i64 {
+    level = level + by
+    0
+}
+
+fn main() -> i64 {
+    level = 1             // a write of the same value: on write only
+    raise(4)              // through a call: both blocks, on write first
+    print("done\n")
+    0
+}

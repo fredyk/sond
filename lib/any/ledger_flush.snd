@@ -1,0 +1,235 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// A coin store that survives losing power in the middle of writing itself, and the simulated
+// disk that proves it.
+//
+// The disk is an array of words; each write sets one word and counts. `disk_fail_after(d, n)`
+// lets n more writes through and then drops every write after them, which is a power cut after
+// write n. `disk_power_on` brings it back with whatever reached it.
+//
+// The store keeps coins (key -> value) in a coin area and flushes through a write-ahead log, the
+// way Bitcoin Core's CCoinsViewDB::BatchWrite marks a flush in progress (DB_HEAD_BLOCKS) and only
+// writes the new best block in the last batch:
+//   1. the changed coins are written to the log, followed by a checksum;
+//   2. the commit marker (the record count) is written: this one word is the moment of commit;
+//   3. the coins are rewritten in place from the log;
+//   4. the marker is cleared.
+// Opening the store replays a committed log (steps 3 and 4) before reading, so a cut anywhere
+// leaves either all of the old coins or all of the new ones. A log whose checksum does not match
+// is not committed. The code is Sond's own.
+
+include "x86_64/linux/heap.snd"
+include "x86_64/linux/vec.snd"
+
+let FNV_OFFSET = 1469598103934665603
+let FNV_PRIME = 1099511628211
+
+struct Disk { words: *Vec<i64>, writes: i64, budget: i64, dead: i64, log_words: i64 }
+
+// The coins in memory (value + 1 per key, 0 when absent) and the keys changed since the last
+// flush, in order.
+struct Store { disk: *Disk, coins: *Vec<i64>, dirty: *Vec<i64> }
+
+pub fn disk_new(cap: i64) -> *Disk {
+    let d: *Disk = heap_alloc(40) as *Disk
+    d.words = vec_new<i64>()
+    for i in 0..cap {
+        vec_push(d.words, 0)
+    }
+    d.writes = 0
+    d.budget = 0 - 1
+    d.dead = 0
+    d.log_words = 0
+    d
+}
+
+// The number of writes that reached the disk.
+pub fn disk_writes(d: Disk) -> i64 { d.writes }
+
+// Lets `n` more writes through, then cuts the power.
+pub fn disk_fail_after(d: *Disk, n: i64) {
+    d.budget = n
+}
+
+pub fn disk_power_on(d: *Disk) {
+    d.dead = 0
+    d.budget = 0 - 1
+}
+
+pub fn disk_clone(d: Disk) -> *Disk {
+    let c: *Disk = heap_alloc(40) as *Disk
+    c.words = vec_new<i64>()
+    for i in 0..vec_len(d.words) {
+        vec_push(c.words, vec_get(d.words, i))
+    }
+    c.writes = d.writes
+    c.budget = d.budget
+    c.dead = d.dead
+    c.log_words = d.log_words
+    c
+}
+
+fn disk_read(d: Disk, at: i64) -> i64 {
+    if at < 0 || at >= vec_len(d.words) { return 0 }
+    vec_get(d.words, at)
+}
+
+fn disk_write(d: *Disk, at: i64, v: i64) {
+    if d.dead == 1 { return }
+    if d.budget == 0 {
+        d.dead = 1
+        return
+    }
+    if at < 0 || at >= vec_len(d.words) { return }
+    if d.budget > 0 { d.budget = d.budget - 1 }
+    vec_set(d.words, at, v)
+    d.writes = d.writes + 1
+}
+
+fn log_base(d: Disk) -> i64 { vec_len(d.words) / 2 }
+
+
+fn log_write(d: *Disk, at: i64, v: i64) {
+    disk_write(d, log_base(d) + at, v)
+    if at + 1 > d.log_words { d.log_words = at + 1 }
+}
+
+// The bytes of the log area that the store has used.
+pub fn disk_log_bytes(d: Disk) -> i64 { d.log_words * 8 }
+
+// Flips the lowest bit of byte `at` of the log area, as a damaged sector would. 1 when `at` is
+// inside the used log.
+pub fn disk_flip_log_bit(d: Disk, at: i64) -> i64 {
+    if at < 0 || at >= disk_log_bytes(d) { return 0 }
+    let w = log_base(d) + at / 8
+    let bit = 1 << (8 * (at % 8))
+    vec_set(d.words, w, disk_read(d, w) ^ bit)
+    1
+}
+
+fn fnv_word(h: i64, w: i64) -> i64 {
+    let mut x = h
+    for k in 0..8 {
+        x = mullo_u64(x ^ ((w >>> (8 * k)) & 255), FNV_PRIME)
+    }
+    x
+}
+
+// The checksum of a log of `n` records as it stands on disk.
+fn log_checksum(d: Disk, n: i64) -> i64 {
+    let mut h = fnv_word(FNV_OFFSET, n)
+    for i in 0..2 * n {
+        h = fnv_word(h, disk_read(d, log_base(d) + 1 + i))
+    }
+    h
+}
+
+// Steps 3 and 4: rewrites the coins from a committed log and clears the marker.
+fn replay(d: *Disk) {
+    // The number of records of a committed, intact log on disk; 0 when there is none.
+    let committed_records = fn(d: *Disk) -> i64 {
+        let n = disk_read(d, log_base(d))
+        if n <= 0 || 2 * n + 2 > log_base(d) { return 0 }
+        if log_checksum(d, n) != disk_read(d, log_base(d) + 2 * n + 1) { return 0 }
+        n
+    }
+    let n = committed_records(d)
+    if n == 0 { return }
+    for i in 0..n {
+        let key = disk_read(d, log_base(d) + 1 + 2 * i)
+        let v = disk_read(d, log_base(d) + 2 + 2 * i)
+        // Keys live in 1..log_base: the coin area is the first half of the disk, the log the second.
+        let max_key = fn(d: *Disk) -> i64 { log_base(d) - 1 }
+        if key >= 1 && key <= max_key(d) { disk_write(d, key, v) }
+    }
+    disk_write(d, log_base(d), 0)
+}
+
+// Opens the store on `d`: finishes a committed flush, then reads the coins.
+pub fn store_open(d: *Disk) -> *Store {
+    replay(d)
+    let s: *Store = heap_alloc(24) as *Store
+    s.disk = d
+    s.coins = vec_new<i64>()
+    for k in 0..log_base(d) {
+        vec_push(s.coins, disk_read(d, k))
+    }
+    s.dirty = vec_new<i64>()
+    s
+}
+
+fn store_set(s: Store, key: i64, stored: i64) {
+    if key < 1 || key >= vec_len(s.coins) { return }
+    vec_set(s.coins, key, stored)
+    vec_push(s.dirty, key)
+}
+
+pub fn store_put(s: Store, key: i64, value: i64) {
+    store_set(s, key, value + 1)
+}
+
+pub fn store_spend(s: Store, key: i64) {
+    store_set(s, key, 0)
+}
+
+// The value of coin `key`, or -1 when there is none.
+pub fn store_get(s: Store, key: i64) -> i64 {
+    if key < 1 || key >= vec_len(s.coins) { return 0 - 1 }
+    vec_get(s.coins, key) - 1
+}
+
+pub fn store_count(s: Store) -> i64 {
+    let mut n = 0
+    for k in 0..vec_len(s.coins) {
+        if vec_get(s.coins, k) != 0 { n = n + 1 }
+    }
+    n
+}
+
+pub fn store_sum(s: Store) -> i64 {
+    let mut total = 0
+    for k in 0..vec_len(s.coins) {
+        let v = vec_get(s.coins, k)
+        if v != 0 { total = total + v - 1 }
+    }
+    total
+}
+
+// Steps 1 and 2: the records, the checksum, then the commit marker.
+fn write_log(s: Store) {
+    let d = s.disk
+    let n = vec_len(s.dirty)
+    for i in 0..n {
+        let key = vec_get(s.dirty, i)
+        log_write(d, 1 + 2 * i, key)
+        log_write(d, 2 + 2 * i, vec_get(s.coins, key))
+    }
+    log_write(d, 2 * n + 1, log_checksum(d, n))
+    log_write(d, 0, n)
+}
+
+// Writes the log and its commit marker, then stops, as if the power went right after the commit.
+pub fn store_flush_log_only(s: *Store) {
+    write_log(s)
+    s.dirty = vec_new<i64>()
+}
+
+// A whole flush; 1 when every write reached the disk.
+pub fn store_flush(s: *Store) -> i64 {
+    if vec_len(s.dirty) > 0 {
+        write_log(s)
+        replay(s.disk)
+    }
+    s.dirty = vec_new<i64>()
+    if s.disk.dead == 1 { 0 } else { 1 }
+}
+
+// The negative control: the changed coins written straight into the coin area, with no log.
+pub fn store_flush_in_place(s: *Store) {
+    for i in 0..vec_len(s.dirty) {
+        let key = vec_get(s.dirty, i)
+        disk_write(s.disk, key, vec_get(s.coins, key))
+    }
+    s.dirty = vec_new<i64>()
+}

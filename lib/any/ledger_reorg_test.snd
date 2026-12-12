@@ -1,0 +1,150 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Tests for lib/any/ledger_reorg.snd, block disconnection over lib/any/ledger_utxo.snd: disconnecting a block with its undo data
+// must give back exactly the coin set it was connected to, coin for coin, value for value,
+// height for height. Run with:
+//   sond test lib/any/ledger_reorg_test.snd
+//
+// Ported from Bitcoin Core v32.1 (MIT, Copyright (c) The Bitcoin Core developers; see
+// tests/vectors/bitcoin/LICENSE): the DisconnectBlock / ApplyTxInUndo contract of
+// src/validation.cpp (DISCONNECT_OK, DISCONNECT_UNCLEAN, DISCONNECT_FAILED) and the round trip of
+// src/test/coins_tests.cpp (updatecoins_simulation_test: "undo the last block and compare with
+// the stored copy of the coin set"). The code is Sond's own.
+//
+// A reorg that restores a coin with the wrong value, the wrong height (so the wrong maturity) or
+// the wrong coinbase flag changes money without any transaction saying so.
+
+include "ledger_reorg.snd"
+include "x86_64/linux/testing.snd"
+
+fn tx1(id: i64, in_txid: i64, in_n: i64, value: i64) -> *Tx {
+    let t = tx_new(id)
+    tx_add_input(t, in_txid, in_n)
+    tx_add_output(t, value)
+    t
+}
+
+fn cb(id: i64, height: i64, value: i64) -> *Tx {
+    let t = tx_new_coinbase(id, height)
+    tx_add_output(t, value)
+    t
+}
+
+test "reorg: disconnecting the only block gives back the empty set" {
+    let l = ledger_new()
+    let b = block_new(1)
+    block_add_tx(b, cb(1, 1, 50 * COIN))
+    let u = undo_new()
+    assert_eq(ledger_connect_block(l, b, u), LEDGER_OK)
+    assert_eq(ledger_disconnect_block(l, b, u), LEDGER_OK)
+    assert_eq(ledger_count(l), 0)
+    assert_eq(ledger_supply(l), 0)
+}
+
+test "reorg: three blocks undone one by one match the copy taken before each" {
+    let l = ledger_new()
+    assert_eq(ledger_add_coin(l, 1, 0, 30 * COIN, 1, COIN_COINBASE), LEDGER_OK)
+    assert_eq(ledger_add_coin(l, 1, 1, 20 * COIN, 1, COIN_COINBASE), LEDGER_OK)
+    let s0 = ledger_clone(l)
+
+    // Block 101: spends both outputs of the old coinbase into three new coins, fee 1 coin.
+    let b1 = block_new(101)
+    block_add_tx(b1, cb(101, 101, 50 * COIN + 1 * COIN))
+    let t = tx_new(500)
+    tx_add_input(t, 1, 0)
+    tx_add_input(t, 1, 1)
+    tx_add_output(t, 25 * COIN)
+    tx_add_output(t, 15 * COIN)
+    tx_add_output(t, 9 * COIN)
+    block_add_tx(b1, t)
+    let u1 = undo_new()
+    assert_eq(ledger_connect_block(l, b1, u1), LEDGER_OK)
+    let s1 = ledger_clone(l)
+
+    // Block 102: spends one of them and, in the same block, its child.
+    let b2 = block_new(102)
+    block_add_tx(b2, cb(102, 102, 50 * COIN))
+    block_add_tx(b2, tx1(501, 500, 1, 15 * COIN))
+    block_add_tx(b2, tx1(502, 501, 0, 15 * COIN))
+    let u2 = undo_new()
+    assert_eq(ledger_connect_block(l, b2, u2), LEDGER_OK)
+    let s2 = ledger_clone(l)
+
+    // Block 103: an empty block apart from its coinbase.
+    let b3 = block_new(103)
+    block_add_tx(b3, cb(103, 103, 50 * COIN))
+    let u3 = undo_new()
+    assert_eq(ledger_connect_block(l, b3, u3), LEDGER_OK)
+
+    assert_eq(ledger_disconnect_block(l, b3, u3), LEDGER_OK)
+    assert_eq(ledger_same(l, s2), 1)
+    assert_eq(ledger_disconnect_block(l, b2, u2), LEDGER_OK)
+    assert_eq(ledger_same(l, s1), 1)
+    assert_eq(ledger_disconnect_block(l, b1, u1), LEDGER_OK)
+    assert_eq(ledger_same(l, s0), 1)
+    // The restored coins keep their coinbase flag and height, so maturity is what it was.
+    assert_eq(ledger_coin_height(l, 1, 0), 1)
+    assert_eq(tx_check_inputs(l, tx1(9, 1, 0, 1), 100), BAD_TXNS_PREMATURE_SPEND_OF_COINBASE)
+}
+
+test "reorg: reconnecting after a disconnect gives the same set as the first time" {
+    let l = ledger_new()
+    assert_eq(ledger_add_coin(l, 1, 0, 10 * COIN, 1, 0), LEDGER_OK)
+    let b = block_new(200)
+    block_add_tx(b, cb(200, 200, 50 * COIN + 1 * COIN))
+    block_add_tx(b, tx1(600, 1, 0, 9 * COIN))
+    let u = undo_new()
+    assert_eq(ledger_connect_block(l, b, u), LEDGER_OK)
+    let after = ledger_clone(l)
+    assert_eq(ledger_disconnect_block(l, b, u), LEDGER_OK)
+    let u2 = undo_new()
+    assert_eq(ledger_connect_block(l, b, u2), LEDGER_OK)
+    assert_eq(ledger_same(l, after), 1)
+}
+
+test "reorg: disconnecting a block twice is unclean, never a second refund" {
+    let l = ledger_new()
+    assert_eq(ledger_add_coin(l, 1, 0, 10 * COIN, 1, 0), LEDGER_OK)
+    let b = block_new(200)
+    block_add_tx(b, cb(200, 200, 50 * COIN))
+    block_add_tx(b, tx1(600, 1, 0, 10 * COIN))
+    let u = undo_new()
+    assert_eq(ledger_connect_block(l, b, u), LEDGER_OK)
+    assert_eq(ledger_disconnect_block(l, b, u), LEDGER_OK)
+    let once = ledger_clone(l)
+    assert_eq(ledger_disconnect_block(l, b, u), DISCONNECT_UNCLEAN)
+    // The coin it restores already exists: it is not duplicated and supply does not grow.
+    assert_eq(ledger_supply(l), ledger_supply(once))
+    assert_eq(ledger_count(l), ledger_count(once))
+}
+
+test "reorg: undo data that does not fit the block fails the disconnect and changes nothing" {
+    let l = ledger_new()
+    assert_eq(ledger_add_coin(l, 1, 0, 10 * COIN, 1, 0), LEDGER_OK)
+    let b = block_new(200)
+    block_add_tx(b, cb(200, 200, 50 * COIN))
+    block_add_tx(b, tx1(600, 1, 0, 10 * COIN))
+    let u = undo_new()
+    assert_eq(ledger_connect_block(l, b, u), LEDGER_OK)
+    let before = ledger_clone(l)
+    // Undo data of another block (an empty one): one transaction short.
+    let other = block_new(201)
+    block_add_tx(other, cb(201, 201, 50 * COIN))
+    let wrong = undo_new()
+    assert_eq(ledger_connect_block(l, other, wrong), LEDGER_OK)
+    assert_eq(ledger_disconnect_block(l, other, wrong), LEDGER_OK)
+    assert_eq(ledger_disconnect_block(l, b, wrong), DISCONNECT_FAILED)
+    assert_eq(ledger_same(l, before), 1)
+}
+
+test "reorg: an output changed since it was connected makes the disconnect unclean" {
+    let l = ledger_new()
+    let b = block_new(1)
+    block_add_tx(b, cb(1, 1, 50 * COIN))
+    let u = undo_new()
+    assert_eq(ledger_connect_block(l, b, u), LEDGER_OK)
+    // Something else rewrote the coin (possible_overwrite) with another value.
+    assert_eq(ledger_add_coin(l, 1, 0, 49 * COIN, 1, COIN_COINBASE + COIN_OVERWRITE), LEDGER_OK)
+    assert_eq(ledger_disconnect_block(l, b, u), DISCONNECT_UNCLEAN)
+}

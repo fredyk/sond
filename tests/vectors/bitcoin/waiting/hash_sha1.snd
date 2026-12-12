@@ -1,0 +1,23 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Waiting for sha1: SHA-1 over the 10 vectors of crypto_tests.cpp. Included by lib/any/hash_vectors_test.snd only with
+// --feature=waiting_for_sha1, so these tests compile once the primitive exists in lib/.
+// Kept out of the host file because the compiler counts every `test` block of the spliced
+// source, gated or not, while a gated-out include is never spliced.
+
+test "hash vectors: SHA-1, all 10 of crypto_tests.cpp (waiting for sha1_hash)" {
+    let t = table_open(SHA1_VECTORS)
+    let mut ok = 0
+    for table_next(t) == 1 {
+        table_int(t)
+        let kind = table_tag(t)
+        let msg = vector_message(t, kind)
+        table_hex(t)
+        let want = table_hex(t)
+        let out: u8[] = heap_alloc(20)
+        sha1_hash(msg, out)
+        if equal_bytes(out, want) == 1 { ok = ok + 1 }
+    }
+    assert_eq(ok, 10)
+}

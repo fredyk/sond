@@ -1,0 +1,182 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Tests for lib/any/ledger_locktime.snd: absolute lock times (nLockTime), relative lock times
+// (BIP68 sequence locks), median time past (BIP113) and block timestamp bounds. Run with:
+//   sond test lib/any/ledger_locktime_test.snd
+//
+// Ported from Bitcoin Core v32.1 (MIT, Copyright (c) The Bitcoin Core developers; see
+// tests/vectors/bitcoin/LICENSE): src/consensus/tx_verify.cpp (IsFinalTx,
+// CalculateSequenceLocks, EvaluateSequenceLocks), src/chain.h (GetMedianTimePast,
+// MAX_FUTURE_BLOCK_TIME), src/validation.cpp (time-too-old, time-too-new) and the cases of
+// test/functional/feature_bip68_sequence.py, feature_cltv.py and feature_csv_activation.py.
+// The code is Sond's own.
+//
+// Lock times are how money is promised for later: an escrow refund, a payment channel's penalty
+// window. An off-by-one here releases money a block early (theft from the party the lock
+// protects) or a block late (money stuck). Every boundary is tested on both sides.
+//
+// The test chain: block i has timestamp 1000 + 600 * i unless a test says otherwise, so for
+// i >= 10 the median time past of block i is the timestamp of block i - 5.
+
+include "ledger_locktime.snd"
+include "x86_64/linux/testing.snd"
+
+fn chain_of(n: i64) -> *Chain {
+    let c = chain_new()
+    for i in 0..n {
+        chain_push_time(c, 1000 + 600 * i)
+    }
+    c
+}
+
+fn tx_one(version: i64, locktime: i64, seq: i64, coin_height: i64) -> *LtTx {
+    let t = lt_tx_new(version, locktime)
+    lt_add_input(t, seq, coin_height)
+    t
+}
+
+test "locktime: the constants are Bitcoin's" {
+    assert_eq(LOCKTIME_THRESHOLD, 500000000)
+    assert_eq(SEQUENCE_FINAL, 4294967295)
+    assert_eq(SEQUENCE_LOCKTIME_DISABLE_FLAG, 2147483648)
+    assert_eq(SEQUENCE_LOCKTIME_TYPE_FLAG, 4194304)
+    assert_eq(SEQUENCE_LOCKTIME_MASK, 65535)
+    assert_eq(SEQUENCE_LOCKTIME_GRANULARITY, 9)
+    assert_eq(MAX_FUTURE_BLOCK_TIME, 7200)
+}
+
+test "locktime: median time past is the median of the last 11 timestamps, upper middle when even" {
+    let c = chain_of(30)
+    // Fewer than 11 blocks: the (n / 2)-th of the n sorted timestamps.
+    assert_eq(chain_mtp(c, 0), 1000)
+    assert_eq(chain_mtp(c, 1), 1600)
+    assert_eq(chain_mtp(c, 2), 1600)
+    assert_eq(chain_mtp(c, 9), 1000 + 600 * 5)
+    assert_eq(chain_mtp(c, 10), 1000 + 600 * 5)
+    assert_eq(chain_mtp(c, 29), 1000 + 600 * 24)
+}
+
+test "locktime: median time past sorts timestamps that go backwards" {
+    let c = chain_new()
+    chain_push_time(c, 5)
+    chain_push_time(c, 1)
+    chain_push_time(c, 4)
+    chain_push_time(c, 2)
+    chain_push_time(c, 3)
+    assert_eq(chain_mtp(c, 4), 3)
+    // A single wild timestamp moves the median by at most one place.
+    chain_push_time(c, 1000000000)
+    assert_eq(chain_mtp(c, 5), 4)
+}
+
+test "locktime: a lock time of 0 is always final" {
+    assert_eq(lt_is_final(tx_one(1, 0, 0, 0), 0, 0), 1)
+}
+
+test "locktime: a height lock is final from the block after it, not at it" {
+    let t = tx_one(1, 100, 0, 0)
+    assert_eq(lt_is_final(t, 99, 0), 0)
+    assert_eq(lt_is_final(t, 100, 0), 0)
+    assert_eq(lt_is_final(t, 101, 0), 1)
+}
+
+test "locktime: below 500000000 the lock is a height, from it on a time" {
+    let h = tx_one(1, 499999999, 0, 0)
+    assert_eq(lt_is_final(h, 499999999, 2000000000), 0)
+    assert_eq(lt_is_final(h, 500000000, 0), 1)
+    let t = tx_one(1, 500000000, 0, 0)
+    assert_eq(lt_is_final(t, 2000000000, 500000000), 0)
+    assert_eq(lt_is_final(t, 0, 500000001), 1)
+}
+
+test "locktime: all sequences final ignore the lock time; one non-final input enforces it" {
+    let t = lt_tx_new(1, 100)
+    lt_add_input(t, SEQUENCE_FINAL, 0)
+    lt_add_input(t, SEQUENCE_FINAL, 0)
+    assert_eq(lt_is_final(t, 50, 0), 1)
+    lt_add_input(t, SEQUENCE_FINAL - 1, 0)
+    assert_eq(lt_is_final(t, 50, 0), 0)
+}
+
+test "locktime: BIP68 height lock: N blocks after the coin's block, not one before" {
+    let c = chain_of(200)
+    let t = tx_one(2, 0, 10, 50)
+    assert_eq(lt_min_height(t, c), 59)
+    assert_eq(lt_min_time(t, c), 0 - 1)
+    assert_eq(lt_sequence_ok(t, c, 59), 0)
+    assert_eq(lt_sequence_ok(t, c, 60), 1)
+}
+
+test "locktime: BIP68 does not apply to version 1 transactions" {
+    let c = chain_of(200)
+    let t = tx_one(1, 0, 10, 50)
+    assert_eq(lt_min_height(t, c), 0 - 1)
+    assert_eq(lt_sequence_ok(t, c, 51), 1)
+}
+
+test "locktime: BIP68 ignores an input with the disable flag" {
+    let c = chain_of(200)
+    let t = tx_one(2, 0, SEQUENCE_LOCKTIME_DISABLE_FLAG + 10, 50)
+    assert_eq(lt_min_height(t, c), 0 - 1)
+    assert_eq(lt_sequence_ok(t, c, 51), 1)
+}
+
+test "locktime: BIP68 reads only the low 16 bits of the value" {
+    let c = chain_of(200)
+    // Bits 16 to 21 are set and carry no meaning.
+    let t = tx_one(2, 0, 0x003f000a, 50)
+    assert_eq(lt_min_height(t, c), 59)
+}
+
+test "locktime: BIP68 time lock counts 512-second units from the median time past before the coin's block" {
+    let c = chain_of(200)
+    // 3 units = 1536 s from MTP(49) = 1000 + 600 * 44 = 27400: the last invalid time is 28935.
+    let t = tx_one(2, 0, SEQUENCE_LOCKTIME_TYPE_FLAG + 3, 50)
+    assert_eq(lt_min_time(t, c), 28935)
+    assert_eq(lt_min_height(t, c), 0 - 1)
+    // A block at height h is judged by MTP(h - 1): 28600 at h = 52, 29200 at h = 53.
+    assert_eq(lt_sequence_ok(t, c, 52), 0)
+    assert_eq(lt_sequence_ok(t, c, 53), 1)
+}
+
+test "locktime: a time lock on a coin of block 0 measures from block 0" {
+    let c = chain_of(50)
+    let t = tx_one(2, 0, SEQUENCE_LOCKTIME_TYPE_FLAG + 1, 0)
+    assert_eq(lt_min_time(t, c), 1000 + 512 - 1)
+}
+
+test "locktime: with several inputs the strictest lock of each kind wins" {
+    let c = chain_of(200)
+    let t = lt_tx_new(2, 0)
+    lt_add_input(t, 5, 100)
+    lt_add_input(t, 20, 90)
+    lt_add_input(t, SEQUENCE_LOCKTIME_TYPE_FLAG + 1, 60)
+    lt_add_input(t, SEQUENCE_LOCKTIME_TYPE_FLAG + 2, 40)
+    assert_eq(lt_min_height(t, c), 109)
+    // max(MTP(59) + 511, MTP(39) + 1023) = max(33400 + 511, 21400 + 1023)
+    assert_eq(lt_min_time(t, c), 33911)
+    assert_eq(lt_sequence_ok(t, c, 109), 0)
+    assert_eq(lt_sequence_ok(t, c, 110), 1)
+}
+
+test "locktime: a value of 0 locks nothing beyond the coin's own block" {
+    let c = chain_of(200)
+    let t = tx_one(2, 0, 0, 50)
+    assert_eq(lt_min_height(t, c), 49)
+    assert_eq(lt_sequence_ok(t, c, 50), 1)
+}
+
+test "locktime: a block timestamp must be above the median time past of its parent (time-too-old)" {
+    let c = chain_of(30)
+    let mtp = chain_mtp(c, 29)
+    assert_eq(chain_header_time(c, mtp, 100000), TIME_TOO_OLD)
+    assert_eq(chain_header_time(c, mtp + 1, 100000), TIME_OK)
+}
+
+test "locktime: a block timestamp at most two hours ahead of the clock (time-too-new)" {
+    let c = chain_of(30)
+    let now = 100000
+    assert_eq(chain_header_time(c, now + 7200, now), TIME_OK)
+    assert_eq(chain_header_time(c, now + 7201, now), TIME_TOO_NEW)
+}

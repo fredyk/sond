@@ -1,0 +1,74 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// lib/any/cloud/podman.snd: the Podman calls that are not in the Docker API: pods, generate kube,
+// play kube, libpod info and version, and the healthcheck run. Each makes one request through
+// docker_send (lib/any/cloud/docker.snd) and returns its *DockerResult, so docker_ok, the status
+// and the message work as they do for Docker. The container, image, volume and network calls are
+// the docker_* ones, on a client from podman_connect_default or podman_connect_path.
+//
+// API (c: *DockerClient, from podman-socket.snd):
+//   podman_pod_create(c, name), podman_pod_list(c), podman_pod_inspect(c, id)
+//   podman_pod_start(c, id), podman_pod_stop(c, id, timeout_s), podman_pod_rm(c, id, force)
+//   podman_generate_kube(c, pod: string), podman_play_kube(c, yaml: *Bytes)
+//   podman_info(c), podman_libpod_version(c), podman_healthcheck_run(c, id)
+//
+// Paths and bodies are built in podman-libpod.snd; the readers of the results are there too.
+
+include "any/cloud/docker.snd"
+include "any/cloud/podman-libpod.snd"
+include "any/cloud/podman-socket.snd"
+include "x86_64/linux/bytes.snd"
+
+// ── pods ────────────────────────────────────────────────────────────────────────
+
+pub fn podman_pod_create(c: DockerClient, name: string) -> *DockerResult {
+    docker_send(c, "POST", bytes_from_str("/libpod/pods/create"), podman_pod_create_body(name), true)
+}
+
+pub fn podman_pod_list(c: DockerClient) -> *DockerResult {
+    docker_send(c, "GET", podman_pod_list_target(), bytes_new(), false)
+}
+
+pub fn podman_pod_inspect(c: DockerClient, id: Bytes) -> *DockerResult {
+    docker_send(c, "GET", podman_pod_target(id, "/json"), bytes_new(), false)
+}
+
+pub fn podman_pod_start(c: DockerClient, id: Bytes) -> *DockerResult {
+    docker_send(c, "POST", podman_pod_target(id, "/start"), bytes_new(), true)
+}
+
+pub fn podman_pod_stop(c: DockerClient, id: Bytes, timeout_s: i64) -> *DockerResult {
+    docker_send(c, "POST", podman_pod_stop_target(id, timeout_s), bytes_new(), true)
+}
+
+pub fn podman_pod_rm(c: DockerClient, id: Bytes, force: i64) -> *DockerResult {
+    docker_send(c, "DELETE", podman_pod_rm_target(id, force), bytes_new(), false)
+}
+
+// ── kube ────────────────────────────────────────────────────────────────────────
+
+// The Kubernetes YAML of pod `pod`, as the body of the result.
+pub fn podman_generate_kube(c: DockerClient, pod: string) -> *DockerResult {
+    docker_send(c, "GET", podman_kube_generate_target(pod), bytes_new(), false)
+}
+
+// Creates the pods and containers that the Kubernetes YAML `yaml` describes.
+pub fn podman_play_kube(c: DockerClient, yaml: Bytes) -> *DockerResult {
+    docker_send(c, "POST", podman_play_kube_target(), yaml, true)
+}
+
+// ── system and health ───────────────────────────────────────────────────────────
+
+pub fn podman_info(c: DockerClient) -> *DockerResult {
+    docker_send(c, "GET", podman_info_target(), bytes_new(), false)
+}
+
+pub fn podman_libpod_version(c: DockerClient) -> *DockerResult {
+    docker_send(c, "GET", podman_libpod_version_target(), bytes_new(), false)
+}
+
+// Runs the container's healthcheck once; the body's Status is "healthy" or "unhealthy".
+pub fn podman_healthcheck_run(c: DockerClient, id: Bytes) -> *DockerResult {
+    docker_send(c, "POST", podman_healthcheck_target(id), bytes_new(), true)
+}

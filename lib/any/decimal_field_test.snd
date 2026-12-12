@@ -1,0 +1,242 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Tests for lib/any/decimal_field.snd (RFC-0023 phase 1): decimal FIELDS of a declared precision
+// P, COBOL's PIC S9(P-S)V9(S), on top of the decimal core (lib/any/decimal.snd, RFC-0022). Run with:
+//   sond test lib/any/decimal_field_test.snd
+//
+// A result that does not fit P digits is DEC_OVERFLOW (COBOL's ON SIZE ERROR) and never the low
+// digits of the true value; products and quotients name their result scale and rounding mode and
+// round once. The last tests are property-style: a deterministic generator walks many values
+// through each law, so a failure is reproducible from its seed.
+
+include "decimal_field.snd"
+include "x86_64/linux/heap.snd"
+include "x86_64/linux/testing.snd"
+
+// 1 when `r` is ok and carries exactly `want`.
+fn is(r: DecResult, want: i64) -> i64 {
+    if r.err == DEC_OK && r.value == want { 1 } else { 0 }
+}
+
+// The byte at `i` of `b`, or -1 when `i` is outside it (every read is guarded for the prover).
+fn at(b: u8[], i: i64) -> i64 {
+    if i >= 0 && i < b.len { b[i] } else { -1 }
+}
+
+// Writes `v` at `i` of `b` when `i` is inside it.
+fn put(b: u8[], i: i64, v: i64) {
+    if i >= 0 && i < b.len { b[i] = v }
+}
+
+// The first `n` bytes of `b`, or an empty slice when `n` is outside 0..b.len.
+fn head(b: u8[], n: i64) -> u8[] {
+    if n >= 0 && n <= b.len { return b[0:n] }
+    b[0:0]
+}
+
+test "field: a same-scale sum or difference is exact while it fits the precision" {
+    let r1 = dec_add_p(1250, 275, 9)
+    assert_eq(is(r1, 1525), 1)         // 12.50 + 2.75 = 15.25
+    let r2 = dec_sub_p(1000, 1, 9)
+    assert_eq(is(r2, 999), 1)            // 10.00 - 0.01 = 9.99
+    let r3 = dec_sub_p(1, 1000, 9)
+    assert_eq(is(r3, -999), 1)
+    let r4 = dec_add_p(99998, 1, 5)
+    assert_eq(is(r4, 99999), 1)         // the largest value of 9(3)V99
+}
+
+test "field: a sum past the declared precision is a size error, not its low digits" {
+    let r5 = dec_add_p(99999, 1, 5)
+    assert_eq(r5.err, DEC_OVERFLOW)      // 999.99 + 0.01 into 9(3)V99
+    let r6 = dec_sub_p(-99999, 1, 5)
+    assert_eq(r6.err, DEC_OVERFLOW)
+    let r7 = dec_add_p(999999999999999999, 1, 18)
+    assert_eq(r7.err, DEC_OVERFLOW)
+}
+
+test "field: a precision outside 1..18 is refused" {
+    let r8 = dec_field(1, 0)
+    assert_eq(r8.err, DEC_BAD_SCALE)
+    let r9 = dec_field(1, 19)
+    assert_eq(r9.err, DEC_BAD_SCALE)
+    let r10 = dec_field(-99, 2)
+    assert_eq(is(r10, -99), 1)
+    let r11 = dec_field(100, 2)
+    assert_eq(r11.err, DEC_OVERFLOW)
+    assert_eq(dec_fits(-99, 2), 1)
+    assert_eq(dec_fits(100, 2), 0)
+}
+
+test "field: a product is exact, then narrowed once to the result scale by the mode named" {
+    let r12 = dec_mul_p(1999, 2, 3, 0, 2, 9, RoundExact)
+    assert_eq(is(r12, 5997), 1)      // 19.99 * 3
+    let r13 = dec_mul_p(10000, 2, 21, 2, 2, 9, RoundExact)
+    assert_eq(is(r13, 2100), 1)    // 100.00 * 0.21
+    let r14 = dec_mul_p(3333, 2, 21, 2, 2, 9, RoundHalfUp)
+    assert_eq(is(r14, 700), 1)     // 6.9993 -> 7.00
+    let r15 = dec_mul_p(3333, 2, 21, 2, 2, 9, RoundDown)
+    assert_eq(is(r15, 699), 1)
+    let r16 = dec_mul_p(-3333, 2, 21, 2, 2, 9, RoundHalfUp)
+    assert_eq(is(r16, -700), 1)
+    let r17 = dec_mul_p(3333, 2, 21, 2, 2, 9, RoundExact)
+    assert_eq(r17.err, DEC_INEXACT)
+    let r18 = dec_mul_p(125, 1, 2, 0, 3, 9, RoundExact)
+    assert_eq(is(r18, 25000), 1)      // 12.5 * 2 -> 25.000
+}
+
+test "field: a product of two 18-digit values is formed in 128 bits before it is narrowed" {
+    let nines = 999999999999999999                    // 0.999999999999999999 at scale 18
+    let r19 = dec_mul_p(nines, 18, nines, 18, 18, 18, RoundHalfEven)
+    assert_eq(is(r19, 999999999999999998), 1)
+    let r20 = dec_mul_p(nines, 18, nines, 18, 18, 18, RoundCeiling)
+    assert_eq(is(r20, 999999999999999999), 1)
+    // 999999999.99 squared has 20 digits at scale 2: it does not fit 18.
+    let r21 = dec_mul_p(99999999999, 2, 99999999999, 2, 2, 18, RoundHalfEven)
+    assert_eq(r21.err, DEC_OVERFLOW)
+    // 99999.99 squared fits 18 digits at scale 4 but not P = 9.
+    let r22 = dec_mul_p(9999999, 2, 9999999, 2, 4, 9, RoundHalfEven)
+    assert_eq(r22.err, DEC_OVERFLOW)
+}
+
+test "field: a quotient names its result scale and mode and is rounded once" {
+    let r23 = dec_div_p(1000, 2, 3, 0, 2, 9, RoundHalfEven)
+    assert_eq(is(r23, 333), 1)    // 10.00 / 3
+    let r24 = dec_div_p(200, 2, 3, 0, 2, 9, RoundHalfEven)
+    assert_eq(is(r24, 67), 1)      // 0.666.. -> 0.67
+    let r25 = dec_div_p(1, 0, 8, 0, 2, 9, RoundHalfEven)
+    assert_eq(is(r25, 12), 1)        // 0.125 -> 0.12
+    let r26 = dec_div_p(1, 0, 8, 0, 2, 9, RoundHalfUp)
+    assert_eq(is(r26, 13), 1)
+    let r27 = dec_div_p(-700, 2, 2, 0, 0, 9, RoundHalfEven)
+    assert_eq(is(r27, -4), 1)     // -3.5 -> -4
+    let r28 = dec_div_p(-700, 2, 2, 0, 0, 9, RoundDown)
+    assert_eq(is(r28, -3), 1)
+    let r29 = dec_div_p(700, 2, -2, 0, 0, 9, RoundFloor)
+    assert_eq(is(r29, -4), 1)
+    let r30 = dec_div_p(1, 0, 4, 0, 2, 9, RoundExact)
+    assert_eq(is(r30, 25), 1)           // 0.25 is exact
+    let r31 = dec_div_p(1, 0, 3, 0, 2, 9, RoundExact)
+    assert_eq(r31.err, DEC_INEXACT)
+    let r32 = dec_div_p(12345, 3, 1, 0, 1, 9, RoundHalfEven)
+    assert_eq(is(r32, 123), 1)   // 12.345 -> 12.3
+}
+
+test "field: dividing by zero and dividing into too many digits are distinct errors" {
+    let r33 = dec_div_p(100, 2, 0, 0, 2, 9, RoundHalfEven)
+    assert_eq(r33.err, DEC_DIV_ZERO)
+    let r34 = dec_div_p(100000000, 0, 1, 2, 2, 9, RoundHalfEven)
+    assert_eq(r34.err, DEC_OVERFLOW)  // 1e8 / 0.01
+}
+
+test "field: a scale outside 0..18 is refused" {
+    let r35 = dec_mul_p(1, 19, 1, 0, 2, 9, RoundDown)
+    assert_eq(r35.err, DEC_BAD_SCALE)
+    let r36 = dec_div_p(1, 0, 1, 0, 19, 9, RoundDown)
+    assert_eq(r36.err, DEC_BAD_SCALE)
+}
+
+test "field: packed decimal (COMP-3) carries two digits per byte and a sign nibble" {
+    let out = heap_alloc(8)
+    assert_eq(dec_to_packed(12345, 5, out), 3)
+    assert_eq(at(out, 0), 0x12)
+    assert_eq(at(out, 1), 0x34)
+    assert_eq(at(out, 2), 0x5C)
+    assert_eq(dec_to_packed(-12345, 5, out), 3)
+    assert_eq(at(out, 2), 0x5D)
+    assert_eq(dec_to_packed(1234, 4, out), 3)                 // an even digit count leads with 0
+    assert_eq(at(out, 0), 0x01)
+    assert_eq(at(out, 1), 0x23)
+    assert_eq(at(out, 2), 0x4C)
+    assert_eq(dec_to_packed(123456, 5, out), -1)              // six digits do not fit five
+    let short = heap_alloc(2)
+    assert_eq(dec_to_packed(12345, 5, short), -1)             // three bytes do not fit two
+}
+
+test "field: packed bytes are read back, and a bad nibble is bad input" {
+    let b = heap_alloc(3)
+    put(b, 0, 0x12)
+    put(b, 1, 0x34)
+    put(b, 2, 0x5D)
+    let r37 = dec_from_packed(b, 5)
+    assert_eq(is(r37, -12345), 1)
+    put(b, 2, 0x5F)                                               // F: unsigned, read as positive
+    let r38 = dec_from_packed(b, 5)
+    assert_eq(is(r38, 12345), 1)
+    put(b, 1, 0x3A)                                               // A is not a digit
+    let r39 = dec_from_packed(b, 5)
+    assert_eq(r39.err, DEC_BAD_INPUT)
+    put(b, 1, 0x34)
+    put(b, 2, 0x57)                                               // 7 is not a sign
+    let r40 = dec_from_packed(b, 5)
+    assert_eq(r40.err, DEC_BAD_INPUT)
+    put(b, 0, 0x12)
+    put(b, 2, 0x4C)
+    let r41 = dec_from_packed(b, 4)
+    assert_eq(r41.err, DEC_BAD_INPUT)       // 4 digits need a 0 lead nibble
+}
+
+// A deterministic generator (the PCG multiplier); wrapping is the intended arithmetic here.
+wrapping fn lcg_next(x: i64) -> i64 {
+    x * 6364136223846793005 + 1442695040888963407
+}
+
+// A value in -(10^15 - 1)..(10^15 - 1) drawn from the generator state `x`.
+fn draw(x: i64) -> i64 {
+    let m = (x >>> 11) % 1000000000000000
+    if (x >>> 7) % 2 == 0 { m } else { 0 - m }
+}
+
+test "field property: a + b - b == a within the precision, and comparison is antisymmetric" {
+    let mut x = 20261212
+    for k in 0..400 {
+        x = lcg_next(x)
+        let a = draw(x)
+        x = lcg_next(x)
+        let b = draw(x)
+        let s = dec_add_p(a, b, 18)
+        assert_eq(s.err, DEC_OK)
+        let r42 = dec_sub_p(s.value, b, 18)
+        assert_eq(is(r42, a), 1)
+        assert_eq(dec_cmp(a, b), 0 - dec_cmp(b, a))
+    }
+}
+
+test "field property: format then parse, and packed then unpacked, give the value back" {
+    let out = heap_alloc(40)
+    let p = heap_alloc(16)
+    let mut x = 7
+    for k in 0..400 {
+        x = lcg_next(x)
+        let a = draw(x)
+        let n = dec_format(a, 2, out)
+        let r43 = dec_parse(head(out, n), 2)
+        assert_eq(is(r43, a), 1)
+        assert_eq(dec_to_packed(a, 15, p), 8)
+        let r44 = dec_from_packed(head(p, 8), 15)
+        assert_eq(is(r44, a), 1)
+    }
+}
+
+test "field property: multiplying by one and dividing by one change nothing" {
+    let mut x = 99
+    for k in 0..400 {
+        x = lcg_next(x)
+        let a = draw(x)
+        let r45 = dec_mul_p(a, 2, 1, 0, 2, 18, RoundExact)
+        assert_eq(is(r45, a), 1)
+        let r46 = dec_div_p(a, 2, 1, 0, 2, 18, RoundExact)
+        assert_eq(is(r46, a), 1)
+    }
+}
+
+test "dec_narrow rescales with the mode and then checks the field" {
+    // 12.345 (scale 3) into a field of 4 digits at scale 2: 12.34 under RoundHalfEven
+    assert_eq(is(dec_narrow(12345, 3, 2, 4, RoundHalfEven), 1234), 1)
+    // 12.355 rounds to 12.36
+    assert_eq(is(dec_narrow(12355, 3, 2, 4, RoundHalfEven), 1236), 1)
+    // 123.456 would need 5 digits at scale 2: size error
+    assert_eq(dec_narrow(123456, 3, 2, 4, RoundHalfEven).err, DEC_OVERFLOW)
+    // widening is exact
+    assert_eq(is(dec_narrow(1234, 2, 3, 6, RoundHalfEven), 12340), 1)
+}

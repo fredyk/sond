@@ -1,0 +1,53 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Tests for lib/any/cloud/podman-libpod.snd: the request targets and bodies of the libpod calls and
+// the readers of their results. Nothing here sends a request or needs a socket.
+
+include "any/cloud/podman-libpod.snd"
+include "x86_64/linux/bytes.snd"
+include "x86_64/linux/testing.snd"
+
+test "a pod target is /libpod/pods/ID followed by the action" {
+    let t = podman_pod_target(bytes_from_str("p1"), "/start")
+    assert_eq(bytes_eq(t, bytes_from_str("/libpod/pods/p1/start")), 1)
+}
+
+test "the pod list, info, version and play targets are fixed paths" {
+    assert_eq(bytes_eq(podman_pod_list_target(), bytes_from_str("/libpod/pods/json")), 1)
+    assert_eq(bytes_eq(podman_info_target(), bytes_from_str("/libpod/info")), 1)
+    assert_eq(bytes_eq(podman_libpod_version_target(), bytes_from_str("/libpod/version")), 1)
+    assert_eq(bytes_eq(podman_play_kube_target(), bytes_from_str("/libpod/play/kube")), 1)
+}
+
+test "pod stop carries its timeout in t, and pod rm carries force" {
+    assert_eq(bytes_eq(podman_pod_stop_target(bytes_from_str("p1"), 10), bytes_from_str("/libpod/pods/p1/stop?t=10")), 1)
+    assert_eq(bytes_eq(podman_pod_rm_target(bytes_from_str("p1"), 1), bytes_from_str("/libpod/pods/p1?force=1")), 1)
+}
+
+test "generate kube names the pod in the names query" {
+    assert_eq(bytes_eq(podman_kube_generate_target("web"), bytes_from_str("/libpod/generate/kube?names=web")), 1)
+}
+
+test "the healthcheck run target is the container's healthcheck" {
+    let t = podman_healthcheck_target(bytes_from_str("c9"))
+    assert_eq(bytes_eq(t, bytes_from_str("/libpod/containers/c9/healthcheck")), 1)
+}
+
+test "the pod create body carries the name" {
+    let body = podman_pod_create_body("web")
+    assert_eq(bytes_eq(docker_json_string(body, "name"), bytes_from_str("web")), 1)
+}
+
+test "the pod id and the health status are read from the result body" {
+    let made = docker_result(201, 0, bytes_from_str("{\"Id\":\"abc123\"}"), bytes_new())
+    assert_eq(bytes_eq(podman_pod_id(made), bytes_from_str("abc123")), 1)
+    let h = docker_result(200, 0, bytes_from_str("{\"Status\":\"unhealthy\"}"), bytes_new())
+    assert_eq(bytes_eq(podman_health_status(h), bytes_from_str("unhealthy")), 1)
+}
+
+test "a result with no body fields reads as empty" {
+    let r = docker_result(200, 0, bytes_new(), bytes_new())
+    assert_eq(bytes_len(podman_pod_id(r)), 0)
+    assert_eq(bytes_len(podman_health_status(r)), 0)
+}

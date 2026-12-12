@@ -1,0 +1,44 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// A counter server in replicated mode (RFC-0018). Every client request ("inc" on a TCP
+// connection) adds one to `count`, and the reply is the new count, eight digits and a newline.
+// `count` is replicated state: every replica computes it from the same log, so after a failover
+// the new leader answers with the next number.
+//
+//   sondc examples/host/replicated/counter.snd --replicas=127.0.0.1:7301,127.0.0.1:7302,127.0.0.1:7303 -o counter
+//   SOND_REPLICA_ID=0 SOND_REPLICA_DIR=./r0 ./counter &   (and ids 1 and 2 the same way)
+//
+// The program reaches the network only through the rep_* interceptors of the runtime.
+
+let CLIENT_PORT = 9100
+
+let mut count = 0
+
+fn serve_one(l: i64, req: u8[], rep: u8[]) {
+    let c = rep_accept(l)
+    if c < 0 { return }
+    let n = rep_read(c, req, 4096)
+    if n > 0 {
+        count = count + 1
+        let out: u8[9]
+        let mut v = count
+        for k in 0..8 {
+            out[7 - k] = 48 + v % 10
+            v = v / 10
+        }
+        out[8] = 10
+        rep_write(c, out, 9)
+    }
+    rep_close(c)
+}
+
+fn main() -> i64 {
+    let l = rep_listen(CLIENT_PORT)
+    let req = rep_bytes(4096)
+    let rep = rep_bytes(16)
+    for {
+        serve_one(l, req, rep)
+    }
+    0
+}

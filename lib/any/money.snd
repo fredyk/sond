@@ -1,0 +1,155 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// lib/any/money.snd: the money operations that need more than `+`, `-` and a comparison
+// (RFC-0022 section 3.5). Built on the decimal core, lib/any/decimal.snd.
+//
+// Every amount here is an integer of MINOR units of one currency: 12.34 EUR is 1234, 500 JPY is
+// 500, 1.234 KWD is 1234. In the language the currency and its exponent are in the type
+// (`money<EUR>`) and the compiler refuses to mix them; at this level the caller passes
+// `money_minor(m)` and takes the result back with `money_from_minor(...)` into a typed binding,
+// so the currency never travels as a runtime value that could disagree with the type.
+//
+// Public API:
+//   money_allocate(total, ratios, out) -> err    split `total` by `ratios` into `out`; the shares
+//                                               always add up to `total` exactly
+//   money_mul_ratio(amount, num, den, mode)       amount * num / den, rounded once
+//   money_tax(net, rate_num, rate_den, mode)      the tax on a net amount
+//   money_gross_from_net(net, rate_num, rate_den, mode)
+//   money_net_from_gross(gross, rate_num, rate_den, mode)
+//   money_convert(amount, from_exp, to_exp, rate_units, rate_scale, mode)
+//
+// A rate is a rational rate_num / rate_den (21 / 100 for 21 %), never a float. An exchange rate
+// is a decimal rate_units at rate_scale (1.0832 is 10832 at scale 4), exactly as a bank quotes it.
+
+include "decimal.snd"
+
+// The remainder of mag * r / s once the quotient q is known. The true remainder lies in [0, s),
+// so the low 64 bits of the two products, subtracted with wrap-around, are it exactly: the
+// high words cancel.
+wrapping fn money_share_rem(mag: i64, r: i64, s: i64, q: i64) -> i64 {
+    mullo_u64(mag, r) - mullo_u64(q, s)
+}
+
+// Splits `total` minor units among the shares weighted by `ratios`, into `out` (which must hold
+// at least as many entries). Largest-remainder method: every share first gets its exact
+// proportional part rounded toward zero, then the units left over (fewer than the number of
+// shares) go one each to the largest remainders, the lowest index first on a tie. So:
+// - the shares add up to `total` exactly: no unit is lost and none is created;
+// - each share is its exact part rounded down or up by at most one unit;
+// - the same inputs give the same split on every machine.
+// A negative total is split as the mirror of the positive one. Returns DEC_OK, or DEC_BAD_INPUT
+// (no ratios, a negative ratio, `out` too short), DEC_DIV_ZERO (all ratios zero) or DEC_OVERFLOW
+// (the ratios' sum, or a total of -2^63, which has no mirror).
+pub fn money_allocate(total: i64, ratios: i64[], out: i64[]) -> i64 {
+    let n = ratios.len
+    if n == 0 || out.len < n { return DEC_BAD_INPUT }
+    let mut sum = 0
+    let mut i = 0
+    for i < n {
+        if ratios[i] < 0 { return DEC_BAD_INPUT }
+        let s = dec_add(sum, ratios[i])
+        if s.err != DEC_OK { return DEC_OVERFLOW }
+        sum = s.value
+        i = i + 1
+    }
+    if sum == 0 { return DEC_DIV_ZERO }
+    if total == DEC_I64_MIN { return DEC_OVERFLOW }
+    let mag = if total < 0 { 0 - total } else { total }
+    let mut given = 0
+    i = 0
+    for i < n && i < out.len {
+        let q = dec_muldiv_round(mag, ratios[i], sum, RoundDown)
+        out[i] = q.value
+        given = given + q.value
+        i = i + 1
+    }
+    let mut left = mag - given
+    for left > 0 {
+        let mut best = 0
+        let mut best_rem = -1
+        let mut j = 0
+        for j < n && j < out.len {
+            let q = dec_muldiv_round(mag, ratios[j], sum, RoundDown)
+            // A share still at its floor has not received a leftover unit yet.
+            if out[j] == q.value {
+                let rem = money_share_rem(mag, ratios[j], sum, q.value)
+                if rem > best_rem {
+                    best = j
+                    best_rem = rem
+                }
+            }
+            j = j + 1
+        }
+        if best >= 0 && best < out.len { out[best] = out[best] + 1 }
+        left = left - 1
+    }
+    if total < 0 {
+        i = 0
+        for i < n && i < out.len {
+            out[i] = 0 - out[i]
+            i = i + 1
+        }
+    }
+    DEC_OK
+}
+
+// amount * num / den, rounded once with `mode`. The denominator must be positive.
+// (These functions make every call unconditionally and choose the result as scalars: a struct
+// value is never reassigned inside a branch.)
+pub fn money_mul_ratio(amount: i64, num: i64, den: i64, mode: Rounding) -> DecResult {
+    let d = if den > 0 { den } else { 1 }
+    let q = dec_muldiv_round(amount, num, d, mode)
+    let value = if den > 0 { q.value } else { 0 }
+    let err = if den > 0 { q.err } else { DEC_BAD_INPUT }
+    DecResult { value: value, err: err }
+}
+
+// The tax on `net` at rate_num / rate_den (21 / 100 for 21 %), rounded with `mode`.
+pub fn money_tax(net: i64, rate_num: i64, rate_den: i64, mode: Rounding) -> DecResult {
+    money_mul_ratio(net, rate_num, rate_den, mode)
+}
+
+// net plus its tax. The tax is rounded first and then added, so gross - net is exactly the tax a
+// document shows.
+pub fn money_gross_from_net(net: i64, rate_num: i64, rate_den: i64, mode: Rounding) -> DecResult {
+    let t = money_tax(net, rate_num, rate_den, mode)
+    let g = dec_add(net, t.value)
+    let value = if t.err == DEC_OK { g.value } else { 0 }
+    let err = if t.err == DEC_OK { g.err } else { t.err }
+    DecResult { value: value, err: err }
+}
+
+// The net amount inside `gross`: gross * den / (den + num), rounded with `mode`. The tax is then
+// gross minus this net, so net + tax == gross holds exactly whatever the rounding did.
+pub fn money_net_from_gross(gross: i64, rate_num: i64, rate_den: i64, mode: Rounding) -> DecResult {
+    let d = dec_add(rate_den, rate_num)
+    let ok = rate_den > 0 && d.err == DEC_OK && d.value > 0
+    let dd = if ok { d.value } else { 1 }
+    let q = dec_muldiv_round(gross, rate_den, dd, mode)
+    let value = if ok { q.value } else { 0 }
+    let mut err = q.err
+    if !ok {
+        err = DEC_BAD_INPUT
+        if rate_den > 0 && d.err != DEC_OK { err = d.err }
+    }
+    DecResult { value: value, err: err }
+}
+
+// `amount` minor units of a currency with `from_exp` minor digits, converted at the exchange rate
+// rate_units * 10^-rate_scale into a currency with `to_exp` minor digits, rounded once with
+// `mode`. Exponents and the rate's scale must keep every power of ten within the decimal core
+// (DEC_BAD_SCALE otherwise); the rate must be positive (DEC_BAD_INPUT otherwise).
+pub fn money_convert(amount: i64, from_exp: i64, to_exp: i64, rate_units: i64, rate_scale: i64, mode: Rounding) -> DecResult {
+    let scales_ok = from_exp >= 0 && to_exp >= 0 && to_exp <= DEC_MAX_SCALE && rate_scale >= 0 && from_exp + rate_scale <= DEC_MAX_SCALE
+    let to_k = if scales_ok { to_exp } else { 0 }
+    let den_k = if scales_ok { from_exp + rate_scale } else { 0 }
+    let num = dec_mul(rate_units, dec_pow10(to_k))
+    let q = dec_muldiv_round(amount, num.value, dec_pow10(den_k), mode)
+    let mut err = q.err
+    if num.err != DEC_OK { err = num.err }
+    if rate_units <= 0 { err = DEC_BAD_INPUT }
+    if !scales_ok { err = DEC_BAD_SCALE }
+    let value = if err == DEC_OK { q.value } else { 0 }
+    DecResult { value: value, err: err }
+}

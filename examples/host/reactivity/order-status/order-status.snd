@@ -1,0 +1,31 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+// Reactivity (RFC-0019) on a struct: `on change` compares with the struct's own `equals`, so a
+// field that does not count (seen_at) does not notify.
+
+struct Order { id: i64, status: i64, seen_at: i64 }
+
+impl Order {
+    fn equals(self, other: Order) -> bool {
+        self.id == other.id && self.status == other.status
+    }
+}
+
+let mut order = Order { id: 1, status: 0, seen_at: 0 }
+
+on change order(old, new) {
+    print("status ")
+    print_int(old.status)
+    print(" -> ")
+    print_int(new.status)
+    print("\n")
+}
+
+fn main() -> i64 {
+    order.seen_at = 99    // equals says nothing changed: no notification
+    order.status = 2      // notifies: status 0 -> 2
+    order.status = 2      // the same status: no notification
+    order.seen_at = 100
+    order.status = 5      // notifies: status 2 -> 5
+    0
+}

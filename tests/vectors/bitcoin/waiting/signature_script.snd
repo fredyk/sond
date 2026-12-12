@@ -1,0 +1,23 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Waiting for script: the script interpreter over script_tests.json (needs secp256k1). Included by lib/any/ledger_signature_vectors_test.snd only with
+// --feature=waiting_for_script, so these tests compile once the primitive exists in lib/.
+// Kept out of the host file because the compiler counts every `test` block of the spliced
+// source, gated or not, while a gated-out include is never spliced.
+
+test "signature vectors: VerifyScript gives the expected result for all 1237 script_tests.json cases (needs secp256k1)" {
+    let t = table_open(SCRIPT_VECTORS)
+    let mut ok = 0
+    for table_next(t) == 1 {
+        table_int(t)
+        let witness = table_text(t)
+        let amount = table_int(t)
+        let sig_asm = table_hex(t)
+        let pub_asm = table_hex(t)
+        let flags = table_hex(t)
+        let expected = table_hex(t)
+        if script_verify_asm(witness, amount, sig_asm, pub_asm, flags, expected) == 1 { ok = ok + 1 }
+    }
+    assert_eq(ok, 1237)
+}

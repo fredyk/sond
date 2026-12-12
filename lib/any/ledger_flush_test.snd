@@ -1,0 +1,222 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Tests for lib/any/ledger_flush.snd: a coin store that writes through a write-ahead log, on a
+// simulated disk that can lose power after any write. Run with:
+//   sond test lib/any/ledger_flush_test.snd
+//
+// In the spirit of Bitcoin Core v32.1 (MIT, Copyright (c) The Bitcoin Core developers; see
+// tests/vectors/bitcoin/LICENSE): test/functional/feature_dbcrash.py (crash while the chainstate
+// is written, restart, and the coin set must match a node that never crashed),
+// src/txdb.cpp (CCoinsViewDB::BatchWrite: DB_HEAD_BLOCKS marks a flush in progress, DB_BEST_BLOCK
+// only comes back in the last batch) and src/test/validation_flush_tests.cpp. The code is Sond's
+// own.
+//
+// The property: whatever write the power is cut after, the store reopens holding either the
+// whole old state or the whole new state, never a mix. A mix is how money is created or lost by
+// a crash: a coin written as spent while its replacement is not yet written (money lost), or the
+// replacement written while the old coin is still unspent (money created, spendable twice).
+//
+// The last test is the negative control: the same flush written straight to the coin area, with
+// no log, does leave a torn state at some cut. It proves the fault injection can see the bug the
+// log is there to prevent.
+
+include "ledger_flush.snd"
+include "x86_64/linux/testing.snd"
+
+// State A: coins 1..8 holding 100 each (800 in total), flushed.
+fn state_a(d: *Disk) -> *Store {
+    let s = store_open(d)
+    for k in 1..9 {
+        store_put(s, k, 100)
+    }
+    assert_eq(store_flush(s), 1)
+    s
+}
+
+// State B from A: coins 1..4 are spent into coins 9..12, two of them at different values, still
+// 800 in total. Not flushed yet.
+fn to_state_b(s: Store) {
+    store_spend(s, 1)
+    store_spend(s, 2)
+    store_spend(s, 3)
+    store_spend(s, 4)
+    store_put(s, 9, 150)
+    store_put(s, 10, 50)
+    store_put(s, 11, 100)
+    store_put(s, 12, 100)
+}
+
+fn is_state_a(s: Store) -> i64 {
+    if store_count(s) != 8 { return 0 }
+    for k in 1..9 {
+        if store_get(s, k) != 100 { return 0 }
+    }
+    1
+}
+
+fn is_state_b(s: Store) -> i64 {
+    if store_count(s) != 8 { return 0 }
+    for k in 1..5 {
+        if store_get(s, k) != 0 - 1 { return 0 }
+    }
+    for k in 5..9 {
+        if store_get(s, k) != 100 { return 0 }
+    }
+    if store_get(s, 9) != 150 { return 0 }
+    if store_get(s, 10) != 50 { return 0 }
+    if store_get(s, 11) != 100 { return 0 }
+    if store_get(s, 12) != 100 { return 0 }
+    1
+}
+
+test "flush: a store reopens with exactly what was flushed" {
+    let d = disk_new(4096)
+    let s = state_a(d)
+    let r = store_open(d)
+    assert_eq(is_state_a(r), 1)
+    assert_eq(store_sum(r), 800)
+    to_state_b(s)
+    assert_eq(store_flush(s), 1)
+    let r2 = store_open(d)
+    assert_eq(is_state_b(r2), 1)
+    assert_eq(store_sum(r2), 800)
+}
+
+test "flush: what was not flushed is not on disk" {
+    let d = disk_new(4096)
+    let s = state_a(d)
+    to_state_b(s)
+    assert_eq(is_state_b(s), 1)
+    let r = store_open(d)
+    assert_eq(is_state_a(r), 1)
+}
+
+test "flush: power cut after every single write: always all of A or all of B, never a mix" {
+    // How many writes a full flush of A -> B takes.
+    let probe = disk_new(4096)
+    let p = state_a(probe)
+    to_state_b(p)
+    let before = disk_writes(probe)
+    assert_eq(store_flush(p), 1)
+    let total = disk_writes(probe) - before
+    assert(total > 0)
+
+    let mut saw_a = 0
+    let mut saw_b = 0
+    for cut in 0..total + 1 {
+        let d = disk_new(4096)
+        let s = state_a(d)
+        to_state_b(s)
+        disk_fail_after(d, cut)
+        store_flush(s)
+        // Power is back: whatever reached the disk is all there is.
+        disk_power_on(d)
+        let r = store_open(d)
+        let a = is_state_a(r)
+        let b = is_state_b(r)
+        if a + b != 1 {
+            print_int(cut)
+            print(" <- writes before the cut: torn state\n")
+        }
+        assert_eq(a + b, 1)
+        assert_eq(store_sum(r), 800)
+        saw_a = saw_a + a
+        saw_b = saw_b + b
+        // Recovery is itself crash-safe: reopening again finds the same state.
+        let again = store_open(d)
+        assert_eq(is_state_a(again), a)
+        assert_eq(is_state_b(again), b)
+    }
+    // Early cuts keep A, late cuts give B: both outcomes were reached.
+    assert(saw_a > 0)
+    assert(saw_b > 0)
+}
+
+test "flush: a cut during recovery is recovered from too" {
+    let probe = disk_new(4096)
+    let p = state_a(probe)
+    to_state_b(p)
+    let before = disk_writes(probe)
+    store_flush(p)
+    let total = disk_writes(probe) - before
+    for cut in 0..total + 1 {
+        let d = disk_new(4096)
+        let s = state_a(d)
+        to_state_b(s)
+        disk_fail_after(d, cut)
+        store_flush(s)
+        disk_power_on(d)
+        // Recovery replays the log; cut its own writes after none, one, two...
+        let measure = disk_clone(d)
+        let w0 = disk_writes(measure)
+        let first = store_open(measure)
+        let replay = disk_writes(measure) - w0
+        let mut k = 0
+        for k < replay {
+            let d2 = disk_clone(d)
+            disk_fail_after(d2, k)
+            store_open(d2)
+            disk_power_on(d2)
+            let r = store_open(d2)
+            assert_eq(is_state_a(r) + is_state_b(r), 1)
+            assert_eq(is_state_a(r), is_state_a(first))
+            k = k + 1
+        }
+    }
+}
+
+test "flush: a log record damaged on disk is never applied" {
+    // Power is cut right after the commit marker, before any coin is rewritten; then one bit of
+    // the log is flipped, byte by byte. A damaged log must read as "no committed flush": all of A.
+    let probe = disk_new(4096)
+    let p = state_a(probe)
+    to_state_b(p)
+    store_flush_log_only(p)
+    let bytes = disk_log_bytes(probe)
+    assert(bytes > 0)
+    let mut flips = 0
+    for at in 0..bytes {
+        let d = disk_new(4096)
+        let s = state_a(d)
+        to_state_b(s)
+        store_flush_log_only(s)
+        if disk_flip_log_bit(d, at) == 1 {
+            let r = store_open(d)
+            assert_eq(is_state_a(r), 1)
+            assert_eq(store_sum(r), 800)
+            flips = flips + 1
+        }
+    }
+    assert_eq(flips, bytes)
+    // Undamaged, the same log is replayed: all of B.
+    let d = disk_new(4096)
+    let s = state_a(d)
+    to_state_b(s)
+    store_flush_log_only(s)
+    assert_eq(is_state_b(store_open(d)), 1)
+}
+
+test "flush: negative control: writing coins in place with no log does tear at some cut" {
+    let probe = disk_new(4096)
+    let p = state_a(probe)
+    to_state_b(p)
+    let before = disk_writes(probe)
+    store_flush_in_place(p)
+    let total = disk_writes(probe) - before
+    let mut torn = 0
+    let mut wrong_sum = 0
+    for cut in 0..total + 1 {
+        let d = disk_new(4096)
+        let s = state_a(d)
+        to_state_b(s)
+        disk_fail_after(d, cut)
+        store_flush_in_place(s)
+        disk_power_on(d)
+        let r = store_open(d)
+        if is_state_a(r) + is_state_b(r) == 0 { torn = torn + 1 }
+        if store_sum(r) != 800 { wrong_sum = wrong_sum + 1 }
+    }
+    assert(torn > 0)
+    assert(wrong_sum > 0)
+}

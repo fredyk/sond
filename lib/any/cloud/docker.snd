@@ -1,0 +1,437 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// lib/any/cloud/docker.snd: a client for the Docker Engine API (v1.46 paths, no version prefix),
+// over the daemon's unix socket (/var/run/docker.sock) or an IPv4 TCP host.
+//
+// Every call makes one HTTP/1.1 request on a new connection (Connection: close) and returns a
+// *DockerResult:
+//   status   the HTTP status, or 0 when no response came
+//   err      0, or why the call failed (see below)
+//   body     the raw response body (a stream for logs, exec and pull)
+//   message  Docker's own "message" from an error body, or the error line of a pull stream
+// A call is ok (docker_ok = 1) when err is 0 and the status is 2xx. err is:
+//   -errno            the transport failed (-2 ENOENT: no socket; -111 ECONNREFUSED; ...)
+//   -1000 + h1 code   the HTTP response was malformed (see lib/any/cloud/http1-client.snd)
+//   DOCKER_ERR_STREAM an error line arrived in a 200 stream (a pull that failed)
+//   DOCKER_ERR_DEMUX  a multiplexed log or exec stream is cut short or has an unknown kind
+//
+// Bodies are read with lib/any/json.snd. Container specs are built with docker_spec_* and encoded
+// with docker_spec_body. Names and ids are not URL-encoded: they must be plain (letters, digits,
+// and the usual - _ . / : characters of image names and container names).
+//
+// API:
+//   docker_connect_unix(path) / docker_connect_unix_bytes(path) / docker_connect_tcp(ip, port)
+//   docker_connect_default()
+//   docker_ping, docker_version, docker_info, docker_ok, docker_json_string, docker_json_int
+//   docker_images, docker_image_pull, docker_image_remove
+//   docker_spec_new, docker_spec_cmd/env/publish/bind/memory/nano_cpus/pids, docker_spec_body
+//   docker_container_create, _start, _stop, _kill, _remove, _inspect, _wait; docker_containers
+//   docker_logs (demultiplexed, DockerLogs), docker_demux
+//   docker_exec (DockerExec: stdout, stderr, exit_code)
+
+include "any/cloud/http1-client.snd"
+include "any/json.snd"
+include "x86_64/linux/bytes.snd"
+include "x86_64/linux/unix-socket.snd"
+
+let DOCKER_ERR_STREAM = 0 - 1100
+let DOCKER_ERR_DEMUX = 0 - 1200
+let DOCKER_PROTOCOL_BASE = 0 - 1000
+
+struct DockerClient { kind: i64, path: string, ip: i64, port: i64, raw: *Bytes }
+
+struct DockerResult { status: i64, err: i64, body: *Bytes, message: *Bytes }
+
+struct DockerLogs { result: *DockerResult, stdout: *Bytes, stderr: *Bytes }
+
+struct DockerExec { result: *DockerResult, stdout: *Bytes, stderr: *Bytes, exit_code: i64 }
+
+struct DockerSpec { image: string, cmd: *JNode, env: *JNode, exposed: *JNode, bindings: *JNode, binds: *JNode, memory: i64, nano_cpus: i64, pids: i64 }
+
+// ── connecting and results ──────────────────────────────────────────────────────
+
+pub fn docker_connect_unix(path: string) -> *DockerClient {
+    let c: *DockerClient = heap_alloc(40) as *DockerClient
+    c.kind = 0
+    c.path = path
+    c.ip = 0
+    c.port = 0
+    c.raw = bytes_new()
+    c
+}
+
+// A unix socket whose path is held in a *Bytes (kind 2), for paths built at run time, such as the
+// Podman socket found in the environment.
+pub fn docker_connect_unix_bytes(path: *Bytes) -> *DockerClient {
+    let c: *DockerClient = heap_alloc(40) as *DockerClient
+    c.kind = 2
+    c.path = "/"
+    c.ip = 0
+    c.port = 0
+    c.raw = path
+    c
+}
+
+pub fn docker_connect_tcp(ip: i64, port: i64) -> *DockerClient {
+    let c: *DockerClient = heap_alloc(40) as *DockerClient
+    c.kind = 1
+    c.path = "/"
+    c.ip = ip
+    c.port = port
+    c.raw = bytes_new()
+    c
+}
+
+pub fn docker_connect_default() -> *DockerClient {
+    docker_connect_unix("/var/run/docker.sock")
+}
+
+fn docker_result(status: i64, err: i64, body: *Bytes, message: *Bytes) -> *DockerResult {
+    let r: *DockerResult = heap_alloc(32) as *DockerResult
+    r.status = status
+    r.err = err
+    r.body = body
+    r.message = message
+    r
+}
+
+// 1 when the call worked: no error and a 2xx status.
+pub fn docker_ok(r: DockerResult) -> i64 {
+    if r.err == 0 && r.status >= 200 && r.status < 300 { 1 } else { 0 }
+}
+
+// ── JSON reads ──────────────────────────────────────────────────────────────────
+
+// The top-level string field `key` of a JSON object body, or an empty buffer.
+pub fn docker_json_string(body: Bytes, key: string) -> *Bytes {
+    let out = bytes_new()
+    let root = json_parse(bytes_data(body), bytes_len(body))
+    if json_type(root) != JSON_OBJ { return out }
+    let v = json_get(root, key)
+    if json_type(v) != JSON_STR { return out }
+    let s = json_str(v)
+    for i in 0..s.len {
+        bytes_push(out, s[i])
+    }
+    out
+}
+
+// The top-level integer field `key` of a JSON object body, or `dflt`.
+pub fn docker_json_int(body: Bytes, key: string, dflt: i64) -> i64 {
+    let root = json_parse(bytes_data(body), bytes_len(body))
+    if json_type(root) != JSON_OBJ { return dflt }
+    let v = json_get(root, key)
+    if json_type(v) != JSON_INT { return dflt }
+    json_int(v)
+}
+
+// ── transport ───────────────────────────────────────────────────────────────────
+
+fn docker_open(c: DockerClient) -> fd {
+    if c.kind == 1 { return tcp_connect_ipv4(c.ip, c.port) }
+    if c.kind == 2 { return unix_connect_u8(bytes_data(c.raw), bytes_len(c.raw)) }
+    unix_connect(c.path)
+}
+
+// One request, one connection: sends it, reads the response to the end of the stream, decodes it.
+fn docker_send(c: DockerClient, method: string, target: Bytes, body: Bytes, with_body: bool) -> *DockerResult {
+    let f = docker_open(c)
+    if !fd_is_valid(f) {
+        return docker_result(0, int_from_fd(f), bytes_new(), bytes_new())
+    }
+    let req = h1_build_request(method, target, body, with_body)
+    let sent = unix_send_all(f, bytes_data(req), bytes_len(req))
+    if sent < 0 {
+        unix_close(f)
+        return docker_result(0, sent, bytes_new(), bytes_new())
+    }
+    let raw = bytes_new()
+    let buf: u8[4096]
+    let mut got = unix_recv(f, buf, 4096)
+    for got > 0 {
+        for i in 0..4096 {
+            if i < got { bytes_push(raw, buf[i]) }
+        }
+        got = unix_recv(f, buf, 4096)
+    }
+    unix_close(f)
+    if got < 0 { return docker_result(0, got, bytes_new(), bytes_new()) }
+    let parsed = h1_response_new()
+    h1_parse_response(raw, parsed)
+    if parsed.err < 0 {
+        return docker_result(0, DOCKER_PROTOCOL_BASE + parsed.err, bytes_new(), bytes_new())
+    }
+    let msg = if parsed.status >= 400 { docker_json_string(parsed.body, "message") } else { bytes_new() }
+    docker_result(parsed.status, 0, parsed.body, msg)
+}
+
+// The target "prefix" + id + "suffix", as a request target.
+fn docker_target(prefix: string, id: Bytes, suffix: string) -> *Bytes {
+    let t = bytes_from_str(prefix)
+    bytes_append(t, id)
+    bytes_append_str(t, suffix)
+    t
+}
+
+// ── daemon and images ───────────────────────────────────────────────────────────
+
+pub fn docker_ping(c: DockerClient) -> *DockerResult {
+    docker_send(c, "GET", bytes_from_str("/_ping"), bytes_new(), false)
+}
+
+pub fn docker_version(c: DockerClient) -> *DockerResult {
+    docker_send(c, "GET", bytes_from_str("/version"), bytes_new(), false)
+}
+
+// The daemon's system-wide information (GET /info): NCPU, MemTotal, Containers, OSType, ...
+pub fn docker_info(c: DockerClient) -> *DockerResult {
+    docker_send(c, "GET", bytes_from_str("/info"), bytes_new(), false)
+}
+
+pub fn docker_images(c: DockerClient) -> *DockerResult {
+    docker_send(c, "GET", bytes_from_str("/images/json"), bytes_new(), false)
+}
+
+// Pulls image:tag. The daemon answers 200 and streams progress; a failed pull is an error line in
+// that stream, which becomes DOCKER_ERR_STREAM with the daemon's message.
+pub fn docker_image_pull(c: DockerClient, image: string, tag: string) -> *DockerResult {
+    let target = bytes_from_str("/images/create?fromImage=")
+    bytes_append_str(target, image)
+    bytes_append_str(target, "&tag=")
+    bytes_append_str(target, tag)
+    let r = docker_send(c, "POST", target, bytes_new(), true)
+    if r.err != 0 || r.status < 200 || r.status >= 300 { return r }
+    // The "error" of the first line of a stream that has one, or an empty buffer.
+    let docker_stream_error = fn(body: *Bytes) -> *Bytes {
+        let n = bytes_len(body)
+        let mut from = 0
+        for from < n {
+            let nl = bytes_index_of_from(body, 10, from)
+            let stop = if nl < 0 { n } else { nl }
+            if stop > from {
+                let e = docker_json_string(bytes_slice(body, from, stop), "error")
+                if bytes_len(e) > 0 { return e }
+            }
+            from = stop + 1
+        }
+        bytes_new()
+    }
+    let e = docker_stream_error(r.body)
+    if bytes_len(e) > 0 { return docker_result(r.status, DOCKER_ERR_STREAM, r.body, e) }
+    r
+}
+
+pub fn docker_image_remove(c: DockerClient, name: string) -> *DockerResult {
+    let target = bytes_from_str("/images/")
+    bytes_append_str(target, name)
+    docker_send(c, "DELETE", target, bytes_new(), false)
+}
+
+// ── container specs ─────────────────────────────────────────────────────────────
+
+pub fn docker_spec_new(image: string) -> *DockerSpec {
+    let s: *DockerSpec = heap_alloc(72) as *DockerSpec
+    s.image = image
+    s.cmd = json_new_arr()
+    s.env = json_new_arr()
+    s.exposed = json_new_obj()
+    s.bindings = json_new_obj()
+    s.binds = json_new_arr()
+    s.memory = 0
+    s.nano_cpus = 0
+    s.pids = 0
+    s
+}
+
+pub fn docker_spec_cmd(s: DockerSpec, arg: string) {
+    json_arr_push(s.cmd, json_new_str(arg))
+}
+
+pub fn docker_spec_env(s: DockerSpec, kv: string) {
+    json_arr_push(s.env, json_new_str(kv))
+}
+
+// Publishes container port `cport` (tcp) on host port `hport`.
+pub fn docker_spec_publish(s: DockerSpec, cport: i64, hport: i64) {
+    let k = bytes_new()
+    bytes_append_int(k, cport)
+    bytes_append_str(k, "/tcp")
+    let key = bytes_data(k)
+    json_obj_put_bytes(s.exposed, key, json_new_obj())
+    let hb = bytes_new()
+    bytes_append_int(hb, hport)
+    let binding = json_new_obj()
+    json_obj_put(binding, "HostPort", json_new_bytes(bytes_data(hb)))
+    let list = json_new_arr()
+    json_arr_push(list, binding)
+    json_obj_put_bytes(s.bindings, key, list)
+}
+
+// A bind mount, "host:container" (or "host:container:ro").
+pub fn docker_spec_bind(s: DockerSpec, bind: string) {
+    json_arr_push(s.binds, json_new_str(bind))
+}
+
+pub fn docker_spec_memory(s: *DockerSpec, bytes: i64) {
+    s.memory = bytes
+}
+
+// CPU as nano-CPUs: 1e9 is one core.
+pub fn docker_spec_nano_cpus(s: *DockerSpec, nano: i64) {
+    s.nano_cpus = nano
+}
+
+pub fn docker_spec_pids(s: *DockerSpec, limit: i64) {
+    s.pids = limit
+}
+
+// The create body for `s`, in the Engine's field names. Empty lists and zero limits are sent as
+// they are: Docker reads 0 as no limit.
+pub fn docker_spec_body(s: DockerSpec) -> *Bytes {
+    let root = json_new_obj()
+    json_obj_put(root, "Image", json_new_str(s.image))
+    json_obj_put(root, "Cmd", s.cmd)
+    json_obj_put(root, "Env", s.env)
+    json_obj_put(root, "ExposedPorts", s.exposed)
+    let hc = json_new_obj()
+    json_obj_put(hc, "Binds", s.binds)
+    json_obj_put(hc, "PortBindings", s.bindings)
+    json_obj_put(hc, "Memory", json_new_int(s.memory))
+    json_obj_put(hc, "NanoCpus", json_new_int(s.nano_cpus))
+    json_obj_put(hc, "PidsLimit", json_new_int(s.pids))
+    json_obj_put(root, "HostConfig", hc)
+    json_encode(root)
+}
+
+// ── containers ──────────────────────────────────────────────────────────────────
+
+pub fn docker_container_create(c: DockerClient, s: DockerSpec, name: string) -> *DockerResult {
+    let target = bytes_from_str("/containers/create?name=")
+    bytes_append_str(target, name)
+    docker_send(c, "POST", target, docker_spec_body(s), true)
+}
+
+pub fn docker_container_start(c: DockerClient, id: Bytes) -> *DockerResult {
+    docker_send(c, "POST", docker_target("/containers/", id, "/start"), bytes_new(), true)
+}
+
+// Stops with SIGTERM, then SIGKILL after `timeout_s` seconds.
+pub fn docker_container_stop(c: DockerClient, id: Bytes, timeout_s: i64) -> *DockerResult {
+    let target = docker_target("/containers/", id, "/stop?t=")
+    bytes_append_int(target, timeout_s)
+    docker_send(c, "POST", target, bytes_new(), true)
+}
+
+// Sends `signal` (a name such as "SIGTERM" or a number) to the container.
+pub fn docker_container_kill(c: DockerClient, id: Bytes, signal: string) -> *DockerResult {
+    let target = docker_target("/containers/", id, "/kill?signal=")
+    bytes_append_str(target, signal)
+    docker_send(c, "POST", target, bytes_new(), true)
+}
+
+pub fn docker_container_remove(c: DockerClient, id: Bytes, force: i64) -> *DockerResult {
+    let target = docker_target("/containers/", id, "?force=")
+    bytes_append_int(target, force)
+    docker_send(c, "DELETE", target, bytes_new(), false)
+}
+
+// The containers, running or not when all is 1.
+pub fn docker_containers(c: DockerClient, all: i64) -> *DockerResult {
+    let target = bytes_from_str("/containers/json?all=")
+    bytes_append_int(target, all)
+    docker_send(c, "GET", target, bytes_new(), false)
+}
+
+pub fn docker_container_inspect(c: DockerClient, id: Bytes) -> *DockerResult {
+    docker_send(c, "GET", docker_target("/containers/", id, "/json"), bytes_new(), false)
+}
+
+// Blocks until the container stops. The body's StatusCode is the exit status.
+pub fn docker_container_wait(c: DockerClient, id: Bytes) -> *DockerResult {
+    docker_send(c, "POST", docker_target("/containers/", id, "/wait"), bytes_new(), true)
+}
+
+// The stdout and stderr of a container. A container with a TTY has no frames: all of it is stdout.
+pub fn docker_logs(c: DockerClient, id: Bytes, tty: i64) -> *DockerLogs {
+    let r = docker_send(c, "GET", docker_target("/containers/", id, "/logs?stdout=1&stderr=1"), bytes_new(), false)
+    let out = bytes_new()
+    let errb = bytes_new()
+    let mut res = r
+    if docker_ok(r) == 1 {
+        if tty == 1 {
+            bytes_append(out, r.body)
+        } else {
+            let d = docker_demux(r.body, out, errb)
+            if d < 0 { res = docker_result(r.status, DOCKER_ERR_DEMUX, r.body, bytes_new()) }
+        }
+    }
+    let g: *DockerLogs = heap_alloc(24) as *DockerLogs
+    g.result = res
+    g.stdout = out
+    g.stderr = errb
+    g
+}
+
+// Splits a multiplexed stream (8-byte frame header: kind, three zero bytes, big-endian size) into
+// out (kind 1, stdout) and errb (kind 2, stderr). Returns 0, DOCKER_ERR_DEMUX when a frame runs
+// past the end, or -2 for a kind that is neither.
+pub fn docker_demux(raw: Bytes, out: *Bytes, errb: *Bytes) -> i64 {
+    let n = bytes_len(raw)
+    let mut p = 0
+    for p < n {
+        if p + 8 > n { return DOCKER_ERR_DEMUX }
+        let kind = bytes_get(raw, p)
+        let size = (bytes_get(raw, p + 4) << 24) | (bytes_get(raw, p + 5) << 16) | (bytes_get(raw, p + 6) << 8) | bytes_get(raw, p + 7)
+        if p + 8 + size > n { return DOCKER_ERR_DEMUX }
+        if kind == 1 {
+            bytes_append(out, bytes_slice(raw, p + 8, p + 8 + size))
+        } else if kind == 2 {
+            bytes_append(errb, bytes_slice(raw, p + 8, p + 8 + size))
+        } else {
+            return 0 - 2
+        }
+        p = p + 8 + size
+    }
+    0
+}
+
+// ── exec ────────────────────────────────────────────────────────────────────────
+
+// Runs the argv of `cmd` (its cmd list) in a running container: creates the exec, starts it and
+// reads its stdout, stderr and exit code.
+pub fn docker_exec(c: DockerClient, id: Bytes, cmd: DockerSpec) -> *DockerExec {
+    let create = json_new_obj()
+    json_obj_put(create, "AttachStdout", json_new_bool(1))
+    json_obj_put(create, "AttachStderr", json_new_bool(1))
+    json_obj_put(create, "Cmd", cmd.cmd)
+    let made = docker_send(c, "POST", docker_target("/containers/", id, "/exec"), json_encode(create), true)
+    let out = bytes_new()
+    let errb = bytes_new()
+    let e: *DockerExec = heap_alloc(32) as *DockerExec
+    e.stdout = out
+    e.stderr = errb
+    e.exit_code = 0 - 1
+    if docker_ok(made) == 0 {
+        e.result = made
+        return e
+    }
+    let eid = docker_json_string(made.body, "Id")
+    let start = json_new_obj()
+    json_obj_put(start, "Detach", json_new_bool(0))
+    json_obj_put(start, "Tty", json_new_bool(0))
+    let ran = docker_send(c, "POST", docker_target("/exec/", eid, "/start"), json_encode(start), true)
+    if docker_ok(ran) == 0 {
+        e.result = ran
+        return e
+    }
+    let d = docker_demux(ran.body, out, errb)
+    if d < 0 {
+        e.result = docker_result(ran.status, DOCKER_ERR_DEMUX, ran.body, bytes_new())
+        return e
+    }
+    let info = docker_send(c, "GET", docker_target("/exec/", eid, "/json"), bytes_new(), false)
+    e.result = if docker_ok(info) == 1 { ran } else { info }
+    e.exit_code = docker_json_int(info.body, "ExitCode", 0 - 1)
+    e
+}

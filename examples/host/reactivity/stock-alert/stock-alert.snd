@@ -1,0 +1,24 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+// Reactivity (RFC-0019): a block runs at the write to a watched variable, with no polling.
+
+let mut stock = 10
+
+on change stock(old, new) {
+    print_int(old)
+    print(" -> ")
+    print_int(new)
+    print("\n")
+    if new < 5 {
+        print("low stock\n")
+    }
+}
+
+fn main() -> i64 {
+    stock = stock - 7    // the block runs here: old 10, new 3
+    stock = stock        // the same value: on change says nothing
+    stock = 12           // the block runs again: old 3, new 12
+    print_int(stock)
+    print("\n")
+    0
+}

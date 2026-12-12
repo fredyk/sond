@@ -1,0 +1,165 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Tests for lib/any/ledger_table.snd, the reader of the vector tables that
+// tools/bitcoin-vectors.py generates under tests/vectors/bitcoin/gen/. Run with:
+//   sond test lib/any/ledger_table_test.snd
+//
+// Every data-driven ledger and hash test reads its vectors through this reader, so a reader that
+// skipped a record or misread a field would turn "all vectors pass" into "the vectors we read
+// pass". The last tests count every generated table against the count the generator wrote.
+
+include "ledger_table.snd"
+include "../../tests/vectors/bitcoin/gen/tx_vectors.snd"
+include "../../tests/vectors/bitcoin/gen/sighash_vectors.snd"
+include "../../tests/vectors/bitcoin/gen/siphash_vectors.snd"
+include "../../tests/vectors/bitcoin/gen/blockfilter_blocks.snd"
+include "../../tests/vectors/bitcoin/gen/crypto_hash_vectors.snd"
+include "../../tests/vectors/bitcoin/gen/script_vectors.snd"
+include "../../tests/vectors/bitcoin/gen/key_io_vectors.snd"
+include "../../tests/vectors/bitcoin/gen/base58_vectors.snd"
+include "../../tests/vectors/bitcoin/gen/bip341_vectors.snd"
+include "x86_64/linux/testing.snd"
+
+// The number of records the reader finds in a table.
+fn records(s: string) -> i64 {
+    let t = table_open(s)
+    let mut n = 0
+    for table_next(t) == 1 {
+        n = n + 1
+    }
+    n
+}
+
+test "table: integers, tags and hex fields come back in order, record by record" {
+    let t = table_open("7,-12,V,0aff;8,0,I,-")
+    assert_eq(table_next(t), 1)
+    assert_eq(table_int(t), 7)
+    assert_eq(table_int(t), 0 - 12)
+    assert_eq(table_tag(t), 'V')
+    let h = table_hex(t)
+    assert_eq(h.len, 2)
+    if 1 < h.len {
+        assert_eq(h[0], 10)
+        assert_eq(h[1], 255)
+    }
+    assert_eq(table_bad(t), 0)
+    assert_eq(table_next(t), 1)
+    assert_eq(table_int(t), 8)
+    assert_eq(table_int(t), 0)
+    assert_eq(table_tag(t), 'I')
+    // "-" is the empty field.
+    assert_eq(table_hex(t).len, 0)
+    assert_eq(table_next(t), 0)
+    assert_eq(table_bad(t), 0)
+}
+
+test "table: a record whose fields were not all read still ends where it ends" {
+    let t = table_open("1,2,3;4,5")
+    assert_eq(table_next(t), 1)
+    assert_eq(table_int(t), 1)
+    assert_eq(table_next(t), 1)
+    assert_eq(table_int(t), 4)
+    assert_eq(table_int(t), 5)
+    assert_eq(table_next(t), 0)
+}
+
+test "table: reading past the last field of a record is flagged, not read from the next" {
+    let t = table_open("1;2")
+    assert_eq(table_next(t), 1)
+    assert_eq(table_int(t), 1)
+    assert_eq(table_int(t), 0)
+    assert_eq(table_bad(t), 1)
+}
+
+test "table: a malformed number or hex digit is flagged" {
+    let a = table_open("12x")
+    assert_eq(table_next(a), 1)
+    table_int(a)
+    assert_eq(table_bad(a), 1)
+    let b = table_open("0g")
+    assert_eq(table_next(b), 1)
+    table_hex(b)
+    assert_eq(table_bad(b), 1)
+    let c = table_open("abc")
+    assert_eq(table_next(c), 1)
+    table_hex(c)
+    assert_eq(table_bad(c), 1)
+}
+
+test "table: a 64-bit hex field reads as an unsigned big-endian number" {
+    let t = table_open("0706050403020100,ffffffffffffffff,1e924b9d737700d7")
+    assert_eq(table_next(t), 1)
+    assert_eq(table_hex64(t), 506097522914230528)
+    assert_eq(table_hex64(t), 0 - 1)
+    assert_eq(table_hex64(t), 2202906307356721367)
+    assert_eq(table_bad(t), 0)
+}
+
+test "table: a hex field written <hex>x<count> is that hex repeated count times" {
+    let t = table_open("61x5,ab01x3,61x0")
+    assert_eq(table_next(t), 1)
+    let a = table_hex(t)
+    assert_eq(a.len, 5)
+    for i in 0..a.len { assert_eq(a[i], 0x61) }
+    let b = table_hex(t)
+    assert_eq(b.len, 6)
+    if 5 < b.len {
+        assert_eq(b[0], 0xab)
+        assert_eq(b[1], 1)
+        assert_eq(b[4], 0xab)
+        assert_eq(b[5], 1)
+    }
+    assert_eq(table_hex(t).len, 0)
+    assert_eq(table_bad(t), 0)
+    let c = table_open("61x")
+    assert_eq(table_next(c), 1)
+    table_hex(c)
+    assert_eq(table_bad(c), 1)
+}
+
+test "table: a field can be taken as its raw text" {
+    let t = table_open("5,ab:cd:-,7")
+    assert_eq(table_next(t), 1)
+    assert_eq(table_int(t), 5)
+    let w = table_text(t)
+    assert_eq(w.len, 7)
+    if 6 < w.len {
+        assert_eq(w[0], 'a')
+        assert_eq(w[2], ':')
+        assert_eq(w[6], '-')
+    }
+    assert_eq(table_int(t), 7)
+    assert_eq(table_bad(t), 0)
+}
+
+test "table: the empty table has no records" {
+    assert_eq(records(""), 0)
+}
+
+test "table: every generated table holds exactly the records its generator counted" {
+    assert_eq(records(TX_VECTORS), TX_VECTORS_COUNT)
+    assert_eq(records(SIGHASH_VECTORS), SIGHASH_VECTORS_COUNT)
+    assert_eq(records(SIPHASH_VECTORS), SIPHASH_VECTORS_COUNT)
+    assert_eq(records(BLOCK_VECTORS), BLOCK_VECTORS_COUNT)
+    assert_eq(records(SHA256_VECTORS), SHA256_VECTORS_COUNT)
+    assert_eq(records(SHA512_VECTORS), SHA512_VECTORS_COUNT)
+    assert_eq(records(HMAC_SHA256_VECTORS), HMAC_SHA256_VECTORS_COUNT)
+    assert_eq(records(HMAC_SHA512_VECTORS), HMAC_SHA512_VECTORS_COUNT)
+    assert_eq(records(RIPEMD160_VECTORS), RIPEMD160_VECTORS_COUNT)
+    assert_eq(records(SHA1_VECTORS), SHA1_VECTORS_COUNT)
+    assert_eq(records(SCRIPT_VECTORS), SCRIPT_VECTORS_COUNT)
+    assert_eq(records(KEY_IO_VALID), KEY_IO_VALID_COUNT)
+    assert_eq(records(KEY_IO_INVALID), KEY_IO_INVALID_COUNT)
+    assert_eq(records(BASE58_VECTORS), BASE58_VECTORS_COUNT)
+    assert_eq(records(BIP341_KEYPATH_VECTORS), BIP341_KEYPATH_VECTORS_COUNT)
+}
+
+test "table: the vector counts are the ones Bitcoin Core v32.1 ships" {
+    // 121 valid + 93 invalid transactions, 500 sighash cases, 146 SipHash cases, 10 blocks.
+    assert_eq(TX_VECTORS_COUNT, 214)
+    assert_eq(SIGHASH_VECTORS_COUNT, 500)
+    assert_eq(SIPHASH_VECTORS_COUNT, 146)
+    assert_eq(BLOCK_VECTORS_COUNT, 10)
+    assert_eq(SCRIPT_VECTORS_COUNT, 1237)
+}

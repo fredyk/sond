@@ -1,0 +1,119 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Authorization vectors: who may spend a coin. Bitcoin Core's script, address and signature
+// vectors, vendored and wired up, waiting for the primitives Sond does not have yet. Run with:
+//   sond test lib/any/ledger_signature_vectors_test.snd
+// and, once a primitive lands, with its feature on, e.g.:
+//   sond test lib/any/ledger_signature_vectors_test.snd --feature=waiting_for_base58
+//
+// Ported from Bitcoin Core v32.1 (MIT, Copyright (c) The Bitcoin Core developers; see
+// tests/vectors/bitcoin/LICENSE): src/test/script_tests.cpp (script_build, script_json_test over
+// script_tests.json), src/test/key_io_tests.cpp (key_io_valid_parse, key_io_invalid),
+// src/test/base58_tests.cpp (base58_EncodeBase58, base58_DecodeBase58) and
+// src/test/data/bip341_wallet_vectors.json (keyPathSpending signature hashes).
+//
+// Each gated test names the function the missing primitive has to provide. The ungated tests
+// check that every vector is present and readable, so the day a primitive lands its vectors are
+// already complete.
+//
+// Missing primitives and what each blocks:
+//   waiting_for_base58          base58_encode / base58_decode            base58_encode_decode.json
+//   waiting_for_bech32          bech32 / bech32m encode and decode       key_io (segwit addresses)
+//   waiting_for_ripemd160       ripemd160_hash (HASH160 = RIPEMD160(SHA256))  key_io, script
+//   waiting_for_secp256k1       ECDSA verify and BIP340 Schnorr verify   script_tests.json
+//   waiting_for_script          the script interpreter (VerifyScript)    script_tests.json
+//   waiting_for_taproot_sighash the BIP341 signature message             bip341 keyPathSpending
+
+include "any/text.snd"
+include "ledger_table.snd"
+include "../../tests/vectors/bitcoin/gen/script_vectors.snd"
+include "../../tests/vectors/bitcoin/gen/key_io_vectors.snd"
+include "../../tests/vectors/bitcoin/gen/base58_vectors.snd"
+include "../../tests/vectors/bitcoin/gen/bip341_vectors.snd"
+include "x86_64/linux/heap.snd"
+include "x86_64/linux/testing.snd"
+#[feature(waiting_for_taproot_sighash)] include "../../tests/vectors/bitcoin/waiting/signature_bip341.snd"
+#[feature(waiting_for_script)] include "../../tests/vectors/bitcoin/waiting/signature_script.snd"
+#[feature(waiting_for_bech32)] include "../../tests/vectors/bitcoin/waiting/signature_key_io_invalid.snd"
+#[feature(waiting_for_ripemd160)] include "../../tests/vectors/bitcoin/waiting/signature_key_io_valid.snd"
+#[feature(waiting_for_base58)] include "../../tests/vectors/bitcoin/waiting/signature_base58.snd"
+
+feature waiting_for_base58;
+feature waiting_for_bech32;
+feature waiting_for_ripemd160;
+feature waiting_for_secp256k1;
+feature waiting_for_script;
+feature waiting_for_taproot_sighash;
+
+fn equal_bytes(a: u8[], b: u8[]) -> i64 {
+    if a.len != b.len { return 0 }
+    for i in 0..a.len {
+        if i < b.len {
+            if a[i] != b[i] { return 0 }
+        }
+    }
+    1
+}
+
+// 1 when `s` equals the text `lit`.
+fn text_is(s: u8[], lit: string) -> i64 {
+    let mut n = 0
+    for text_byte(lit, n) != 0 {
+        n = n + 1
+    }
+    if s.len != n { return 0 }
+    for i in 0..s.len {
+        if text_byte(lit, i) != s[i] { return 0 }
+    }
+    1
+}
+
+test "signature vectors: every script_tests.json case is present and reads cleanly" {
+    let t = table_open(SCRIPT_VECTORS)
+    let mut n = 0
+    let mut ok = 0
+    for table_next(t) == 1 {
+        table_int(t)
+        table_text(t)
+        let amount = table_int(t)
+        table_hex(t)
+        table_hex(t)
+        table_hex(t)
+        let expected = table_hex(t)
+        assert(amount >= 0)
+        if text_is(expected, "OK") == 1 { ok = ok + 1 }
+        n = n + 1
+    }
+    assert_eq(table_bad(t), 0)
+    assert_eq(n, 1237)
+    // The rest expect a named error (EVAL_FALSE, SIG_DER, ...): both kinds are covered.
+    assert(ok > 0)
+    assert(ok < n)
+}
+
+test "signature vectors: every key_io and base58 vector is present and reads cleanly" {
+    let a = table_open(KEY_IO_VALID)
+    let mut n = 0
+    for table_next(a) == 1 {
+        table_int(a)
+        assert(table_hex(a).len > 0)
+        table_hex(a)
+        let is_priv = table_int(a)
+        assert(is_priv == 0 || is_priv == 1)
+        n = n + 1
+    }
+    assert_eq(table_bad(a), 0)
+    assert_eq(n, 70)
+    assert_eq(records(KEY_IO_INVALID), 70)
+    assert_eq(records(BASE58_VECTORS), 21)
+    assert_eq(records(BIP341_KEYPATH_VECTORS), 7)
+}
+
+fn records(s: string) -> i64 {
+    let t = table_open(s)
+    let mut n = 0
+    for table_next(t) == 1 { n = n + 1 }
+    n
+}
+

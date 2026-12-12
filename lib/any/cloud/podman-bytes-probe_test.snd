@@ -1,0 +1,84 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Repro for the failing "*Bytes socket path" test in podman-socket_test.snd, split into three steps
+// so the failing one shows: (1) the u8[] connect fed from a *Bytes, (2) the kind the client stores,
+// (3) the ping through the client.
+
+include "any/cloud/docker.snd"
+include "x86_64/linux/bytes.snd"
+include "x86_64/linux/testing.snd"
+
+test "step 1: unix_connect_u8 fed from bytes_data and bytes_len of a *Bytes reports -ENOENT" {
+    let b = bytes_from_str("/tmp/sond-probe-no-such.sock")
+    let f = unix_connect_u8(bytes_data(b), bytes_len(b))
+    assert_eq(int_from_fd(f), 0 - 2)
+}
+
+test "step 2: docker_connect_unix_bytes stores kind 2" {
+    let c = docker_connect_unix_bytes(bytes_from_str("/tmp/sond-probe-no-such.sock"))
+    assert_eq(c.kind, 2)
+}
+
+test "step 3: docker_ping through a kind 2 client reports -ENOENT" {
+    let c = docker_connect_unix_bytes(bytes_from_str("/tmp/sond-probe-no-such.sock"))
+    let r = docker_ping(c)
+    assert_eq(r.err, 0 - 2)
+}
+
+test "step 3a: unix_connect_u8 fed from a heap client's raw field reports -ENOENT" {
+    let c = docker_connect_unix_bytes(bytes_from_str("/tmp/sond-probe-no-such.sock"))
+    let f = unix_connect_u8(bytes_data(c.raw), bytes_len(c.raw))
+    assert_eq(int_from_fd(f), 0 - 2)
+}
+
+test "step 3b: docker_open on a kind 2 client returns -ENOENT" {
+    let c = docker_connect_unix_bytes(bytes_from_str("/tmp/sond-probe-no-such.sock"))
+    assert_eq(int_from_fd(docker_open(c)), 0 - 2)
+}
+
+// Probe-only copy of docker_open's kind 2 branch, without an early return.
+
+// Probe-only: an early return of a fd held in a local.
+
+test "step 3c: a copy of the kind 2 branch without an early return reports -ENOENT" {
+    let c = docker_connect_unix_bytes(bytes_from_str("/tmp/sond-probe-no-such.sock"))
+    let probe_open_no_return = fn(c: *DockerClient) -> fd {
+        let f = unix_connect_u8(bytes_data(c.raw), bytes_len(c.raw))
+        f
+    }
+    assert_eq(int_from_fd(probe_open_no_return(c)), 0 - 2)
+}
+
+test "step 3d: a copy of the kind 2 branch with an early return of a local reports -ENOENT" {
+    let c = docker_connect_unix_bytes(bytes_from_str("/tmp/sond-probe-no-such.sock"))
+    let probe_open_early_local = fn(c: *DockerClient) -> fd {
+        let f = unix_connect_u8(bytes_data(c.raw), bytes_len(c.raw))
+        if c.kind == 2 { return f }
+        f
+    }
+    assert_eq(int_from_fd(probe_open_early_local(c)), 0 - 2)
+}
+
+// Probe-only exact copy of docker_open.
+
+// Probe-only: the kind 1 early return, then the kind 2 branch.
+
+test "step 3e: an exact copy of docker_open reports -ENOENT" {
+    let c = docker_connect_unix_bytes(bytes_from_str("/tmp/sond-probe-no-such.sock"))
+    let probe_open_exact = fn(c: *DockerClient) -> fd {
+        if c.kind == 1 { return tcp_connect_ipv4(c.ip, c.port) }
+        if c.kind == 2 { return unix_connect_u8(bytes_data(c.raw), bytes_len(c.raw)) }
+        unix_connect(c.path)
+    }
+    assert_eq(int_from_fd(probe_open_exact(c)), 0 - 2)
+}
+
+test "step 3f: a kind 1 early return before the kind 2 branch, copied, reports -ENOENT" {
+    let c = docker_connect_unix_bytes(bytes_from_str("/tmp/sond-probe-no-such.sock"))
+    let probe_open_kind1_then_2 = fn(c: *DockerClient) -> fd {
+        if c.kind == 1 { return tcp_connect_ipv4(c.ip, c.port) }
+        unix_connect_u8(bytes_data(c.raw), bytes_len(c.raw))
+    }
+    assert_eq(int_from_fd(probe_open_kind1_then_2(c)), 0 - 2)
+}

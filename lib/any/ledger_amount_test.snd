@@ -1,0 +1,347 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Tests for lib/any/ledger_amount.snd: the range of an amount, overflow-checked sums, fee rates,
+// money text and the block subsidy. Run with:
+//   sond test lib/any/ledger_amount_test.snd
+//
+// Ported from Bitcoin Core v32.1 (MIT, Copyright (c) The Bitcoin Core developers; see
+// tests/vectors/bitcoin/LICENSE): src/test/amount_tests.cpp (MoneyRangeTest, GetFeeTest,
+// BinaryOperatorTest), src/test/util_tests.cpp (util_FormatMoney, util_ParseMoney) and
+// src/test/validation_tests.cpp (block_subsidy_test, subsidy_limit_test). The expected values are
+// Bitcoin's; the logic is written again in Sond, nothing of the C++ is copied.
+//
+// What these guard: an amount outside [0, MAX_MONEY] is how CVE-2010-5139 printed 184 billion
+// coins (two outputs whose sum overflowed int64), and a subsidy schedule that sums to more than
+// 21 million coins is money from nothing by construction.
+
+include "any/text.snd"
+include "ledger_amount.snd"
+include "x86_64/linux/heap.snd"
+include "x86_64/linux/testing.snd"
+
+// The bytes of a string literal as a heap slice of exactly its length.
+fn text(s: string) -> u8[] {
+    let mut n = 0
+    for text_byte(s, n) != 0 {
+        n = n + 1
+    }
+    let b = heap_alloc(n + 1)
+    for i in 0..n {
+        if i < b.len { b[i] = text_byte(s, i) }
+    }
+    b[0:n]
+}
+
+// 1 when parsing `s` gives exactly `want` satoshis.
+fn parses_to(s: string, want: i64) -> i64 {
+    let b = text(s)
+    let r = parse_money(b)
+    match r {
+        MoneyOk(v) => if v == want { 1 } else { 0 },
+        MoneyBad => 0,
+    }
+}
+
+// 1 when parsing `s` is refused.
+fn refused(s: string) -> i64 {
+    let b = text(s)
+    let r = parse_money(b)
+    match r {
+        MoneyOk(v) => 0,
+        MoneyBad => 1,
+    }
+}
+
+// 1 when parsing the bytes of `b` is refused (for text a literal cannot spell: an embedded NUL).
+fn refused_bytes(b: u8[]) -> i64 {
+    let r = parse_money(b)
+    match r {
+        MoneyOk(v) => 0,
+        MoneyBad => 1,
+    }
+}
+
+// 1 when formatting `v` spells exactly the literal `want`.
+fn formats_as(v: i64, want: string) -> i64 {
+    let out: u8[] = heap_alloc(32)
+    let n = format_money(v, out)
+    let w = text(want)
+    if n != w.len { return 0 }
+    for i in 0..w.len {
+        if i < out.len {
+            if out[i] != w[i] { return 0 }
+        }
+    }
+    1
+}
+
+// The value of an ok sum, or -1 for an out-of-range one (never a valid amount).
+fn sum_val(r: AmountSum) -> i64 {
+    match r {
+        SumOk(v) => v,
+        SumOutOfRange => 0 - 1,
+    }
+}
+
+// The fee of `vbytes` at the rate fee/size, or i64 min when it overflows (never a real fee here).
+fn fee_of(fee: i64, size: i64, vbytes: i64) -> i64 {
+    let r = feerate_fee(fee, size, vbytes)
+    match r {
+        FeeOk(v) => v,
+        FeeOverflow => i64_min(),
+    }
+}
+
+fn fee_overflows(fee: i64, size: i64, vbytes: i64) -> i64 {
+    let r = feerate_fee(fee, size, vbytes)
+    match r {
+        FeeOk(v) => 0,
+        FeeOverflow => 1,
+    }
+}
+
+// amount_add(a, b) as sum_val reads it; the result is bound to a local before it is matched.
+fn sum_of(a: i64, b: i64) -> i64 {
+    let r = amount_add(a, b)
+    sum_val(r)
+}
+
+fn i64_max() -> i64 { 9223372036854775807 }
+fn i64_min() -> i64 { 0 - 9223372036854775807 - 1 }
+
+test "amount: MoneyRange accepts exactly 0..MAX_MONEY (amount_tests MoneyRangeTest)" {
+    assert_eq(money_range(0 - 1), 0)
+    assert_eq(money_range(0), 1)
+    assert_eq(money_range(1), 1)
+    assert_eq(money_range(MAX_MONEY), 1)
+    assert_eq(money_range(MAX_MONEY + 1), 0)
+    assert_eq(MAX_MONEY, 21000000 * COIN)
+}
+
+test "amount: a sum that leaves the range is an error value, never a wrapped number" {
+    assert_eq(sum_of(MAX_MONEY - 1, 1), MAX_MONEY)
+    assert_eq(sum_of(MAX_MONEY, 1), 0 - 1)
+    // CVE-2010-5139: two outputs whose int64 sum wraps negative. Each term alone is refused too.
+    assert_eq(sum_of(0, i64_max()), 0 - 1)
+    assert_eq(sum_of(i64_max(), i64_max()), 0 - 1)
+    assert_eq(sum_of(0, 0 - 1), 0 - 1)
+    assert_eq(sum_of(0 - 1, 1), 0 - 1)
+    assert_eq(sum_of(0, 0), 0)
+}
+
+test "amount: GetFee rounds up, and a zero rate always costs zero (amount_tests GetFeeTest)" {
+    // CFeeRate(0)
+    assert_eq(fee_of(0, 1000, 0), 0)
+    assert_eq(fee_of(0, 1000, 100000), 0)
+    // CFeeRate(1000): the fee is the size
+    assert_eq(fee_of(1000, 1000, 0), 0)
+    assert_eq(fee_of(1000, 1000, 1), 1)
+    assert_eq(fee_of(1000, 1000, 121), 121)
+    assert_eq(fee_of(1000, 1000, 999), 999)
+    assert_eq(fee_of(1000, 1000, 1000), 1000)
+    assert_eq(fee_of(1000, 1000, 9000), 9000)
+    // CFeeRate(-1000): minus the size
+    assert_eq(fee_of(0 - 1000, 1000, 0), 0)
+    assert_eq(fee_of(0 - 1000, 1000, 1), 0 - 1)
+    assert_eq(fee_of(0 - 1000, 1000, 121), 0 - 121)
+    assert_eq(fee_of(0 - 1000, 1000, 999), 0 - 999)
+    assert_eq(fee_of(0 - 1000, 1000, 1000), 0 - 1000)
+    assert_eq(fee_of(0 - 1000, 1000, 9000), 0 - 9000)
+    // CFeeRate(123): fractions round up
+    assert_eq(fee_of(123, 1000, 0), 0)
+    assert_eq(fee_of(123, 1000, 8), 1)
+    assert_eq(fee_of(123, 1000, 9), 2)
+    assert_eq(fee_of(123, 1000, 121), 15)
+    assert_eq(fee_of(123, 1000, 122), 16)
+    assert_eq(fee_of(123, 1000, 999), 123)
+    assert_eq(fee_of(123, 1000, 1000), 123)
+    assert_eq(fee_of(123, 1000, 9000), 1107)
+    // CFeeRate(-123): toward zero, but a nonzero size never costs exactly zero
+    assert_eq(fee_of(0 - 123, 1000, 0), 0)
+    assert_eq(fee_of(0 - 123, 1000, 8), 0 - 1)
+    assert_eq(fee_of(0 - 123, 1000, 9), 0 - 1)
+}
+
+test "amount: a fee rate over no size is the empty rate, which costs nothing" {
+    // CFeeRate(fee, size <= 0) == CFeeRate(0)
+    assert_eq(fee_of(1, 0, 1000), 0)
+    assert_eq(fee_of(1, 0 - 1000, 1000), 0)
+    assert_eq(feerate_cmp(1, 0, 0, 1000), 0)
+    assert_eq(feerate_cmp(0 - 1, 0, 0, 1000), 0)
+    assert_eq(feerate_cmp(1, 0 - 1000, 0, 1000), 0)
+}
+
+test "amount: fee rates compare by ratio with no loss of precision (amount_tests GetFeeTest)" {
+    assert_eq(feerate_cmp(0 - 1, 1000, 0 - 1, 1000), 0)
+    assert_eq(feerate_cmp(1, 1000, 1, 1000), 0)
+    // CFeeRate(1, 1001) lies strictly between CFeeRate(0) and CFeeRate(1)
+    assert_eq(feerate_cmp(1, 1001, 0, 1000), 1)
+    assert_eq(feerate_cmp(1, 1001, 1, 1000), 0 - 1)
+    assert_eq(feerate_cmp(2, 1001, 1, 1000), 1)
+    assert_eq(feerate_cmp(2, 1001, 2, 1000), 0 - 1)
+    assert_eq(feerate_cmp(26, 789, 32, 1000), 1)
+    assert_eq(feerate_cmp(26, 789, 33, 1000), 0 - 1)
+    assert_eq(feerate_cmp(27, 789, 34, 1000), 1)
+    assert_eq(feerate_cmp(27, 789, 35, 1000), 0 - 1)
+    // BinaryOperatorTest
+    assert_eq(feerate_cmp(1, 1000, 2, 1000), 0 - 1)
+    assert_eq(feerate_cmp(2, 1000, 1, 1000), 1)
+}
+
+test "amount: the largest fee rate does not overflow (amount_tests GetFeeTest)" {
+    // CFeeRate(MAX_MONEY, INT32_MAX).GetFeePerK(): 2.1e15 * 1000 / 2^31, rounded down.
+    assert_eq(feerate_per_k(MAX_MONEY, 2147483647), 977888703)
+    // CFeeRate(INT32_MAX) * 2 == CFeeRate(2 * INT32_MAX)
+    assert_eq(feerate_cmp(2147483647 * 2, 1000, 4294967294, 1000), 0)
+    // Products past 2^63 still compare exactly: MAX_MONEY over 1 vbyte against itself over 2.
+    assert_eq(feerate_cmp(MAX_MONEY, 1, MAX_MONEY, 2), 1)
+    assert_eq(feerate_cmp(i64_max(), 2147483647, i64_max(), 2147483647), 0)
+    // A fee that does not fit an int64 is an error value, not a wrapped number.
+    assert_eq(fee_overflows(MAX_MONEY, 1000, 2147483647), 1)
+    assert_eq(fee_overflows(MAX_MONEY, 1000, 1000), 0)
+}
+
+test "amount: FormatMoney writes every power of ten and both int64 extremes (util_FormatMoney)" {
+    assert_eq(formats_as(0, "0.00"), 1)
+    assert_eq(formats_as((COIN / 10000) * 123456789, "12345.6789"), 1)
+    assert_eq(formats_as(0 - COIN, "-1.00"), 1)
+    assert_eq(formats_as(COIN * 100000000, "100000000.00"), 1)
+    assert_eq(formats_as(COIN * 10000000, "10000000.00"), 1)
+    assert_eq(formats_as(COIN * 1000000, "1000000.00"), 1)
+    assert_eq(formats_as(COIN * 100000, "100000.00"), 1)
+    assert_eq(formats_as(COIN * 10000, "10000.00"), 1)
+    assert_eq(formats_as(COIN * 1000, "1000.00"), 1)
+    assert_eq(formats_as(COIN * 100, "100.00"), 1)
+    assert_eq(formats_as(COIN * 10, "10.00"), 1)
+    assert_eq(formats_as(COIN, "1.00"), 1)
+    assert_eq(formats_as(COIN / 10, "0.10"), 1)
+    assert_eq(formats_as(COIN / 100, "0.01"), 1)
+    assert_eq(formats_as(COIN / 1000, "0.001"), 1)
+    assert_eq(formats_as(COIN / 10000, "0.0001"), 1)
+    assert_eq(formats_as(COIN / 100000, "0.00001"), 1)
+    assert_eq(formats_as(COIN / 1000000, "0.000001"), 1)
+    assert_eq(formats_as(COIN / 10000000, "0.0000001"), 1)
+    assert_eq(formats_as(COIN / 100000000, "0.00000001"), 1)
+    assert_eq(formats_as(i64_max(), "92233720368.54775807"), 1)
+    assert_eq(formats_as(i64_max() - 1, "92233720368.54775806"), 1)
+    assert_eq(formats_as(i64_max() - 2, "92233720368.54775805"), 1)
+    assert_eq(formats_as(i64_max() - 3, "92233720368.54775804"), 1)
+    assert_eq(formats_as(i64_min() + 3, "-92233720368.54775805"), 1)
+    assert_eq(formats_as(i64_min() + 2, "-92233720368.54775806"), 1)
+    assert_eq(formats_as(i64_min() + 1, "-92233720368.54775807"), 1)
+    assert_eq(formats_as(i64_min(), "-92233720368.54775808"), 1)
+}
+
+test "amount: ParseMoney reads every power of ten and trims outer whitespace (util_ParseMoney)" {
+    assert_eq(parses_to("0.0", 0), 1)
+    assert_eq(parses_to(".", 0), 1)
+    assert_eq(parses_to("0.", 0), 1)
+    assert_eq(parses_to(".0", 0), 1)
+    assert_eq(parses_to(".6789", 67890000), 1)
+    assert_eq(parses_to("12345.", COIN * 12345), 1)
+    assert_eq(parses_to("12345.6789", (COIN / 10000) * 123456789), 1)
+    assert_eq(parses_to("10000000.00", COIN * 10000000), 1)
+    assert_eq(parses_to("1000000.00", COIN * 1000000), 1)
+    assert_eq(parses_to("100000.00", COIN * 100000), 1)
+    assert_eq(parses_to("10000.00", COIN * 10000), 1)
+    assert_eq(parses_to("1000.00", COIN * 1000), 1)
+    assert_eq(parses_to("100.00", COIN * 100), 1)
+    assert_eq(parses_to("10.00", COIN * 10), 1)
+    assert_eq(parses_to("1.00", COIN), 1)
+    assert_eq(parses_to("1", COIN), 1)
+    assert_eq(parses_to("   1", COIN), 1)
+    assert_eq(parses_to("1   ", COIN), 1)
+    assert_eq(parses_to("  1 ", COIN), 1)
+    assert_eq(parses_to("0.1", COIN / 10), 1)
+    assert_eq(parses_to("0.01", COIN / 100), 1)
+    assert_eq(parses_to("0.001", COIN / 1000), 1)
+    assert_eq(parses_to("0.0001", COIN / 10000), 1)
+    assert_eq(parses_to("0.00001", COIN / 100000), 1)
+    assert_eq(parses_to("0.000001", COIN / 1000000), 1)
+    assert_eq(parses_to("0.0000001", COIN / 10000000), 1)
+    assert_eq(parses_to("0.00000001", COIN / 100000000), 1)
+    assert_eq(parses_to(" 0.00000001 ", COIN / 100000000), 1)
+    assert_eq(parses_to("0.00000001 ", COIN / 100000000), 1)
+    assert_eq(parses_to(" 0.00000001", COIN / 100000000), 1)
+}
+
+test "amount: ParseMoney refuses what an amount cannot hold rather than rounding it (util_ParseMoney)" {
+    // Past MAX_MONEY, and a ninth decimal: refused, not rounded.
+    assert_eq(refused("100000000.00"), 1)
+    assert_eq(refused("0.000000001"), 1)
+    // Empty
+    assert_eq(refused(""), 1)
+    assert_eq(refused(" "), 1)
+    assert_eq(refused("  "), 1)
+    // Two numbers
+    assert_eq(refused(".."), 1)
+    assert_eq(refused("0..0"), 1)
+    assert_eq(refused("1 2"), 1)
+    assert_eq(refused(" 1 2 "), 1)
+    assert_eq(refused(" 1.2 3 "), 1)
+    assert_eq(refused(" 1 2.3 "), 1)
+    // Embedded whitespace
+    assert_eq(refused(" -1 .2  "), 1)
+    assert_eq(refused("  1 .2  "), 1)
+    assert_eq(refused(" +1 .2  "), 1)
+    // 63-bit overflow
+    assert_eq(refused("92233720368.54775808"), 1)
+    // Negative
+    assert_eq(refused("-1"), 1)
+}
+
+test "amount: ParseMoney refuses an embedded NUL wherever it sits (util_ParseMoney)" {
+    // "\0-1"
+    let a: u8[] = heap_alloc(3)
+    if 2 < a.len {
+        a[0] = 0
+        a[1] = '-'
+        a[2] = '1'
+    }
+    assert_eq(refused_bytes(a), 1)
+    // "1\0"
+    let b: u8[] = heap_alloc(2)
+    if 1 < b.len {
+        b[0] = '1'
+        b[1] = 0
+    }
+    assert_eq(refused_bytes(b), 1)
+    // "1\0" followed by more digits: the NUL must not end the text early
+    let c: u8[] = heap_alloc(4)
+    if 3 < c.len {
+        c[0] = '1'
+        c[1] = 0
+        c[2] = '1'
+        c[3] = '1'
+    }
+    assert_eq(refused_bytes(c), 1)
+}
+
+test "amount: the subsidy halves at every interval and is zero from the 64th (block_subsidy_test)" {
+    let intervals: i64[3] = {210000, 150, 1000}
+    for k in 0..3 {
+        let interval = intervals[k]
+        let mut previous = 50 * COIN * 2
+        for halvings in 0..64 {
+            let s = block_subsidy(halvings * interval, interval)
+            assert(s <= 50 * COIN)
+            assert_eq(s, previous / 2)
+            previous = s
+        }
+        assert_eq(block_subsidy(64 * interval, interval), 0)
+    }
+}
+
+test "amount: every subsidy ever paid sums to 2099999997690000, under 21 million coins (subsidy_limit_test)" {
+    let mut sum = 0
+    let mut height = 0
+    for height < 14000000 {
+        let s = block_subsidy(height, 210000)
+        assert(s <= 50 * COIN)
+        sum = sum + s * 1000
+        assert_eq(money_range(sum), 1)
+        height = height + 1000
+    }
+    assert_eq(sum, 2099999997690000)
+}

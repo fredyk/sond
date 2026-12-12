@@ -1,0 +1,81 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Tests for lib/any/cloud/http1-client.snd: the HTTP/1.1 request bytes a client sends, and the
+// status, headers and body a response decodes to, including chunked transfer coding.
+
+include "any/cloud/http1-client.snd"
+include "x86_64/linux/bytes.snd"
+include "x86_64/linux/testing.snd"
+
+fn same(b: Bytes, text: string) -> i64 {
+    bytes_eq(b, bytes_from_str(text))
+}
+
+test "a GET carries the request line, Host, Connection close and no body headers" {
+    let req = h1_build_request("GET", bytes_from_str("/_ping"), bytes_new(), false)
+    assert_eq(same(req, "GET /_ping HTTP/1.1\r\nHost: docker\r\nConnection: close\r\nUser-Agent: sond-docker\r\n\r\n"), 1)
+}
+
+test "a POST with a body carries its Content-Type and exact Content-Length" {
+    let body = bytes_from_str("{\"Image\":\"alpine\"}")
+    let req = h1_build_request("POST", bytes_from_str("/containers/create?name=x"), body, true)
+    assert_eq(same(req, "POST /containers/create?name=x HTTP/1.1\r\nHost: docker\r\nConnection: close\r\nUser-Agent: sond-docker\r\nContent-Type: application/json\r\nContent-Length: 18\r\n\r\n{\"Image\":\"alpine\"}"), 1)
+}
+
+test "a POST with no body still says Content-Length 0" {
+    let req = h1_build_request("POST", bytes_from_str("/containers/x/start"), bytes_new(), true)
+    assert_eq(same(req, "POST /containers/x/start HTTP/1.1\r\nHost: docker\r\nConnection: close\r\nUser-Agent: sond-docker\r\nContent-Type: application/json\r\nContent-Length: 0\r\n\r\n"), 1)
+}
+
+test "a response with Content-Length keeps the status and exactly that many body bytes" {
+    let raw = bytes_from_str("HTTP/1.1 201 Created\r\ncontent-length: 5\r\nX-Other: 1\r\n\r\nhelloEXTRA")
+    let r = h1_response_new()
+    h1_parse_response(raw, r)
+    assert_eq(r.err, 0)
+    assert_eq(r.status, 201)
+    assert_eq(same(r.body, "hello"), 1)
+}
+
+test "a chunked response is decoded, chunk extensions and upper-case hex included" {
+    let raw = bytes_from_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;ext=1\r\nhello\r\nA\r\n0123456789\r\n0\r\n\r\n")
+    let r = h1_response_new()
+    h1_parse_response(raw, r)
+    assert_eq(r.err, 0)
+    assert_eq(r.status, 200)
+    assert_eq(same(r.body, "hello0123456789"), 1)
+}
+
+test "a response with no length is the rest of the stream" {
+    let raw = bytes_from_str("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nall of it\r\n")
+    let r = h1_response_new()
+    h1_parse_response(raw, r)
+    assert_eq(r.err, 0)
+    assert_eq(same(r.body, "all of it\r\n"), 1)
+}
+
+test "a response with no end of headers, or a status line that is not HTTP, is an error" {
+    let r1 = h1_response_new()
+    h1_parse_response(bytes_from_str("HTTP/1.1 200 OK\r\nContent-Length: 2"), r1)
+    assert_eq(r1.err, 0 - 1)
+    let r2 = h1_response_new()
+    h1_parse_response(bytes_from_str("FTP/1.1 200 OK\r\n\r\n"), r2)
+    assert_eq(r2.err, 0 - 2)
+}
+
+test "a chunk that runs past the end of the stream is an error" {
+    let r = h1_response_new()
+    h1_parse_response(bytes_from_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n9\r\nshort"), r)
+    assert_eq(r.err, 0 - 4)
+}
+
+test "a chunk size that is not hexadecimal is an error" {
+    let r = h1_response_new()
+    h1_parse_response(bytes_from_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\nab\r\n0\r\n\r\n"), r)
+    assert_eq(r.err, 0 - 3)
+}
+
+test "a GET request is exactly 81 bytes" {
+    let req = h1_build_request("GET", bytes_from_str("/_ping"), bytes_new(), false)
+    assert_eq(bytes_len(req), 81)
+}

@@ -1,0 +1,99 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// SipHash-2-4 (Aumasson and Bernstein, 2012): a keyed 64-bit hash of a byte message. The key is
+// 128 bits; without it an attacker cannot choose keys that collide, which is why the hash map
+// seeds it with fresh random bytes per map (lib/x86_64/linux/map.snd).
+//
+//   siphash24(k0, k1, msg) -> i64   the 64-bit hash, the message read as bytes
+//
+// The state is a value struct that every round returns anew, so the rounds need no pointer. The
+// message is a `u8[]`: every byte read is checked against its length. The known answers are the
+// reference vectors of the paper (lib/any/hash/siphash_test.snd).
+
+// The four state words of SipHash.
+struct SipState { v0: i64, v1: i64, v2: i64, v3: i64 }
+
+// Rotates the 64-bit word `x` left by `b` bits (0 < b < 64).
+fn sip_rotl(x: i64, b: i64) -> i64 {
+    (x << b) | (x >>> (64 - b))
+}
+
+// `n` SipRounds in a row.
+fn sip_rounds(s: SipState, n: i64) -> SipState {
+    let mut t = s
+    let mut r = 0
+    // One SipRound over the four words.
+    let sip_round = fn(s: SipState) -> SipState {
+        let a0 = s.v0 + s.v1
+        let a1 = sip_rotl(s.v1, 13) ^ a0
+        let a0r = sip_rotl(a0, 32)
+        let a2 = s.v2 + s.v3
+        let a3 = sip_rotl(s.v3, 16) ^ a2
+        let b0 = a0r + a3
+        let b3 = sip_rotl(a3, 21) ^ b0
+        let b2 = a2 + a1
+        let b1 = sip_rotl(a1, 17) ^ b2
+        SipState { v0: b0, v1: b1, v2: sip_rotl(b2, 32), v3: b3 }
+    }
+    for r < n {
+        t = sip_round(t)
+        r = r + 1
+    }
+    t
+}
+
+// The 8 bytes of `m` from offset `at`, as a little-endian word. A byte past the end reads as zero.
+
+// SipHash-2-4 of `msg` under the 128-bit key (k0, k1).
+pub fn siphash24(k0: i64, k1: i64, msg: u8[]) -> i64 {
+    let mut s = SipState { v0: k0 ^ 0x736f6d6570736575, v1: k1 ^ 0x646f72616e646f6d, v2: k0 ^ 0x6c7967656e657261, v3: k1 ^ 0x7465646279746573 }
+    let n = msg.len
+    let full = n / 8 * 8
+    // Every whole 8-byte block: two rounds, the block folded into v0.
+    let mut at = 0
+    for at < full {
+        let sip_load_word = fn(m: u8[], at: i64) -> i64 {
+            let mut w = 0
+            for k in 0..8 {
+                let p = at + k
+                if p >= 0 && p < m.len {
+                    w = w | (m[p] << (8 * k))
+                }
+            }
+            w
+        }
+        let m = sip_load_word(msg, at)
+        s = sip_rounds(SipState { v0: s.v0, v1: s.v1, v2: s.v2, v3: s.v3 ^ m }, 2)
+        s = SipState { v0: s.v0 ^ m, v1: s.v1, v2: s.v2, v3: s.v3 }
+        at = at + 8
+    }
+    // The last block: the length in the top byte, then the remaining 0..7 bytes.
+    let mut last = (n & 255) << 56
+    let mut j = 0
+    for j < 7 {
+        let p = full + j
+        if p >= 0 && p < n {
+            last = last | (msg[p] << (8 * j))
+        }
+        j = j + 1
+    }
+    s = sip_rounds(SipState { v0: s.v0, v1: s.v1, v2: s.v2, v3: s.v3 ^ last }, 2)
+    s = SipState { v0: s.v0 ^ last, v1: s.v1, v2: s.v2 ^ 255, v3: s.v3 }
+    // Finalisation: four rounds, then the four words folded together.
+    s = sip_rounds(s, 4)
+    s.v0 ^ s.v1 ^ s.v2 ^ s.v3
+}
+
+// SipHash-2-4 of the 8 little-endian bytes of the word `w`: the value siphash24 gives for those
+// bytes, computed without a byte buffer. Integer keys of the map are hashed this way.
+pub fn siphash24_word(k0: i64, k1: i64, w: i64) -> i64 {
+    let mut s = SipState { v0: k0 ^ 0x736f6d6570736575, v1: k1 ^ 0x646f72616e646f6d, v2: k0 ^ 0x6c7967656e657261, v3: k1 ^ 0x7465646279746573 }
+    s = sip_rounds(SipState { v0: s.v0, v1: s.v1, v2: s.v2, v3: s.v3 ^ w }, 2)
+    s = SipState { v0: s.v0 ^ w, v1: s.v1, v2: s.v2, v3: s.v3 }
+    let last = 8 << 56
+    s = sip_rounds(SipState { v0: s.v0, v1: s.v1, v2: s.v2, v3: s.v3 ^ last }, 2)
+    s = SipState { v0: s.v0 ^ last, v1: s.v1, v2: s.v2 ^ 255, v3: s.v3 }
+    s = sip_rounds(s, 4)
+    s.v0 ^ s.v1 ^ s.v2 ^ s.v3
+}

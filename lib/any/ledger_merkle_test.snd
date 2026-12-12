@@ -1,0 +1,190 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Tests for lib/any/ledger_merkle.snd: double SHA-256, transaction ids, the merkle root with
+// Bitcoin's mutation flag, and block parsing, checked against ten real blocks. Run with:
+//   sond test lib/any/ledger_merkle_test.snd
+//
+// Ported from Bitcoin Core v32.1 (MIT, Copyright (c) The Bitcoin Core developers; see
+// tests/vectors/bitcoin/LICENSE): src/test/merkle_tests.cpp (merkle_test_empty_block,
+// merkle_test_oneTx_block, merkle_test_OddTxWithRepeatedLastTx_block,
+// merkle_test_mutated_return_value, merkle_test_LeftSubtreeRightSubtree). The ten blocks are the
+// testnet blocks of src/test/data/blockfilters.json: their hashes and the merkle roots in their
+// headers are what real nodes accepted, so recomputing both from the raw bytes checks SHA-256d,
+// transaction serialization, txids and the merkle tree end to end. The code is Sond's own.
+//
+// CVE-2012-2459: a block whose transaction list ends in a repeated pair has the same merkle root
+// as the list without the repeat. A node that cached "this root is invalid" for the mutated block
+// could then refuse the honest one forever. The mutation flag is what tells them apart.
+
+include "ledger_merkle.snd"
+include "ledger_table.snd"
+include "../../tests/vectors/bitcoin/gen/blockfilter_blocks.snd"
+include "x86_64/linux/heap.snd"
+include "x86_64/linux/testing.snd"
+
+// n leaves of 32 bytes, leaf i being the little-endian number values[i] (uint256{k}).
+fn leaves(values: i64[], n: i64) -> u8[] {
+    let b: u8[] = heap_alloc(n * 32 + 1)
+    for i in 0..n {
+        if i < values.len {
+            let at = i * 32
+            if at >= 0 && at < b.len { b[at] = values[i] }
+        }
+    }
+    b[0:n * 32]
+}
+
+fn same32(a: u8[], b: u8[]) -> i64 {
+    if a.len < 32 || b.len < 32 { return 0 }
+    for i in 0..32 {
+        if i < a.len && i < b.len {
+            if a[i] != b[i] { return 0 }
+        }
+    }
+    1
+}
+
+// 1 when the 32 bytes of `h`, written in display order (reversed, as GetHex does), equal `hex`.
+fn displays_as(h: u8[], hex: u8[]) -> i64 {
+    if h.len < 32 || hex.len != 32 { return 0 }
+    for i in 0..32 {
+        let j = 31 - i
+        if j >= 0 && j < h.len && i < hex.len {
+            if h[j] != hex[i] { return 0 }
+        }
+    }
+    1
+}
+
+test "merkle: the root of no leaves is all zeros and not mutated (merkle_test_empty_block)" {
+    let out: u8[] = heap_alloc(32)
+    let none: u8[] = heap_alloc(1)
+    assert_eq(merkle_root(none[0:0], 0, out), 0)
+    let zero: u8[] = heap_alloc(32)
+    assert_eq(same32(out, zero), 1)
+}
+
+test "merkle: the root of one leaf is that leaf (merkle_test_oneTx_block)" {
+    let v: i64[1] = {7}
+    let one = leaves(v[0:1], 1)
+    let out: u8[] = heap_alloc(32)
+    assert_eq(merkle_root(one, 1, out), 0)
+    assert_eq(same32(out, one), 1)
+}
+
+test "merkle: repeating the last of an odd list keeps the root and sets the mutation flag (CVE-2012-2459)" {
+    let v3: i64[3] = {1, 2, 3}
+    let v4: i64[4] = {1, 2, 3, 3}
+    let a: u8[] = heap_alloc(32)
+    let b: u8[] = heap_alloc(32)
+    assert_eq(merkle_root(leaves(v3[0:3], 3), 3, a), 0)
+    assert_eq(merkle_root(leaves(v4[0:4], 4), 4, b), 1)
+    assert_eq(same32(a, b), 1)
+}
+
+test "merkle: [1..6] and [1..6,5,6] share a root, and only the second is mutated (merkle_test_mutated_return_value)" {
+    let v6: i64[6] = {1, 2, 3, 4, 5, 6}
+    let v8: i64[8] = {1, 2, 3, 4, 5, 6, 5, 6}
+    let a: u8[] = heap_alloc(32)
+    let b: u8[] = heap_alloc(32)
+    assert_eq(merkle_root(leaves(v6[0:6], 6), 6, a), 0)
+    assert_eq(merkle_root(leaves(v8[0:8], 8), 8, b), 1)
+    assert_eq(same32(a, b), 1)
+    // A duplicate that is not trailing is flagged too.
+    let d: i64[4] = {1, 1, 3, 4}
+    assert_eq(merkle_root(leaves(d[0:4], 4), 4, a), 1)
+}
+
+test "merkle: the root of four is the root of its two halves' roots (merkle_test_LeftSubtreeRightSubtree)" {
+    let v: i64[4] = {10, 11, 12, 13}
+    let l: i64[2] = {10, 11}
+    let r: i64[2] = {12, 13}
+    let whole: u8[] = heap_alloc(32)
+    let lr: u8[] = heap_alloc(64)
+    merkle_root(leaves(v[0:4], 4), 4, whole)
+    merkle_root(leaves(l[0:2], 2), 2, lr[0:32])
+    merkle_root(leaves(r[0:2], 2), 2, lr[32:64])
+    let top: u8[] = heap_alloc(32)
+    merkle_root(lr, 2, top)
+    assert_eq(same32(whole, top), 1)
+}
+
+test "merkle: double SHA-256 of the empty string is the known constant" {
+    // SHA256(SHA256("")) = 5df6e0e2761359d30a8275058e299fcc0381534545f55cf43e41983f5d4c9456
+    let out: u8[] = heap_alloc(32)
+    let none: u8[] = heap_alloc(1)
+    sha256d(none[0:0], out)
+    if 31 < out.len {
+        assert_eq(out[0], 0x5d)
+        assert_eq(out[1], 0xf6)
+        assert_eq(out[31], 0x56)
+    }
+}
+
+test "merkle: ten real blocks hash to their ids and their txids to their header's merkle root (blockfilters.json)" {
+    let t = table_open(BLOCK_VECTORS)
+    let mut n = 0
+    for table_next(t) == 1 {
+        table_int(t)
+        let height = table_int(t)
+        let want_hash = table_hex(t)
+        let raw = table_hex(t)
+        let blk = block_parse(raw)
+        assert_eq(block_error(blk), 0)
+        assert_eq(block_consumed(blk), raw.len)
+        let h: u8[] = heap_alloc(32)
+        block_hash(blk, h)
+        if displays_as(h, want_hash) == 0 {
+            print_int(height)
+            print(" <- block height: hash differs\n")
+        }
+        assert_eq(displays_as(h, want_hash), 1)
+        let root: u8[] = heap_alloc(32)
+        assert_eq(block_merkle_root(blk, root), 0)
+        assert_eq(same32(root, block_header_merkle(blk)), 1)
+        n = n + 1
+    }
+    assert_eq(n, 10)
+}
+
+test "merkle: appending a copy of a real block's last transaction keeps its root and is caught" {
+    let t = table_open(BLOCK_VECTORS)
+    let mut checked = 0
+    for table_next(t) == 1 {
+        table_int(t)
+        table_int(t)
+        table_hex(t)
+        let blk_raw = table_hex(t)
+        let blk = block_parse(blk_raw)
+        let n = block_tx_count(blk)
+        if n % 2 == 1 && n > 1 {
+            let ids: u8[] = heap_alloc((n + 1) * 32)
+            for i in 0..n { block_txid(blk, i, ids[i * 32:i * 32 + 32]) }
+            block_txid(blk, n - 1, ids[n * 32:n * 32 + 32])
+            let a: u8[] = heap_alloc(32)
+            let b: u8[] = heap_alloc(32)
+            assert_eq(merkle_root(ids[0:n * 32], n, a), 0)
+            assert_eq(merkle_root(ids, n + 1, b), 1)
+            assert_eq(same32(a, b), 1)
+            checked = checked + 1
+        }
+    }
+    assert(checked > 0)
+}
+
+test "merkle: every real block is within MAX_BLOCK_WEIGHT, and weight counts base bytes four times" {
+    let t = table_open(BLOCK_VECTORS)
+    for table_next(t) == 1 {
+        table_int(t)
+        table_int(t)
+        table_hex(t)
+        let raw = table_hex(t)
+        let blk = block_parse(raw)
+        let w = block_weight(blk)
+        assert(w <= MAX_BLOCK_WEIGHT)
+        assert(w >= 4 * 80)
+        assert(w <= 4 * raw.len)
+        assert_eq(block_check_weight(blk), 1)
+    }
+}

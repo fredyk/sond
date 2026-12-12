@@ -1,0 +1,23 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Waiting for taproot_sighash: the BIP341 signature message over bip341_wallet_vectors.json. Included by lib/any/ledger_signature_vectors_test.snd only with
+// --feature=waiting_for_taproot_sighash, so these tests compile once the primitive exists in lib/.
+// Kept out of the host file because the compiler counts every `test` block of the spliced
+// source, gated or not, while a gated-out include is never spliced.
+
+test "signature vectors: the BIP341 key-path signature hashes of bip341_wallet_vectors.json" {
+    let t = table_open(BIP341_KEYPATH_VECTORS)
+    let mut ok = 0
+    for table_next(t) == 1 {
+        let vector = table_int(t)
+        let input = table_int(t)
+        let tx_in = table_int(t)
+        let hash_type = table_int(t)
+        let want = table_hex(t)
+        let out: u8[] = heap_alloc(32)
+        bip341_keypath_sighash(vector, tx_in, hash_type, out)
+        if equal_bytes(out, want) == 1 { ok = ok + 1 }
+    }
+    assert_eq(ok, 7)
+}

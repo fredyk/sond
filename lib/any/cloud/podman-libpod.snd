@@ -1,0 +1,83 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// lib/any/cloud/podman-libpod.snd: the request targets and bodies of Podman's native API (libpod,
+// version-less paths under /libpod/) and the readers of their results. Only what differs from the
+// Docker API lives here: the calls that send these requests are in lib/any/cloud/podman.snd.
+//
+// API:
+//   podman_pod_target(id, suffix) -> *Bytes         /libpod/pods/ID + suffix
+//   podman_pod_list_target(), podman_info_target(), podman_libpod_version_target(),
+//   podman_play_kube_target()                        fixed paths
+//   podman_pod_stop_target(id, timeout_s), podman_pod_rm_target(id, force)
+//   podman_kube_generate_target(pod: string)         /libpod/generate/kube?names=POD
+//   podman_healthcheck_target(id)                    /libpod/containers/ID/healthcheck
+//   podman_pod_create_body(name: string) -> *Bytes   {"name": NAME}
+//   podman_pod_id(r), podman_health_status(r) -> *Bytes   read from a *DockerResult body
+//
+// The path builders reuse docker_target (lib/any/cloud/docker.snd); the readers reuse
+// docker_json_string.
+
+include "any/cloud/docker.snd"
+include "x86_64/linux/bytes.snd"
+
+pub fn podman_pod_target(id: Bytes, suffix: string) -> *Bytes {
+    docker_target("/libpod/pods/", id, suffix)
+}
+
+pub fn podman_pod_list_target() -> *Bytes {
+    bytes_from_str("/libpod/pods/json")
+}
+
+pub fn podman_info_target() -> *Bytes {
+    bytes_from_str("/libpod/info")
+}
+
+pub fn podman_libpod_version_target() -> *Bytes {
+    bytes_from_str("/libpod/version")
+}
+
+pub fn podman_play_kube_target() -> *Bytes {
+    bytes_from_str("/libpod/play/kube")
+}
+
+// Stops the pod with SIGTERM, then SIGKILL after `timeout_s` seconds.
+pub fn podman_pod_stop_target(id: Bytes, timeout_s: i64) -> *Bytes {
+    let t = docker_target("/libpod/pods/", id, "/stop?t=")
+    bytes_append_int(t, timeout_s)
+    t
+}
+
+// Removes the pod; force 1 also removes its running containers.
+pub fn podman_pod_rm_target(id: Bytes, force: i64) -> *Bytes {
+    let t = docker_target("/libpod/pods/", id, "?force=")
+    bytes_append_int(t, force)
+    t
+}
+
+pub fn podman_kube_generate_target(pod: string) -> *Bytes {
+    let t = bytes_from_str("/libpod/generate/kube?names=")
+    bytes_append_str(t, pod)
+    t
+}
+
+pub fn podman_healthcheck_target(id: Bytes) -> *Bytes {
+    docker_target("/libpod/containers/", id, "/healthcheck")
+}
+
+// The create body of a pod: its name, and nothing else.
+pub fn podman_pod_create_body(name: string) -> *Bytes {
+    let root = json_new_obj()
+    json_obj_put(root, "name", json_new_str(name))
+    json_encode(root)
+}
+
+// The "Id" of a created pod, or an empty buffer.
+pub fn podman_pod_id(r: DockerResult) -> *Bytes {
+    docker_json_string(r.body, "Id")
+}
+
+// The "Status" of a healthcheck run ("healthy" or "unhealthy"), or an empty buffer.
+pub fn podman_health_status(r: DockerResult) -> *Bytes {
+    docker_json_string(r.body, "Status")
+}

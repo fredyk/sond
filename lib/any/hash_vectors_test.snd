@@ -1,0 +1,189 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Bitcoin Core's hash vectors against the hash functions Sond already ships. Run with:
+//   sond test lib/any/hash_vectors_test.snd
+//
+// Ported from Bitcoin Core v32.1 (MIT, Copyright (c) The Bitcoin Core developers; see
+// tests/vectors/bitcoin/LICENSE): src/test/crypto_tests.cpp (sha256_testvectors,
+// sha512_testvectors, hmac_sha256_testvectors, hmac_sha512_testvectors, ripemd160_testvectors,
+// sha1_testvectors, including the one-million-'a' input and LongTestString) and
+// src/test/data/siphash.json. Bitcoin's TestVector feeds every input whole and also split in
+// pieces and checks the same digest, which catches a streaming hash that loses or repeats bytes
+// at a buffer boundary.
+//
+// The digests come from tests/vectors/bitcoin/crypto_hashes.json (extracted from
+// crypto_tests.cpp, cross-checked with an independent implementation) through
+// tests/vectors/bitcoin/gen/crypto_hash_vectors.snd.
+//
+// Primitives Sond does not have yet are gated behind waiting_for_<primitive>: those tests are
+// compiled only with --feature=waiting_for_<primitive> and are counted as waiting by
+// ci/ledger-tests.sh. They name the function each primitive must provide.
+
+include "ledger_table.snd"
+include "any/crypto/hash/sha256.snd"
+include "any/crypto/hash/sha256_stream.snd"
+include "any/crypto/hash/sha512.snd"
+include "any/crypto/mac/hmac-sha256.snd"
+include "any/hash/siphash.snd"
+include "../../tests/vectors/bitcoin/gen/crypto_hash_vectors.snd"
+include "../../tests/vectors/bitcoin/gen/siphash_vectors.snd"
+include "x86_64/linux/heap.snd"
+include "x86_64/linux/testing.snd"
+#[feature(waiting_for_hmac_sha512)] include "../../tests/vectors/bitcoin/waiting/hash_hmac_sha512.snd"
+#[feature(waiting_for_sha1)] include "../../tests/vectors/bitcoin/waiting/hash_sha1.snd"
+#[feature(waiting_for_ripemd160)] include "../../tests/vectors/bitcoin/waiting/hash_ripemd160.snd"
+
+feature waiting_for_ripemd160;
+feature waiting_for_sha1;
+feature waiting_for_hmac_sha512;
+
+// The message of a vector record: kind 'h' is hex ("-" empty), 'r' is "<hex>x<count>" (the hex
+// repeated count times, which table_hex expands), 'l' is Bitcoin's LongTestString of the given number of rounds (5 bytes per round).
+fn vector_message(t: *Table, kind: i64) -> u8[] {
+    if kind == 'h' { return table_hex(t) }
+    if kind == 'r' { return table_hex(t) }
+    let rounds = table_int(t)
+    let m: u8[] = heap_alloc(rounds * 5 + 1)
+    for i in 0..rounds {
+        let at = i * 5
+        if at >= 0 && at + 4 < m.len {
+            m[at] = i & 255
+            m[at + 1] = (i >>> 4) & 255
+            m[at + 2] = (i >>> 8) & 255
+            m[at + 3] = (i >>> 12) & 255
+            m[at + 4] = (i >>> 16) & 255
+        }
+    }
+    m[0:rounds * 5]
+}
+
+fn equal_bytes(a: u8[], b: u8[]) -> i64 {
+    if a.len != b.len { return 0 }
+    for i in 0..a.len {
+        if i < b.len {
+            if a[i] != b[i] { return 0 }
+        }
+    }
+    1
+}
+
+
+// How many SHA-256 records give their digest; prints the index of any that does not.
+fn sha256_matches() -> i64 {
+    let t = table_open(SHA256_VECTORS)
+    let mut ok = 0
+    for table_next(t) == 1 {
+        let index = table_int(t)
+        let kind = table_tag(t)
+        let msg = vector_message(t, kind)
+        table_hex(t)
+        let want = table_hex(t)
+        let out: u8[32]
+        sha256_hash(msg, msg.len, out)
+        if equal_bytes(out[0:32], want) == 1 { ok = ok + 1 } else {
+            print_int(index)
+            print(" <- crypto_hashes.json sha256 index differs\n")
+        }
+    }
+    ok
+}
+
+test "hash vectors: SHA-256, all 11 of crypto_tests.cpp, including 1,000,000 x 'a' and LongTestString" {
+    assert_eq(sha256_matches(), SHA256_VECTORS_COUNT)
+    assert_eq(SHA256_VECTORS_COUNT, 11)
+}
+
+// The digest of `msg` fed to the streaming SHA-256 in two pieces split at `cut`.
+fn sha256_split(msg: u8[], cut: i64, out: u8[]) {
+    let st: i64[18]
+    sha256_stream_init(st)
+    let c = if cut < 0 { 0 } else if cut > msg.len { msg.len } else { cut }
+    let head = msg[0:c]
+    let tail = msg[c:msg.len]
+    sha256_stream_update(st, head, head.len)
+    sha256_stream_update(st, tail, tail.len)
+    let digest: u8[32]
+    sha256_stream_final(st, digest)
+    for k in 0..out.len {
+        if k < 32 { out[k] = digest[k] }
+    }
+}
+
+test "hash vectors: streaming SHA-256 gives the same digest wherever the input is split" {
+    let t = table_open(SHA256_VECTORS)
+    for table_next(t) == 1 {
+        table_int(t)
+        let kind = table_tag(t)
+        let msg = vector_message(t, kind)
+        table_hex(t)
+        let want = table_hex(t)
+        if kind == 'h' {
+            // Every split point of the short inputs, as Bitcoin's TestVector does.
+            for cut in 0..msg.len + 1 {
+                let out: u8[] = heap_alloc(32)
+                sha256_split(msg, cut, out)
+                assert_eq(equal_bytes(out, want), 1)
+            }
+        } else {
+            // Block boundaries and their neighbours for the long ones.
+            let cuts: i64[7] = {1, 63, 64, 65, 4096, 500000, 999999}
+            for k in 0..7 {
+                let out: u8[] = heap_alloc(32)
+                sha256_split(msg, cuts[k], out)
+                assert_eq(equal_bytes(out, want), 1)
+            }
+        }
+    }
+}
+
+test "hash vectors: SHA-512, all 11 of crypto_tests.cpp" {
+    let t = table_open(SHA512_VECTORS)
+    let mut ok = 0
+    for table_next(t) == 1 {
+        table_int(t)
+        let kind = table_tag(t)
+        let msg = vector_message(t, kind)
+        table_hex(t)
+        let want = table_hex(t)
+        let out: u8[64]
+        sha512_hash(msg, msg.len, out)
+        if equal_bytes(out[0:64], want) == 1 { ok = ok + 1 }
+    }
+    assert_eq(ok, 11)
+}
+
+test "hash vectors: HMAC-SHA256, all 9 of crypto_tests.cpp (RFC 4231 and long keys)" {
+    let t = table_open(HMAC_SHA256_VECTORS)
+    let mut ok = 0
+    for table_next(t) == 1 {
+        table_int(t)
+        let kind = table_tag(t)
+        let msg = vector_message(t, kind)
+        let key = table_hex(t)
+        let want = table_hex(t)
+        let out: u8[32]
+        hmac_sha256(key, key.len, msg, msg.len, out)
+        if equal_bytes(out[0:32], want) == 1 { ok = ok + 1 }
+    }
+    assert_eq(ok, 9)
+}
+
+test "hash vectors: SipHash-2-4, all 146 of siphash.json" {
+    let t = table_open(SIPHASH_VECTORS)
+    let mut ok = 0
+    for table_next(t) == 1 {
+        let index = table_int(t)
+        let k0 = table_hex64(t)
+        let k1 = table_hex64(t)
+        let msg = table_hex(t)
+        let want = table_hex64(t)
+        if siphash24(k0, k1, msg) == want { ok = ok + 1 } else {
+            print_int(index)
+            print(" <- siphash.json index differs\n")
+        }
+    }
+    assert_eq(table_bad(t), 0)
+    assert_eq(ok, 146)
+}
+

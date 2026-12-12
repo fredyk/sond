@@ -1,0 +1,35 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// engine/sond-engine.snd: the Sond container engine daemon (RFC-0021). Serves the Docker Engine
+// API on a unix socket, mode 0600, until it is killed.
+//
+//   sondc engine/sond-engine.snd -o sond-engine
+//   sond-engine [SOCKET]          default /run/sond-engine.sock
+//   DOCKER_HOST=unix:///run/sond-engine.sock docker version
+//
+// Exit status: 1 when the socket cannot be made, 2 when accept stops working.
+
+include "any/cloud/engine/server.snd"
+
+let ENGINE_DEFAULT_SOCKET: string = "/run/sond-engine.sock"
+
+// The socket path: the first argument, or ENGINE_DEFAULT_SOCKET.
+fn engine_socket_arg() -> *Bytes {
+    if argc() < 2 { return bytes_from_str(ENGINE_DEFAULT_SOCKET) }
+    let p = argv(1)
+    let out = bytes_new()
+    let mut i = 0
+    for *((p + i) as *u8) != 0 {
+        bytes_push(out, *((p + i) as *u8))
+        i = i + 1
+    }
+    out
+}
+
+fn main() -> i64 {
+    let lsn = engine_listen(engine_socket_arg())
+    if lsn < 0 { return 1 }
+    engine_serve(engine_new(), lsn)
+    2
+}

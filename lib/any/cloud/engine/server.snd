@@ -1,0 +1,156 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// lib/any/cloud/engine/server.snd: the unix socket of the Sond engine (RFC-0021). It listens on a
+// path given as bytes, with mode 0600 (the socket is root-equivalent: only its owner may connect),
+// and answers one request per connection with lib/any/cloud/engine/api.snd. No TCP listener.
+//
+// API:
+//   engine_sockaddr_len(path) -> addrlen | -ENAMETOOLONG
+//   engine_sockaddr_fill(sa, path)                            sa: u8[110]
+//   engine_listen(path) -> listening descriptor | -errno     replaces a stale socket file
+//   engine_serve_one(e, lsn) -> 0 | -errno                    accept, read, answer, close
+//   engine_serve(e, lsn) -> never returns while accept works
+//
+// A connection that stays silent is dropped after ENGINE_RECV_TIMEOUT_S seconds (SO_RCVTIMEO), so
+// one stalled client cannot hold the engine. A request that ends before its head and body are
+// whole, or grows past ENGINE_MAX_REQUEST, is a 400.
+
+unsafe
+
+include "any/cloud/engine/api.snd"
+include "x86_64/linux/unix-socket.snd"
+
+let ENGINE_SYS_umask = 95
+let ENGINE_SOL_SOCKET = 1
+let ENGINE_SO_RCVTIMEO = 20
+let ENGINE_RECV_TIMEOUT_S = 5
+let ENGINE_BACKLOG = 64
+let ENGINE_MAX_REQUEST = 16842752
+let ENGINE_SUN_PATH_MAX = 107
+let ENGINE_ENAMETOOLONG = 36
+let ENGINE_EINTR = 4
+
+// The length of the sockaddr_un of `path` (2 + path + NUL), or -ENAMETOOLONG when the path does
+// not fit sun_path. Writes nothing.
+pub fn engine_sockaddr_len(path: Bytes) -> i64 {
+    let n = bytes_len(path)
+    if n > ENGINE_SUN_PATH_MAX { return 0 - ENGINE_ENAMETOOLONG }
+    2 + n + 1
+}
+
+// Writes the sockaddr_un of `path` into `sa`. Call engine_sockaddr_len first: a longer path is cut.
+pub fn engine_sockaddr_fill(sa: u8[110], path: Bytes) {
+    let n = bytes_len(path)
+    sa[0] = UDS_AF_UNIX
+    sa[1] = 0
+    for i in 0..108 {
+        if i < n && i < ENGINE_SUN_PATH_MAX {
+            sa[2 + i] = bytes_get(path, i)
+        } else {
+            sa[2 + i] = 0
+        }
+    }
+}
+
+// socket, bind under umask 0177 (so the socket is born 0600), listen, for the sockaddr already at
+// `addr` (`addrlen` bytes). Returns the listening descriptor, or -errno. The address comes in as an
+// integer, as in unix_socket_connect (lib/x86_64/linux/unix-socket.snd): see
+// lib/any/syscall_result_stack_view_repro_test.snd for why the syscalls are not made where the
+// sockaddr lives.
+fn engine_bind_listen(addr: u8[], addrlen: i64) -> i64 {
+    unsafe {
+        let lsn = syscall(SYS_socket, UDS_AF_UNIX, UDS_SOCK_STREAM, 0)
+        if lsn < 0 { return lsn }
+        let old = syscall(ENGINE_SYS_umask, 127)
+        let b = syscall(SYS_bind, lsn, addr, addrlen)
+        syscall(ENGINE_SYS_umask, old)
+    }
+    if b < 0 {
+        unsafe { syscall(SYS_close, lsn) }
+        return b
+    }
+    unsafe { let l = syscall(SYS_listen, lsn, ENGINE_BACKLOG) }
+    if l < 0 {
+        unsafe { syscall(SYS_close, lsn) }
+        return l
+    }
+    lsn
+}
+
+// A listening unix socket at `path`, created with mode 0600, or -errno. A file already at the
+// path (the socket of an engine that is gone) is removed first.
+pub fn engine_listen(path: Bytes) -> i64 {
+    let salen = engine_sockaddr_len(path)
+    if salen < 0 { return salen }
+    let cpath = bytes_new()
+    bytes_append(cpath, path)
+    bytes_push(cpath, 0)
+    let cp: u8[] = bytes_data(cpath)
+    unsafe { syscall(SYS_unlink, cp) }
+    let sa: u8[110]
+    engine_sockaddr_fill(sa, path)
+    engine_bind_listen(sa, salen)
+}
+
+// A receive timeout of ENGINE_RECV_TIMEOUT_S seconds on `afd`; 0 or -errno.
+fn engine_set_recv_timeout(afd: i64) -> i64 {
+    let tv: u8[16]
+    for i in 0..16 { tv[i] = 0 }
+    tv[0] = ENGINE_RECV_TIMEOUT_S
+    // setsockopt(afd, SOL_SOCKET, SO_RCVTIMEO) with the struct timeval at `addr`; 0 or -errno. The
+    // address comes in as an integer for the reason engine_bind_listen gives.
+    let engine_rcvtimeo_at = fn(afd: i64, addr: u8[]) -> i64 {
+        unsafe { syscall(SYS_setsockopt, afd, ENGINE_SOL_SOCKET, ENGINE_SO_RCVTIMEO, addr, 16) }
+    }
+    engine_rcvtimeo_at(afd, tv)
+}
+
+// Reads one request: stops once it is complete, at the end of the stream, at the receive
+// timeout, or past ENGINE_MAX_REQUEST bytes. The caller tells a whole request from a cut one with
+// engine_request_complete.
+fn engine_read_request(f: fd) -> *Bytes {
+    let raw = bytes_new()
+    let buf: u8[4096]
+    let mut open = 1
+    for open == 1 && engine_request_complete(raw) == 0 {
+        let got = unix_recv(f, buf, 4096)
+        if got <= 0 {
+            open = 0
+        } else {
+            for i in 0..4096 {
+                if i < got { bytes_push(raw, buf[i]) }
+            }
+            if bytes_len(raw) > ENGINE_MAX_REQUEST { open = 0 }
+        }
+    }
+    raw
+}
+
+// Accepts one connection on `lsn`, answers its request and closes it. Returns 0, or the accept
+// error (-errno).
+pub fn engine_serve_one(e: Engine, lsn: i64) -> i64 {
+    unsafe { let afd = syscall(SYS_accept, lsn, 0, 0) }
+    if afd < 0 { return afd }
+    engine_set_recv_timeout(afd)
+    let f = fd_from_int(afd)
+    let raw = engine_read_request(f)
+    let resp = if engine_request_complete(raw) == 1 {
+        engine_handle(e, raw)
+    } else {
+        engine_error("400 Bad Request", bytes_from_str("incomplete or oversized request"))
+    }
+    unix_send_all(f, bytes_data(resp), bytes_len(resp))
+    unix_close(f)
+    0
+}
+
+// Serves connections one after another for as long as accept works (EINTR is retried).
+// Returns the accept error that stopped it.
+pub fn engine_serve(e: Engine, lsn: i64) -> i64 {
+    let mut r = 0
+    for r == 0 || r == 0 - ENGINE_EINTR {
+        r = engine_serve_one(e, lsn)
+    }
+    r
+}

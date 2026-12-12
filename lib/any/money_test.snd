@@ -1,0 +1,256 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Tests for lib/any/money.snd (RFC-0022 section 3.5): allocation without losing or creating a
+// cent, tax from net and from gross, and currency conversion with an explicit rate and rounding.
+//
+// The allocation is checked two ways: worked cases whose answer is the largest-remainder
+// (Hamilton) method done by hand, and a property run over 400 generated cases that asserts the
+// two invariants for every one of them: the shares add up to the total EXACTLY, and every share
+// is the exact proportional share rounded down or that plus one unit.
+
+include "money.snd"
+include "x86_64/linux/testing.snd"
+
+// One step of a 64-bit linear congruential generator (Knuth's MMIX constants). Deterministic, so
+// a failing case is the same case on every run and every machine.
+wrapping fn lcg_next(x: i64) -> i64 {
+    x * 6364136223846793005 + 1442695040888963407
+}
+
+// A non-negative pseudo-random number below `bound` from the generator state `x`.
+fn lcg_below(x: i64, bound: i64) -> i64 {
+    if bound <= 0 { return 0 }
+    (x >>> 33) % bound
+}
+
+// The sum of the first n entries of `s`.
+fn sum_of(s: i64[], n: i64) -> i64 {
+    let mut t = 0
+    let mut i = 0
+    for i < n && i < s.len {
+        t = t + s[i]
+        i = i + 1
+    }
+    t
+}
+
+test "allocate 5 cents in the ratio 3:7 gives 2 and 3, as in Fowler's example" {
+    let rb: i64[2] = {3, 7}
+    let ob: i64[2]
+    let r: i64[] = rb[0:2]
+    let o: i64[] = ob[0:2]
+    assert_eq(money_allocate(5, r, o), DEC_OK)
+    assert_eq(o[0], 2)
+    assert_eq(o[1], 3)
+}
+
+test "allocate 1.00 in three equal parts gives 0.34, 0.33, 0.33" {
+    let rb: i64[3] = {1, 1, 1}
+    let ob: i64[3]
+    let r: i64[] = rb[0:3]
+    let o: i64[] = ob[0:3]
+    assert_eq(money_allocate(100, r, o), DEC_OK)
+    assert_eq(o[0], 34)
+    assert_eq(o[1], 33)
+    assert_eq(o[2], 33)
+}
+
+test "a negative total is allocated as the mirror of the positive one" {
+    let rb: i64[3] = {1, 1, 1}
+    let ob: i64[3]
+    let r: i64[] = rb[0:3]
+    let o: i64[] = ob[0:3]
+    assert_eq(money_allocate(-100, r, o), DEC_OK)
+    assert_eq(o[0], -34)
+    assert_eq(o[1], -33)
+    assert_eq(o[2], -33)
+}
+
+test "the leftover cent goes to the largest remainder, not to the first share" {
+    let rb: i64[3] = {2, 3, 5}
+    let ob: i64[3]
+    let r: i64[] = rb[0:3]
+    let o: i64[] = ob[0:3]
+    assert_eq(money_allocate(11, r, o), DEC_OK)
+    assert_eq(o[0], 2)
+    assert_eq(o[1], 3)
+    assert_eq(o[2], 6)
+}
+
+test "equal remainders are broken by the lowest index, so the result is deterministic" {
+    let rb: i64[3] = {1, 1, 4}
+    let ob: i64[3]
+    let r: i64[] = rb[0:3]
+    let o: i64[] = ob[0:3]
+    assert_eq(money_allocate(10, r, o), DEC_OK)
+    assert_eq(o[0], 2)
+    assert_eq(o[1], 2)
+    assert_eq(o[2], 6)
+}
+
+test "a zero ratio receives nothing and an exact split needs no leftover" {
+    let rb: i64[3] = {0, 1, 4}
+    let ob: i64[3]
+    let r: i64[] = rb[0:3]
+    let o: i64[] = ob[0:3]
+    assert_eq(money_allocate(10, r, o), DEC_OK)
+    assert_eq(o[0], 0)
+    assert_eq(o[1], 2)
+    assert_eq(o[2], 8)
+}
+
+test "allocate refuses no ratios, a negative ratio, a zero sum and a short output" {
+    let rb: i64[2] = {1, -1}
+    let ob: i64[2]
+    let none: i64[] = rb[0:0]
+    let o: i64[] = ob[0:2]
+    assert_eq(money_allocate(10, none, o), DEC_BAD_INPUT)
+    let neg: i64[] = rb[0:2]
+    assert_eq(money_allocate(10, neg, o), DEC_BAD_INPUT)
+    let zb: i64[2] = {0, 0}
+    let zero: i64[] = zb[0:2]
+    assert_eq(money_allocate(10, zero, o), DEC_DIV_ZERO)
+    let ok: i64[] = rb[0:1]
+    let short: i64[] = ob[0:0]
+    assert_eq(money_allocate(10, ok, short), DEC_BAD_INPUT)
+}
+
+test "allocate refuses the minimum and a ratio sum that overflows" {
+    let rb: i64[2] = {9223372036854775807, 1}
+    let ob: i64[2]
+    let r: i64[] = rb[0:2]
+    let o: i64[] = ob[0:2]
+    assert_eq(money_allocate(10, r, o), DEC_OVERFLOW)
+    let one: i64[] = rb[1:2]
+    assert_eq(money_allocate(DEC_I64_MIN, one, o), DEC_OVERFLOW)
+}
+
+// Runs one generated allocation and returns 1 when both invariants hold: the shares sum to the
+// total, and each share is its exact proportional share rounded down, or that plus one unit (with
+// the sign of the total).
+fn allocation_holds(total: i64, r: i64[], o: i64[], n: i64) -> i64 {
+    if money_allocate(total, r, o) != DEC_OK { return 0 }
+    if sum_of(o, n) != total { return 0 }
+    let s = sum_of(r, n)
+    let mag = if total < 0 { 0 - total } else { total }
+    let mut i = 0
+    for i < n && i < r.len && i < o.len {
+        let q = dec_muldiv_round(mag, r[i], s, RoundDown)
+        let share = if total < 0 { 0 - o[i] } else { o[i] }
+        if share != q.value && share != q.value + 1 { return 0 }
+        i = i + 1
+    }
+    1
+}
+
+test "property: 400 generated allocations never lose or create a unit" {
+    let rb: i64[8]
+    let ob: i64[8]
+    let mut x = 20261212
+    let mut k = 0
+    let mut bad = 0
+    for k < 400 {
+        x = lcg_next(x)
+        let n = 1 + lcg_below(x, 8)
+        if n >= 1 && n <= 8 {
+            let r: i64[] = rb[0:n]
+            let o: i64[] = ob[0:n]
+            let mut i = 0
+            for i < n && i < r.len {
+                x = lcg_next(x)
+                r[i] = lcg_below(x, 1000)
+                i = i + 1
+            }
+            if sum_of(r, n) == 0 && r.len > 0 { r[0] = 1 }
+            x = lcg_next(x)
+            let total = lcg_below(x, 2000001) - 1000000
+            if allocation_holds(total, r, o, n) == 0 { bad = bad + 1 }
+        } else {
+            bad = bad + 1
+        }
+        k = k + 1
+    }
+    assert_eq(bad, 0)
+}
+
+test "property: huge totals and ratios go through the 128-bit path and still sum exactly" {
+    let rb: i64[4]
+    let ob: i64[4]
+    let mut x = 77
+    let mut k = 0
+    let mut bad = 0
+    for k < 100 {
+        x = lcg_next(x)
+        let n = 1 + lcg_below(x, 4)
+        if n >= 1 && n <= 4 {
+            let r: i64[] = rb[0:n]
+            let o: i64[] = ob[0:n]
+            let mut i = 0
+            for i < n && i < r.len {
+                x = lcg_next(x)
+                r[i] = 1 + lcg_below(x, 1000000000)
+                i = i + 1
+            }
+            x = lcg_next(x)
+            let total = 4000000000000000000 + lcg_below(x, 1000000000)
+            if allocation_holds(total, r, o, n) == 0 { bad = bad + 1 }
+        } else {
+            bad = bad + 1
+        }
+        k = k + 1
+    }
+    assert_eq(bad, 0)
+}
+
+test "tax from net: 33.33 at 21 percent is 7.00, gross 40.33" {
+    let t = money_tax(3333, 21, 100, RoundHalfEven)
+    assert_eq(t.err, DEC_OK)
+    assert_eq(t.value, 700)
+    let g = money_gross_from_net(3333, 21, 100, RoundHalfEven)
+    assert_eq(g.value, 4033)
+}
+
+test "net from gross: 40.33 at 21 percent is back to 33.33, 121.00 to 100.00" {
+    let a = money_net_from_gross(4033, 21, 100, RoundHalfEven)
+    assert_eq(a.value, 3333)
+    let b = money_net_from_gross(12100, 21, 100, RoundExact)
+    assert_eq(b.err, DEC_OK)
+    assert_eq(b.value, 10000)
+}
+
+test "net from gross refuses a rate whose denominator is zero or negative" {
+    let a = money_net_from_gross(100, 21, 0, RoundHalfEven)
+    assert_eq(a.err, DEC_BAD_INPUT)
+    let b = money_tax(100, 21, -100, RoundHalfEven)
+    assert_eq(b.err, DEC_BAD_INPUT)
+}
+
+test "a rounding mode is part of the tax: 0.10 at 21 percent is 0.02 or 0.03" {
+    let down = money_tax(10, 21, 100, RoundHalfEven)
+    assert_eq(down.value, 2)
+    let up = money_tax(10, 21, 100, RoundUp)
+    assert_eq(up.value, 3)
+}
+
+test "convert 100.00 EUR at 1.0832 is 108.32 USD" {
+    let r = money_convert(10000, 2, 2, 10832, 4, RoundHalfEven)
+    assert_eq(r.err, DEC_OK)
+    assert_eq(r.value, 10832)
+}
+
+test "convert across exponents: 12.34 EUR at 162.53 is 2006 JPY, 1000 JPY at 0.00205 is 2.050 KWD" {
+    let a = money_convert(1234, 2, 0, 16253, 2, RoundHalfEven)
+    assert_eq(a.value, 2006)
+    let b = money_convert(1000, 0, 3, 205, 5, RoundHalfEven)
+    assert_eq(b.value, 2050)
+}
+
+test "convert refuses a non-positive rate and exponents past the decimal core" {
+    let a = money_convert(100, 2, 2, 0, 4, RoundHalfEven)
+    assert_eq(a.err, DEC_BAD_INPUT)
+    let b = money_convert(100, 2, 2, 10832, 17, RoundHalfEven)
+    assert_eq(b.err, DEC_BAD_SCALE)
+    let c = money_convert(100, 2, 19, 10832, 4, RoundHalfEven)
+    assert_eq(c.err, DEC_BAD_SCALE)
+}

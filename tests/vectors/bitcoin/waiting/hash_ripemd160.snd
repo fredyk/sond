@@ -1,0 +1,23 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Waiting for ripemd160: RIPEMD-160 over the 10 vectors of crypto_tests.cpp. Included by lib/any/hash_vectors_test.snd only with
+// --feature=waiting_for_ripemd160, so these tests compile once the primitive exists in lib/.
+// Kept out of the host file because the compiler counts every `test` block of the spliced
+// source, gated or not, while a gated-out include is never spliced.
+
+test "hash vectors: RIPEMD-160, all 10 of crypto_tests.cpp (waiting for ripemd160_hash)" {
+    let t = table_open(RIPEMD160_VECTORS)
+    let mut ok = 0
+    for table_next(t) == 1 {
+        table_int(t)
+        let kind = table_tag(t)
+        let msg = vector_message(t, kind)
+        table_hex(t)
+        let want = table_hex(t)
+        let out: u8[] = heap_alloc(20)
+        ripemd160_hash(msg, out)
+        if equal_bytes(out, want) == 1 { ok = ok + 1 }
+    }
+    assert_eq(ok, 10)
+}

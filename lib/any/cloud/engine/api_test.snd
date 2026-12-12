@@ -1,0 +1,201 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Tests for lib/any/cloud/engine/api.snd, the Docker Engine API of the Sond engine (RFC-0021).
+// Everything here is bytes in, bytes out: a raw request goes to engine_handle and the response is
+// decoded with the Docker client's own HTTP decoder (http1-client.snd) and JSON readers
+// (docker.snd), so these tests and the client agree on the wire format. No socket is opened; the
+// socket path is tested end to end by ci/engine-conformance.snd.
+
+include "any/cloud/engine/api.snd"
+include "any/cloud/docker.snd"
+include "x86_64/linux/testing.snd"
+
+fn t_req(text: string) -> *Bytes {
+    bytes_from_str(text)
+}
+
+// The decoded response to the raw request `text`.
+fn t_call(text: string) -> *H1Response {
+    let e = engine_new()
+    let raw = engine_handle(e, t_req(text))
+    let r = h1_response_new()
+    h1_parse_response(raw, r)
+    r
+}
+
+fn t_raw(text: string) -> *Bytes {
+    engine_handle(engine_new(), t_req(text))
+}
+
+fn t_is(b: Bytes, s: string) -> i64 {
+    bytes_eq(b, bytes_from_str(s))
+}
+
+// ── request parsing ─────────────────────────────────────────────────────────────
+
+test "a request splits into method, path, query and the API version of its prefix" {
+    let q = engine_parse_request(t_req("GET /v1.46/containers/json?all=1 HTTP/1.1\r\nHost: docker\r\n\r\n"))
+    assert_eq(q.ok, 1)
+    assert_eq(t_is(q.method, "GET"), 1)
+    assert_eq(t_is(q.path, "/containers/json"), 1)
+    assert_eq(t_is(q.query, "all=1"), 1)
+    assert_eq(t_is(q.version, "1.46"), 1)
+}
+
+test "a path with no version prefix keeps its path and has an empty version" {
+    let q = engine_parse_request(t_req("GET /_ping HTTP/1.1\r\n\r\n"))
+    assert_eq(q.ok, 1)
+    assert_eq(t_is(q.path, "/_ping"), 1)
+    assert_eq(bytes_len(q.query), 0)
+    assert_eq(bytes_len(q.version), 0)
+}
+
+test "the body is the Content-Length bytes after the head" {
+    let q = engine_parse_request(t_req("POST /containers/create HTTP/1.1\r\nContent-Type: application/json\r\ncontent-length: 7\r\n\r\n{\"a\":1}"))
+    assert_eq(q.ok, 1)
+    assert_eq(t_is(q.body, "{\"a\":1}"), 1)
+}
+
+test "a request is complete only once its head and its whole body have arrived" {
+    assert_eq(engine_request_complete(t_req("GET /_ping HTTP/1.1\r\nHost: x\r\n")), 0)
+    assert_eq(engine_request_complete(t_req("GET /_ping HTTP/1.1\r\nHost: x\r\n\r\n")), 1)
+    assert_eq(engine_request_complete(t_req("POST /x HTTP/1.1\r\nContent-Length: 4\r\n\r\nab")), 0)
+    assert_eq(engine_request_complete(t_req("POST /x HTTP/1.1\r\nContent-Length: 4\r\n\r\nabcd")), 1)
+}
+
+test "a request line that is not METHOD SP TARGET SP HTTP/x is not ok" {
+    assert_eq(engine_parse_request(t_req("garbage\r\n\r\n")).ok, 0)
+    assert_eq(engine_parse_request(t_req("GET /_ping\r\n\r\n")).ok, 0)
+    assert_eq(engine_parse_request(t_req("GET /_ping FTP/1.0\r\n\r\n")).ok, 0)
+}
+
+test "a header value is found without case, and a missing header is empty" {
+    let raw = t_req("GET / HTTP/1.1\r\nHost: docker\r\nX-Thing:  v1 \r\n\r\n")
+    assert_eq(t_is(engine_header(raw, "x-thing"), "v1"), 1)
+    assert_eq(t_is(engine_header(raw, "host"), "docker"), 1)
+    assert_eq(bytes_len(engine_header(raw, "absent")), 0)
+}
+
+// ── /_ping ──────────────────────────────────────────────────────────────────────
+
+test "GET /_ping answers 200 OK with the API version and OS headers Docker sends" {
+    let raw = t_raw("GET /_ping HTTP/1.1\r\nHost: docker\r\n\r\n")
+    let r = h1_response_new()
+    h1_parse_response(raw, r)
+    assert_eq(r.err, 0)
+    assert_eq(r.status, 200)
+    assert_eq(t_is(r.body, "OK"), 1)
+    assert_eq(t_is(engine_header(raw, "api-version"), "1.46"), 1)
+    assert_eq(t_is(engine_header(raw, "content-type"), "text/plain; charset=utf-8"), 1)
+    assert_eq(t_is(engine_header(raw, "docker-experimental"), "false"), 1)
+    assert_eq(t_is(engine_header(raw, "ostype"), "linux"), 1)
+    assert_eq(t_is(engine_header(raw, "cache-control"), "no-cache, no-store, must-revalidate"), 1)
+    assert_eq(t_is(engine_header(raw, "server"), "sond-engine/0.1.0 (linux)"), 1)
+    assert_eq(t_is(engine_header(raw, "connection"), "close"), 1)
+}
+
+test "HEAD /_ping has the same headers and no body" {
+    let raw = t_raw("HEAD /_ping HTTP/1.1\r\n\r\n")
+    let r = h1_response_new()
+    h1_parse_response(raw, r)
+    assert_eq(r.status, 200)
+    assert_eq(bytes_len(r.body), 0)
+    assert_eq(t_is(engine_header(raw, "content-length"), "0"), 1)
+    assert_eq(t_is(engine_header(raw, "api-version"), "1.46"), 1)
+}
+
+test "a versioned /_ping answers like the bare one" {
+    let r = t_call("GET /v1.41/_ping HTTP/1.1\r\n\r\n")
+    assert_eq(r.status, 200)
+    assert_eq(t_is(r.body, "OK"), 1)
+}
+
+// ── /version and /info ──────────────────────────────────────────────────────────
+
+test "GET /version reports the engine and API versions, OS and architecture" {
+    let raw = t_raw("GET /v1.46/version HTTP/1.1\r\n\r\n")
+    let r = h1_response_new()
+    h1_parse_response(raw, r)
+    assert_eq(r.status, 200)
+    assert_eq(t_is(engine_header(raw, "content-type"), "application/json"), 1)
+    assert_eq(t_is(docker_json_string(r.body, "Version"), "0.1.0"), 1)
+    assert_eq(t_is(docker_json_string(r.body, "ApiVersion"), "1.46"), 1)
+    assert_eq(t_is(docker_json_string(r.body, "MinAPIVersion"), "1.24"), 1)
+    assert_eq(t_is(docker_json_string(r.body, "Os"), "linux"), 1)
+    assert_eq(t_is(docker_json_string(r.body, "Arch"), "amd64"), 1)
+    assert(bytes_len(docker_json_string(r.body, "KernelVersion")) > 0)
+}
+
+test "GET /info reports no containers or images yet, the OS, the server version and the runtime" {
+    let r = t_call("GET /info HTTP/1.1\r\n\r\n")
+    assert_eq(r.status, 200)
+    assert_eq(docker_json_int(r.body, "Containers", 0 - 1), 0)
+    assert_eq(docker_json_int(r.body, "ContainersRunning", 0 - 1), 0)
+    assert_eq(docker_json_int(r.body, "ContainersPaused", 0 - 1), 0)
+    assert_eq(docker_json_int(r.body, "ContainersStopped", 0 - 1), 0)
+    assert_eq(docker_json_int(r.body, "Images", 0 - 1), 0)
+    assert_eq(t_is(docker_json_string(r.body, "OSType"), "linux"), 1)
+    assert_eq(t_is(docker_json_string(r.body, "Architecture"), "x86_64"), 1)
+    assert_eq(t_is(docker_json_string(r.body, "ServerVersion"), "0.1.0"), 1)
+    assert_eq(t_is(docker_json_string(r.body, "DefaultRuntime"), "runc"), 1)
+    assert(bytes_len(docker_json_string(r.body, "Name")) > 0)
+    assert(bytes_len(docker_json_string(r.body, "KernelVersion")) > 0)
+}
+
+// Red until lib/any/global_const_slice_end_repro_test.snd is fixed: NCPU and MemTotal come from
+// lib/x86_64/linux/cgroup.snd, which this compiler refuses for that bug, so engine_new cannot use it.
+test "GET /info reports the host's CPUs and memory as cgroup.snd reads them" {
+    let r = t_call("GET /info HTTP/1.1\r\n\r\n")
+    assert(docker_json_int(r.body, "NCPU", 0) >= 1)
+    assert(docker_json_int(r.body, "MemTotal", 0) > 0)
+}
+
+// ── /containers/json ────────────────────────────────────────────────────────────
+
+test "GET /containers/json is an empty JSON list, with or without all=1" {
+    let a = t_call("GET /containers/json HTTP/1.1\r\n\r\n")
+    assert_eq(a.status, 200)
+    assert_eq(t_is(a.body, "[]"), 1)
+    let b = t_call("GET /v1.46/containers/json?all=1 HTTP/1.1\r\n\r\n")
+    assert_eq(b.status, 200)
+    assert_eq(t_is(b.body, "[]"), 1)
+}
+
+// ── errors ──────────────────────────────────────────────────────────────────────
+
+test "an unknown route is 404 with Docker's page not found message" {
+    let r = t_call("GET /nope HTTP/1.1\r\n\r\n")
+    assert_eq(r.status, 404)
+    assert_eq(t_is(docker_json_string(r.body, "message"), "page not found"), 1)
+}
+
+test "a known path with the wrong method is 404 too" {
+    let r = t_call("DELETE /version HTTP/1.1\r\n\r\n")
+    assert_eq(r.status, 404)
+}
+
+test "a client version above the maximum is 400 with Docker's message" {
+    let r = t_call("GET /v1.99/version HTTP/1.1\r\n\r\n")
+    assert_eq(r.status, 400)
+    assert_eq(t_is(docker_json_string(r.body, "message"), "client version 1.99 is too new. Maximum supported API version is 1.46"), 1)
+}
+
+test "a client version below the minimum is 400 with Docker's message" {
+    let r = t_call("GET /v1.12/version HTTP/1.1\r\n\r\n")
+    assert_eq(r.status, 400)
+    assert_eq(t_is(docker_json_string(r.body, "message"), "client version 1.12 is too old. Minimum supported API version is 1.24, please upgrade your client to a newer version"), 1)
+}
+
+test "a malformed request is 400" {
+    let r = t_call("garbage\r\n\r\n")
+    assert_eq(r.status, 400)
+}
+
+test "API versions compare by major then minor, not as text" {
+    assert_eq(engine_version_code(bytes_from_str("1.46")), 1046)
+    assert_eq(engine_version_code(bytes_from_str("1.9")), 1009)
+    assert_eq(engine_version_code(bytes_from_str("2.0")), 2000)
+    assert_eq(engine_version_code(bytes_from_str("x.1")), 0 - 1)
+    assert_eq(engine_version_code(bytes_from_str("1")), 0 - 1)
+}

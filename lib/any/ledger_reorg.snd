@@ -1,0 +1,71 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Block disconnection for the ledger of lib/any/ledger_utxo.snd: undoing a connected block with
+// the undo data its connection recorded, so a reorganisation gives back exactly the coin set the
+// block was connected to.
+//
+// The contract is Bitcoin Core's DisconnectBlock / ApplyTxInUndo (validation.cpp):
+//   DISCONNECT_OK       every output was found as created and every spent coin came back
+//   DISCONNECT_UNCLEAN  done, but an output was missing or different, or a restored coin was
+//                       already there (it is replaced, never duplicated)
+//   DISCONNECT_FAILED   the undo data does not fit the block; nothing is changed
+// The code is Sond's own. Like connection, it works on a copy and replaces the ledger's coin
+// set only at the end.
+
+include "ledger_utxo.snd"
+
+let DISCONNECT_UNCLEAN = 30
+let DISCONNECT_FAILED = 31
+
+// Disconnects block `b`, the last one connected, using its undo data `u`.
+pub fn ledger_disconnect_block(l: *Ledger, b: Block, u: Undo) -> i64 {
+    let n = block_ntx(b)
+    if undo_tx_count(u) + 1 != n { return DISCONNECT_FAILED }
+    // Every transaction's undo count must match its inputs before anything is touched.
+    let mut total = 0
+    for i in 0..n {
+        if i > 0 {
+            let k = undo_inputs_of(u, i - 1)
+            if k != tx_input_count(block_tx_at(b, i)) { return DISCONNECT_FAILED }
+            total = total + k
+        }
+    }
+    if total != undo_coin_count(u) { return DISCONNECT_FAILED }
+    let w = ledger_clone(l)
+    let mut clean = 1
+    let mut pos = total
+    for step in 0..n {
+        let i = n - 1 - step
+        let t = block_tx_at(b, i)
+        let coinbase = if i == 0 { 1 } else { 0 }
+        // The outputs this transaction created must be there, exactly as created.
+        for o in 0..tx_output_count(t) {
+            let c = ledger_find(w, tx_id(t), o)
+            if c < 0 {
+                clean = 0
+            } else {
+                if ledger_coin_value_at(w, c) != tx_output_value(t, o) { clean = 0 }
+                if ledger_coin_height_at(w, c) != block_height(b) { clean = 0 }
+                if ledger_coin_coinbase_at(w, c) != coinbase { clean = 0 }
+                ledger_spend_coin(w, tx_id(t), o)
+            }
+        }
+        // The coins it spent come back, from the undo data.
+        if i > 0 {
+            let k = tx_input_count(t)
+            pos = pos - k
+            for j in 0..k {
+                let at = pos + j
+                let txid = tx_input_txid(t, j)
+                let nn = tx_input_n(t, j)
+                if ledger_have(w, txid, nn) == 1 { clean = 0 }
+                let cb_flag = if undo_coin_word(u, at, 4) == 1 { COIN_COINBASE } else { 0 }
+                let flags = COIN_OVERWRITE + cb_flag
+                ledger_add_coin(w, txid, nn, undo_coin_word(u, at, 2), undo_coin_word(u, at, 3), flags)
+            }
+        }
+    }
+    l.coins = w.coins
+    if clean == 1 { LEDGER_OK } else { DISCONNECT_UNCLEAN }
+}

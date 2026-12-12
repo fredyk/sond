@@ -1,0 +1,159 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// lib/any/cloud/fake_engine.snd: the transport and HTTP pieces of a fake container-engine API for
+// the tests of lib/any/cloud/docker.snd and lib/any/cloud/podman.snd. A test file makes its own
+// spawn, serve and route (they differ per API), and uses these to listen, read a request, match
+// its method and path, and reply. Nothing here knows a route.
+//
+// API:
+//   fake_listen(path) -> listening fd | -1
+//   fake_read_request(afd) -> *Bytes        the whole request (head and Content-Length body)
+//   fake_method(raw), fake_path(raw) (no query), fake_body(raw), fake_has(hay, needle)
+//   fake_is(b, s) -> 1 when the bytes equal s
+//   fake_reply(status, ctype, body), fake_json(status, text), fake_chunked(body), fake_frame(out, kind, text)
+
+unsafe
+
+include "any/cloud/http1-client.snd"
+include "x86_64/linux/bytes.snd"
+include "x86_64/linux/unix-socket.snd"
+
+// A listening unix socket at `path`, or -1.
+fn fake_listen(path: string) -> i64 {
+    unsafe {
+        syscall(SYS_unlink, path.utf8)
+        let sa: u8[110]
+        let salen = unix_sockaddr_len(path)
+        unix_sockaddr_fill(sa, path)
+        let lsn = syscall(SYS_socket, 1, 1, 0)
+        if lsn < 0 { return 0 - 1 }
+        if syscall(SYS_bind, lsn, sa, salen) < 0 { return 0 - 1 }
+        if syscall(SYS_listen, lsn, 8) < 0 { return 0 - 1 }
+    }
+    lsn
+}
+
+fn fake_content_length(raw: Bytes, head_end: i64) -> i64 {
+    let mut len = 0
+    let mut pos = h1_line_end(raw, 0) + 2
+    for pos < head_end {
+        let le = h1_line_end(raw, pos)
+        let colon = h1_index_of(raw, 58, pos, le)
+        if colon > 0 {
+            if h1_name_is(raw, pos, colon, "content-length") == 1 {
+                len = h1_decimal(raw, h1_skip_blanks(raw, colon + 1, le), le)
+            }
+        }
+        pos = le + 2
+    }
+    len
+}
+
+fn fake_read_request(afd: i64) -> *Bytes {
+    let raw = bytes_new()
+    let buf: u8[4096]
+    // 1 once the request head and its Content-Length body are all in `raw`.
+    let fake_request_complete = fn(raw: *Bytes) -> i64 {
+        let head_end = h1_find_crlfcrlf(raw)
+        if head_end < 0 { return 0 }
+        if bytes_len(raw) >= head_end + 4 + fake_content_length(raw, head_end) { return 1 }
+        0
+    }
+    for fake_request_complete(raw) == 0 {
+        let r = unix_recv(fd_from_int(afd), buf, 4096)
+        if r <= 0 { return raw }
+        for i in 0..4096 {
+            if i < r { bytes_push(raw, buf[i]) }
+        }
+    }
+    raw
+}
+
+fn fake_method(raw: Bytes) -> *Bytes {
+    bytes_slice(raw, 0, bytes_index_of(raw, 32))
+}
+
+// The request target without its query string.
+fn fake_path(raw: Bytes) -> *Bytes {
+    let sp = bytes_index_of(raw, 32)
+    let se = bytes_index_of_from(raw, 32, sp + 1)
+    let q = bytes_index_of_from(raw, 63, sp + 1)
+    let stop = if q >= 0 && q < se { q } else { se }
+    bytes_slice(raw, sp + 1, stop)
+}
+
+fn fake_body(raw: Bytes) -> *Bytes {
+    let head_end = h1_find_crlfcrlf(raw)
+    bytes_slice(raw, head_end + 4, bytes_len(raw))
+}
+
+fn fake_is(b: Bytes, s: string) -> i64 {
+    bytes_eq(b, bytes_from_str(s))
+}
+
+// 1 if `needle` occurs in `hay`.
+fn fake_has(hay: Bytes, needle: string) -> i64 {
+    let n = bytes_len(hay)
+    let m = h1_len(needle)
+    let mut i = 0
+    for i + m <= n {
+        let mut k = 0
+        unsafe {
+            for k < m && bytes_get(hay, i + k) == *((needle.utf8 + k) as *u8) {
+                k = k + 1
+            }
+        }
+        if k == m { return 1 }
+        i = i + 1
+    }
+    0
+}
+
+fn fake_reply(status: string, ctype: string, body: Bytes) -> *Bytes {
+    let out = bytes_new()
+    bytes_append_str(out, "HTTP/1.1 ")
+    bytes_append_str(out, status)
+    bytes_append_str(out, "\r\nContent-Type: ")
+    bytes_append_str(out, ctype)
+    bytes_append_str(out, "\r\nContent-Length: ")
+    bytes_append_int(out, bytes_len(body))
+    bytes_append_str(out, "\r\nConnection: close\r\n\r\n")
+    bytes_append(out, body)
+    out
+}
+
+fn fake_json(status: string, text: string) -> *Bytes {
+    fake_reply(status, "application/json", bytes_from_str(text))
+}
+
+fn fake_hex(out: *Bytes, n: i64) {
+    if n >= 16 { fake_hex(out, n / 16) }
+    let d = n % 16
+    if d < 10 { bytes_push(out, 48 + d) } else { bytes_push(out, 87 + d) }
+}
+
+// A 200 response whose body is one chunk of `body` (Transfer-Encoding: chunked).
+fn fake_chunked(body: Bytes) -> *Bytes {
+    let out = bytes_new()
+    bytes_append_str(out, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+    fake_hex(out, bytes_len(body))
+    bytes_append_str(out, "\r\n")
+    bytes_append(out, body)
+    bytes_append_str(out, "\r\n0\r\n\r\n")
+    out
+}
+
+// One multiplexed stream frame: kind (1 stdout, 2 stderr), three zero bytes, a big-endian size.
+fn fake_frame(out: *Bytes, kind: i64, text: string) {
+    let n = h1_len(text)
+    bytes_push(out, kind)
+    bytes_push(out, 0)
+    bytes_push(out, 0)
+    bytes_push(out, 0)
+    bytes_push(out, (n >> 24) & 255)
+    bytes_push(out, (n >> 16) & 255)
+    bytes_push(out, (n >> 8) & 255)
+    bytes_push(out, n & 255)
+    bytes_append_str(out, text)
+}

@@ -1,0 +1,190 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Double SHA-256, transaction ids, Bitcoin's merkle root with its mutation flag, and blocks as
+// bytes: header, transactions, block hash, merkle check and weight.
+//
+// Follows Bitcoin Core (consensus/merkle.cpp ComputeMerkleRoot and BlockMerkleRoot,
+// primitives/block.h, validation.cpp CheckBlock's weight limit); the code is Sond's own.
+//
+// The mutation flag: Bitcoin's tree pairs the last hash of an odd level with itself, so a list
+// ending in a repeated pair has the same root as the list without it (CVE-2012-2459). The root
+// alone cannot tell them apart; merkle_root returns 1 whenever two hashes it pairs are equal, which
+// is what lets a node refuse the mutated block without condemning the honest one.
+
+include "ledger_tx.snd"
+include "any/crypto/hash/sha256.snd"
+include "x86_64/linux/heap.snd"
+include "x86_64/linux/vec.snd"
+
+// out (32 bytes) = SHA256(SHA256(msg)).
+pub fn sha256d(msg: u8[], out: u8[]) {
+    let once: u8[32]
+    sha256_hash(msg, msg.len, once)
+    let twice: u8[32]
+    sha256_hash(once, 32, twice)
+    for k in 0..out.len {
+        if k < 32 { out[k] = twice[k] }
+    }
+}
+
+
+// The merkle root of `n` 32-byte leaves into `out`; returns 1 when the tree paired two equal
+// hashes (a mutated list), else 0. No leaves give 32 zero bytes.
+pub fn merkle_root(leaves: u8[], n: i64, out: u8[]) -> i64 {
+    for k in 0..out.len {
+        if k < 32 { out[k] = 0 }
+    }
+    if n <= 0 { return 0 }
+    // A work copy with room for the duplicated last hash of a level.
+    let work = heap_alloc((n + 1) * 32)
+    for k in 0..n * 32 {
+        if k < leaves.len && k < work.len { work[k] = leaves[k] }
+    }
+    let pair = heap_alloc(64)
+    let h = heap_alloc(32)
+    let mut size = n
+    let mut mutated = 0
+    for size > 1 {
+        let mut pos = 0
+        for pos + 1 < size {
+            let equal32 = fn(b: u8[], i: i64, j: i64) -> i64 {
+                for k in 0..32 {
+                    let a = i * 32 + k
+                    let c = j * 32 + k
+                    if a >= 0 && a < b.len && c >= 0 && c < b.len {
+                        if b[a] != b[c] { return 0 }
+                    }
+                }
+                1
+            }
+            if equal32(work, pos, pos + 1) == 1 { mutated = 1 }
+            pos = pos + 2
+        }
+        if size % 2 == 1 {
+            for k in 0..32 {
+                let from = (size - 1) * 32 + k
+                let to = size * 32 + k
+                if from >= 0 && from < work.len && to >= 0 && to < work.len { work[to] = work[from] }
+            }
+            size = size + 1
+        }
+        let half = size / 2
+        for i in 0..half {
+            for k in 0..64 {
+                let from = i * 64 + k
+                if from >= 0 && from < work.len && k < pair.len { pair[k] = work[from] }
+            }
+            sha256d(pair, h)
+            for k in 0..32 {
+                let to = i * 32 + k
+                if to >= 0 && to < work.len && k < h.len { work[to] = h[k] }
+            }
+        }
+        size = half
+    }
+    for k in 0..32 {
+        if k < out.len && k < work.len { out[k] = work[k] }
+    }
+    mutated
+}
+
+// ---- blocks -------------------------------------------------------------------------------------
+
+// raw: the block's bytes; txs: the offset of each transaction in raw.
+struct BBlock { raw: u8[], err: i64, consumed: i64, txs: *Vec<i64> }
+
+pub fn block_error(b: BBlock) -> i64 { b.err }
+pub fn block_consumed(b: BBlock) -> i64 { b.consumed }
+pub fn block_tx_count(b: BBlock) -> i64 { vec_len(b.txs) }
+
+// Parses an 80-byte header, a transaction count and the transactions (with witness data).
+pub fn block_parse(raw: u8[]) -> *BBlock {
+    let b: *BBlock = heap_alloc(40) as *BBlock
+    b.raw = raw
+    b.err = 0
+    b.consumed = 0
+    b.txs = vec_new<i64>()
+    let r = rd_new(raw)
+    rd_skip(r, 80)
+    let n = rd_compact(r)
+    let mut i = 0
+    for i < n && rd_error(r) == 0 {
+        let at = r.pos
+        let rest = if at >= 0 && at <= raw.len { raw[at:raw.len] } else { raw[0:0] }
+        let t = btx_parse(rest)
+        if btx_error(t) != 0 {
+            rd_fail(r, btx_error(t))
+        } else {
+            vec_push(b.txs, at)
+            rd_skip(r, btx_consumed(t))
+        }
+        i = i + 1
+    }
+    b.err = rd_error(r)
+    b.consumed = r.pos
+    b
+}
+
+// The parsed transaction `i` of the block.
+pub fn block_tx_parsed(b: BBlock, i: i64) -> *BTx {
+    let raw = b.raw
+    let at = vec_get(b.txs, i)
+    let rest = if at >= 0 && at <= raw.len { raw[at:raw.len] } else { raw[0:0] }
+    btx_parse(rest)
+}
+
+// The txid of transaction `i`: SHA256d of its serialization without witness, in hash order.
+pub fn block_txid(b: BBlock, i: i64, out: u8[]) {
+    let t = block_tx_parsed(b, i)
+    let raw = b.raw
+    let bb = bb_new(raw.len + 16)
+    btx_write(t, 0, bb)
+    let bytes = bb_view(bb)
+    sha256d(bytes, out)
+}
+
+// The block hash: SHA256d of the 80-byte header, in hash order.
+pub fn block_hash(b: BBlock, out: u8[]) {
+    let raw = b.raw
+    if raw.len >= 80 { sha256d(raw[0:80], out) }
+}
+
+// The merkle root field of the header.
+pub fn block_header_merkle(b: BBlock) -> u8[] {
+    let raw = b.raw
+    if raw.len >= 68 { return raw[36:68] }
+    raw[0:0]
+}
+
+// The merkle root of the block's txids into `out`; returns the mutation flag.
+pub fn block_merkle_root(b: BBlock, out: u8[]) -> i64 {
+    let n = block_tx_count(b)
+    let ids = heap_alloc(n * 32 + 32)
+    for i in 0..n {
+        let lo = i * 32
+        let hi = lo + 32
+        if lo >= 0 && hi <= ids.len { block_txid(b, i, ids[lo:hi]) }
+    }
+    let end = n * 32
+    if end >= 0 && end <= ids.len { return merkle_root(ids[0:end], n, out) }
+    0
+}
+
+// Block weight: base size * 3 + total size, the base size counting each transaction without
+// its witness data.
+pub fn block_weight(b: BBlock) -> i64 {
+    let n = block_tx_count(b)
+    let mut base = 80 + compact_size_len(n)
+    for i in 0..n {
+        base = base + btx_base_size(block_tx_parsed(b, i))
+    }
+    base * (WITNESS_SCALE_FACTOR - 1) + b.consumed
+}
+
+// 1 when the block has transactions and its weight is within MAX_BLOCK_WEIGHT.
+pub fn block_check_weight(b: BBlock) -> i64 {
+    if block_tx_count(b) == 0 { return 0 }
+    if block_weight(b) > MAX_BLOCK_WEIGHT { return 0 }
+    1
+}

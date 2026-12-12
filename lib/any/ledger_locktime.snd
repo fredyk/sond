@@ -1,0 +1,155 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Lock times: when a transaction may enter a block. Absolute lock times (nLockTime, as a height
+// below 500000000 and a Unix time from it on), relative lock times per input (BIP68 sequence
+// locks, in blocks or in 512-second units), median time past (BIP113) and the bounds on a block's
+// own timestamp.
+//
+// Follows Bitcoin Core (consensus/tx_verify.cpp IsFinalTx, CalculateSequenceLocks,
+// EvaluateSequenceLocks; chain.h GetMedianTimePast; validation.cpp ContextualCheckBlockHeader
+// and CheckBlockHeader's time-too-old / time-too-new). The code is Sond's own.
+//
+// Both lock kinds name the LAST invalid height or time, so a lock is satisfied strictly after
+// it; the boundaries are where these rules are easiest to get wrong by one.
+
+include "x86_64/linux/heap.snd"
+include "x86_64/linux/vec.snd"
+
+let LOCKTIME_THRESHOLD = 500000000
+let SEQUENCE_FINAL = 4294967295
+let SEQUENCE_LOCKTIME_DISABLE_FLAG = 2147483648
+let SEQUENCE_LOCKTIME_TYPE_FLAG = 4194304
+let SEQUENCE_LOCKTIME_MASK = 65535
+let SEQUENCE_LOCKTIME_GRANULARITY = 9
+let MAX_FUTURE_BLOCK_TIME = 7200
+let MEDIAN_TIME_SPAN = 11
+
+let TIME_OK = 0
+let TIME_TOO_OLD = 1
+let TIME_TOO_NEW = 2
+
+// The timestamps of the blocks of a chain, block i at index i.
+struct Chain { times: *Vec<i64> }
+
+// A transaction as lock times see it: version, nLockTime, and per input its sequence and the
+// height of the block holding the coin it spends (two words each).
+struct LtTx { version: i64, locktime: i64, ins: *Vec<i64> }
+
+pub fn chain_new() -> *Chain {
+    let c: *Chain = heap_alloc(8) as *Chain
+    c.times = vec_new<i64>()
+    c
+}
+
+// Appends the next block, with timestamp `t`.
+pub fn chain_push_time(c: Chain, t: i64) {
+    vec_push(c.times, t)
+}
+
+// The median of the timestamps of block h and the up to 10 blocks before it; with an even count,
+// the upper of the two middle ones.
+pub fn chain_mtp(c: Chain, h: i64) -> i64 {
+    if h < 0 || h >= vec_len(c.times) { return 0 }
+    let first = if h - MEDIAN_TIME_SPAN + 1 < 0 { 0 } else { h - MEDIAN_TIME_SPAN + 1 }
+    let s: i64[11]
+    let mut n = 0
+    let count = h + 1 - first
+    for k in 0..count {
+        if n >= 0 && n < 11 { s[n] = vec_get(c.times, first + k) }
+        n = n + 1
+    }
+    // Insertion sort of the n (at most 11) values.
+    for i in 0..n {
+        let mut j = i
+        for j > 0 && j < 11 && s[j - 1] > s[j] {
+            let x = s[j]
+            s[j] = s[j - 1]
+            s[j - 1] = x
+            j = j - 1
+        }
+    }
+    let mid = n / 2
+    if mid >= 0 && mid < 11 { s[mid] } else { 0 }
+}
+
+// Whether a block with timestamp `t` may follow the chain's tip, with the local clock at `now`.
+pub fn chain_header_time(c: Chain, t: i64, now: i64) -> i64 {
+    let tip = vec_len(c.times) - 1
+    if tip >= 0 && t <= chain_mtp(c, tip) { return TIME_TOO_OLD }
+    if t > now + MAX_FUTURE_BLOCK_TIME { return TIME_TOO_NEW }
+    TIME_OK
+}
+
+pub fn lt_tx_new(version: i64, locktime: i64) -> *LtTx {
+    let t: *LtTx = heap_alloc(24) as *LtTx
+    t.version = version
+    t.locktime = locktime
+    t.ins = vec_new<i64>()
+    t
+}
+
+pub fn lt_add_input(t: LtTx, sequence: i64, coin_height: i64) {
+    vec_push(t.ins, sequence)
+    vec_push(t.ins, coin_height)
+}
+
+fn lt_inputs(t: LtTx) -> i64 { vec_len(t.ins) / 2 }
+fn lt_seq(t: LtTx, i: i64) -> i64 { vec_get(t.ins, 2 * i) }
+fn lt_coin_height(t: LtTx, i: i64) -> i64 { vec_get(t.ins, 2 * i + 1) }
+
+// IsFinalTx: 1 when `t` may be in the block at `height` with time `time`.
+pub fn lt_is_final(t: LtTx, height: i64, time: i64) -> i64 {
+    if t.locktime == 0 { return 1 }
+    let limit = if t.locktime < LOCKTIME_THRESHOLD { height } else { time }
+    if t.locktime < limit { return 1 }
+    for i in 0..lt_inputs(t) {
+        if lt_seq(t, i) != SEQUENCE_FINAL { return 0 }
+    }
+    1
+}
+
+// 1 when BIP68 applies to input i: a version 2+ transaction and no disable flag.
+fn bip68_applies(t: LtTx, i: i64) -> i64 {
+    if t.version < 2 { return 0 }
+    if lt_seq(t, i) & SEQUENCE_LOCKTIME_DISABLE_FLAG != 0 { return 0 }
+    1
+}
+
+// The last height at which the relative height locks of `t` are not yet met (-1: none).
+pub fn lt_min_height(t: LtTx, c: Chain) -> i64 {
+    let mut m = 0 - 1
+    for i in 0..lt_inputs(t) {
+        let s = lt_seq(t, i)
+        if bip68_applies(t, i) == 1 && s & SEQUENCE_LOCKTIME_TYPE_FLAG == 0 {
+            let v = lt_coin_height(t, i) + (s & SEQUENCE_LOCKTIME_MASK) - 1
+            if v > m { m = v }
+        }
+    }
+    m
+}
+
+// The last median time past at which the relative time locks of `t` are not yet met (-1: none).
+// A time lock counts from the median time past of the block before the coin's block.
+pub fn lt_min_time(t: LtTx, c: Chain) -> i64 {
+    let mut m = 0 - 1
+    for i in 0..lt_inputs(t) {
+        let s = lt_seq(t, i)
+        if bip68_applies(t, i) == 1 && s & SEQUENCE_LOCKTIME_TYPE_FLAG != 0 {
+            let h = lt_coin_height(t, i) - 1
+            let from = chain_mtp(c, if h < 0 { 0 } else { h })
+            let v = from + ((s & SEQUENCE_LOCKTIME_MASK) << SEQUENCE_LOCKTIME_GRANULARITY) - 1
+            if v > m { m = v }
+        }
+    }
+    m
+}
+
+// EvaluateSequenceLocks: 1 when `t` may be in the block at `height`, judged by the median time
+// past of the block before it.
+pub fn lt_sequence_ok(t: LtTx, c: Chain, height: i64) -> i64 {
+    if lt_min_height(t, c) >= height { return 0 }
+    let prev = if height - 1 < 0 { 0 } else { height - 1 }
+    if lt_min_time(t, c) >= chain_mtp(c, prev) { return 0 }
+    1
+}

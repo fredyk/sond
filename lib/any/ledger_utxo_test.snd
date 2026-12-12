@@ -1,0 +1,382 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Tests for lib/any/ledger_utxo.snd, a pure model of a UTXO ledger: the coin set, the
+// context-free transaction rules, the input rules and block connection. Run with:
+//   sond test lib/any/ledger_utxo_test.snd
+//
+// Ported from Bitcoin Core v32.1 (MIT, Copyright (c) The Bitcoin Core developers; see
+// tests/vectors/bitcoin/LICENSE): the rules of src/consensus/tx_check.cpp (CheckTransaction) and
+// src/consensus/tx_verify.cpp (CheckTxInputs) and the cases of src/test/transaction_tests.cpp
+// (checktxinputs_invalid_transactions_test, the BADTX block of tx_invalid.json),
+// src/test/coins_tests.cpp (ccoins_add, ccoins_spend: overwriting an unspent coin, spending a
+// missing one) and the block rules of src/validation.cpp (BIP30, BIP34, bad-cb-amount,
+// accumulated fees). Expected outcomes are Bitcoin's; the code is Sond's own.
+//
+// The four ways to lose money these pin down, one test group each:
+//   creating it   an output total past MAX_MONEY (CVE-2010-5139), a coinbase that claims more
+//                 than subsidy + fees, one input counted twice (CVE-2018-17144);
+//   losing it     an output that overwrites an unspent coin of the same id (BIP30);
+//   stealing it   spending a coin that does not exist or is not yet mature;
+//   spending twice  the same coin in two transactions, in one block or in two.
+
+include "ledger_utxo.snd"
+include "x86_64/linux/testing.snd"
+
+// A transaction with one input and one output.
+fn tx1(id: i64, in_txid: i64, in_n: i64, value: i64) -> *Tx {
+    let t = tx_new(id)
+    tx_add_input(t, in_txid, in_n)
+    tx_add_output(t, value)
+    t
+}
+
+// A coinbase for `height` paying `value` to one output.
+fn cb(id: i64, height: i64, value: i64) -> *Tx {
+    let t = tx_new_coinbase(id, height)
+    tx_add_output(t, value)
+    t
+}
+
+// A ledger holding one ordinary coin (txid 1, output 0) of `value` at height 1.
+fn ledger_with(value: i64) -> *Ledger {
+    let l = ledger_new()
+    assert_eq(ledger_add_coin(l, 1, 0, value, 1, 0), LEDGER_OK)
+    l
+}
+
+// ---- (a) the context-free rules: CheckTransaction --------------------------------------------
+
+test "check: a transaction with no inputs or no outputs is refused (tx_invalid BADTX, tx_no_inputs)" {
+    let a = tx_new(10)
+    tx_add_output(a, 1)
+    assert_eq(tx_check(a), BAD_TXNS_VIN_EMPTY)
+    let b = tx_new(11)
+    tx_add_input(b, 1, 0)
+    assert_eq(tx_check(b), BAD_TXNS_VOUT_EMPTY)
+}
+
+test "check: a negative output is refused (tx_invalid BADTX 'Negative output')" {
+    assert_eq(tx_check(tx1(10, 1, 0, 0 - 1)), BAD_TXNS_VOUT_NEGATIVE)
+}
+
+test "check: one output above MAX_MONEY is refused (tx_invalid BADTX 'MAX_MONEY + 1 output')" {
+    assert_eq(tx_check(tx1(10, 1, 0, MAX_MONEY + 1)), BAD_TXNS_VOUT_TOOLARGE)
+    assert_eq(tx_check(tx1(10, 1, 0, MAX_MONEY)), LEDGER_OK)
+}
+
+test "check: outputs each in range but summing past MAX_MONEY are refused (CVE-2010-5139)" {
+    let t = tx1(10, 1, 0, MAX_MONEY)
+    tx_add_output(t, 1)
+    assert_eq(tx_check(t), BAD_TXNS_TXOUTTOTAL_TOOLARGE)
+    // The overflow case proper: two outputs whose int64 sum wraps negative.
+    let w = tx1(11, 1, 0, 9223372036854775807)
+    tx_add_output(w, 9223372036854775807)
+    assert(tx_check(w) != LEDGER_OK)
+}
+
+test "check: the same coin twice in one transaction is refused (CVE-2018-17144)" {
+    let t = tx1(10, 1, 0, 5)
+    tx_add_input(t, 1, 0)
+    assert_eq(tx_check(t), BAD_TXNS_INPUTS_DUPLICATE)
+    // Same txid, other output: not a duplicate.
+    let u = tx1(11, 1, 0, 5)
+    tx_add_input(u, 1, 1)
+    assert_eq(tx_check(u), LEDGER_OK)
+    // The duplicate need not be adjacent.
+    let v = tx1(12, 1, 0, 5)
+    tx_add_input(v, 2, 0)
+    tx_add_input(v, 3, 0)
+    tx_add_input(v, 1, 0)
+    assert_eq(tx_check(v), BAD_TXNS_INPUTS_DUPLICATE)
+}
+
+test "check: a null prevout outside a coinbase is refused (tx_invalid BADTX 'Null txin')" {
+    let t = tx1(10, 1, 0, 5)
+    tx_add_input(t, 0, 0 - 1)
+    assert_eq(tx_check(t), BAD_TXNS_PREVOUT_NULL)
+}
+
+// ---- (a) the input rules: CheckTxInputs -------------------------------------------------------
+
+test "inputs: an input value out of range is refused (checktxinputs_invalid_transactions_test)" {
+    let l = ledger_with(MAX_MONEY + 1)
+    assert_eq(tx_check_inputs(l, tx1(10, 1, 0, 0), 2), BAD_TXNS_INPUTVALUES_OUTOFRANGE)
+}
+
+test "inputs: spending more than the inputs hold is refused (checktxinputs_invalid_transactions_test)" {
+    let l = ledger_with(1 * COIN)
+    assert_eq(tx_check_inputs(l, tx1(10, 1, 0, 2 * COIN), 2), BAD_TXNS_IN_BELOWOUT)
+}
+
+test "inputs: input values that each fit but sum past MAX_MONEY are refused" {
+    let l = ledger_with(MAX_MONEY)
+    assert_eq(ledger_add_coin(l, 2, 0, 1, 1, 0), LEDGER_OK)
+    let t = tx1(10, 1, 0, 1)
+    tx_add_input(t, 2, 0)
+    assert_eq(tx_check_inputs(l, t, 2), BAD_TXNS_INPUTVALUES_OUTOFRANGE)
+}
+
+test "inputs: the fee is exactly inputs minus outputs" {
+    let l = ledger_with(10 * COIN)
+    let t = tx1(10, 1, 0, 7 * COIN)
+    tx_add_output(t, 2 * COIN)
+    assert_eq(tx_check_inputs(l, t, 2), LEDGER_OK)
+    assert_eq(tx_fee(l, t), 1 * COIN)
+}
+
+test "inputs: a coinbase output spent before 100 blocks is refused (checktxinputs, COINBASE_MATURITY)" {
+    let l = ledger_new()
+    assert_eq(ledger_add_coin(l, 1, 0, 1 * COIN, 1, COIN_COINBASE), LEDGER_OK)
+    assert_eq(tx_check_inputs(l, tx1(10, 1, 0, 0), COINBASE_MATURITY), BAD_TXNS_PREMATURE_SPEND_OF_COINBASE)
+    assert_eq(tx_check_inputs(l, tx1(10, 1, 0, 0), COINBASE_MATURITY + 1), LEDGER_OK)
+}
+
+test "inputs: a coin that does not exist cannot be spent (bad-txns-inputs-missingorspent)" {
+    let l = ledger_with(5)
+    assert_eq(tx_check_inputs(l, tx1(10, 1, 1, 1), 2), BAD_TXNS_INPUTS_MISSINGORSPENT)
+    assert_eq(tx_check_inputs(l, tx1(10, 9, 0, 1), 2), BAD_TXNS_INPUTS_MISSINGORSPENT)
+}
+
+// ---- (b) the coin set: AddCoin and SpendCoin --------------------------------------------------
+
+test "coins: adding over an unspent coin is refused unless an overwrite is possible (ccoins_add)" {
+    let l = ledger_with(5)
+    assert_eq(ledger_add_coin(l, 1, 0, 7, 2, 0), BAD_OVERWRITE_UNSPENT)
+    assert_eq(ledger_coin_value(l, 1, 0), 5)
+    // COIN_OVERWRITE (a coinbase before BIP30): the new coin replaces the old.
+    assert_eq(ledger_add_coin(l, 1, 0, 7, 2, COIN_COINBASE + COIN_OVERWRITE), LEDGER_OK)
+    assert_eq(ledger_coin_value(l, 1, 0), 7)
+    assert_eq(ledger_count(l), 1)
+}
+
+test "coins: spending removes the coin once, and a second spend finds nothing (ccoins_spend)" {
+    let l = ledger_with(5)
+    assert_eq(ledger_spend_coin(l, 1, 0), 1)
+    assert_eq(ledger_have(l, 1, 0), 0)
+    assert_eq(ledger_spend_coin(l, 1, 0), 0)
+    assert_eq(ledger_supply(l), 0)
+}
+
+test "coins: a spent coin may be added again (ccoins_add over SPENT)" {
+    let l = ledger_with(5)
+    assert_eq(ledger_spend_coin(l, 1, 0), 1)
+    assert_eq(ledger_add_coin(l, 1, 0, 9, 3, 0), LEDGER_OK)
+    assert_eq(ledger_coin_value(l, 1, 0), 9)
+}
+
+// ---- blocks: connection is all-or-nothing -----------------------------------------------------
+
+test "block: a coinbase claiming subsidy plus fees connects and supply grows by exactly that" {
+    let l = ledger_new()
+    let b1 = block_new(1)
+    block_add_tx(b1, cb(1, 1, block_subsidy(1, 210000)))
+    let u1 = undo_new()
+    assert_eq(ledger_connect_block(l, b1, u1), LEDGER_OK)
+    assert_eq(ledger_supply(l), 50 * COIN)
+    // At height 101 the coinbase is mature; spend it with a fee of 1 coin, claimed by block 101.
+    let b2 = block_new(101)
+    block_add_tx(b2, cb(2, 101, 50 * COIN + 1 * COIN))
+    block_add_tx(b2, tx1(3, 1, 0, 49 * COIN))
+    assert_eq(ledger_connect_block(l, b2, undo_new()), LEDGER_OK)
+    assert_eq(ledger_supply(l), 50 * COIN + 50 * COIN)
+}
+
+test "block: a coinbase that claims one satoshi too many is refused and nothing changes (bad-cb-amount)" {
+    let l = ledger_new()
+    let b1 = block_new(1)
+    block_add_tx(b1, cb(1, 1, 50 * COIN + 1))
+    assert_eq(ledger_connect_block(l, b1, undo_new()), BAD_CB_AMOUNT)
+    assert_eq(ledger_count(l), 0)
+    assert_eq(ledger_supply(l), 0)
+}
+
+test "block: a coinbase may claim less than it could; the rest is gone for good" {
+    let l = ledger_new()
+    let b1 = block_new(1)
+    block_add_tx(b1, cb(1, 1, 10 * COIN))
+    assert_eq(ledger_connect_block(l, b1, undo_new()), LEDGER_OK)
+    assert_eq(ledger_supply(l), 10 * COIN)
+}
+
+test "block: the first transaction must be the only coinbase (bad-cb-missing, bad-cb-multiple)" {
+    let l = ledger_with(5)
+    let b = block_new(200)
+    block_add_tx(b, tx1(10, 1, 0, 5))
+    assert_eq(ledger_connect_block(l, b, undo_new()), BAD_CB_MISSING)
+    let c = block_new(200)
+    block_add_tx(c, cb(11, 200, 1))
+    block_add_tx(c, cb(12, 200, 1))
+    assert_eq(ledger_connect_block(l, c, undo_new()), BAD_CB_MULTIPLE)
+    assert_eq(ledger_supply(l), 5)
+}
+
+test "block: a coinbase must carry its own height (BIP34, bad-cb-height)" {
+    let l = ledger_new()
+    let b = block_new(5)
+    block_add_tx(b, cb(1, 4, 1))
+    assert_eq(ledger_connect_block(l, b, undo_new()), BAD_CB_HEIGHT)
+}
+
+test "block: an output may not overwrite an unspent coin of the same id (BIP30)" {
+    let l = ledger_new()
+    let b1 = block_new(1)
+    block_add_tx(b1, cb(7, 1, 50 * COIN))
+    assert_eq(ledger_connect_block(l, b1, undo_new()), LEDGER_OK)
+    // The same coinbase id again: connecting it would destroy the first 50 coins.
+    let b2 = block_new(2)
+    block_add_tx(b2, cb(7, 2, 50 * COIN))
+    assert_eq(ledger_connect_block(l, b2, undo_new()), BAD_TXNS_BIP30)
+    assert_eq(ledger_supply(l), 50 * COIN)
+    assert_eq(ledger_coin_height(l, 7, 0), 1)
+}
+
+test "block: the same coin spent by two transactions of one block is refused, atomically" {
+    let l = ledger_with(10)
+    let b = block_new(200)
+    block_add_tx(b, cb(20, 200, 0))
+    block_add_tx(b, tx1(21, 1, 0, 9))
+    block_add_tx(b, tx1(22, 1, 0, 9))
+    assert_eq(ledger_connect_block(l, b, undo_new()), BAD_TXNS_INPUTS_MISSINGORSPENT)
+    // Nothing of the block stays: the first spend is undone with the rest.
+    assert_eq(ledger_have(l, 1, 0), 1)
+    assert_eq(ledger_have(l, 21, 0), 0)
+    assert_eq(ledger_supply(l), 10)
+}
+
+test "block: the same coin spent in two blocks is refused the second time" {
+    let l = ledger_with(10)
+    let b = block_new(200)
+    block_add_tx(b, cb(20, 200, 1))
+    block_add_tx(b, tx1(21, 1, 0, 9))
+    assert_eq(ledger_connect_block(l, b, undo_new()), LEDGER_OK)
+    let c = block_new(201)
+    block_add_tx(c, cb(30, 201, 1))
+    block_add_tx(c, tx1(31, 1, 0, 9))
+    assert_eq(ledger_connect_block(l, c, undo_new()), BAD_TXNS_INPUTS_MISSINGORSPENT)
+    assert_eq(ledger_supply(l), 10)
+}
+
+test "block: a duplicate input inside a block is refused, not counted twice (CVE-2018-17144)" {
+    // The 2018 bug: a block's transaction spent one coin twice, CheckTransaction's duplicate test
+    // was skipped for blocks, and the coin's value was paid out twice.
+    let l = ledger_with(10)
+    let t = tx1(21, 1, 0, 20)
+    tx_add_input(t, 1, 0)
+    let b = block_new(200)
+    block_add_tx(b, cb(20, 200, 0))
+    block_add_tx(b, t)
+    assert_eq(ledger_connect_block(l, b, undo_new()), BAD_TXNS_INPUTS_DUPLICATE)
+    assert_eq(ledger_supply(l), 10)
+    assert_eq(ledger_have(l, 21, 0), 0)
+}
+
+test "block: an output created earlier in the same block may be spent, but only once" {
+    let l = ledger_with(10)
+    let b = block_new(200)
+    block_add_tx(b, cb(20, 200, 0))
+    block_add_tx(b, tx1(21, 1, 0, 10))
+    block_add_tx(b, tx1(22, 21, 0, 10))
+    assert_eq(ledger_connect_block(l, b, undo_new()), LEDGER_OK)
+    assert_eq(ledger_have(l, 22, 0), 1)
+    assert_eq(ledger_have(l, 21, 0), 0)
+    let c = block_new(201)
+    block_add_tx(c, cb(30, 201, 0))
+    block_add_tx(c, tx1(31, 22, 0, 10))
+    block_add_tx(c, tx1(32, 22, 0, 10))
+    assert_eq(ledger_connect_block(l, c, undo_new()), BAD_TXNS_INPUTS_MISSINGORSPENT)
+}
+
+test "block: fees summed over a block past MAX_MONEY are refused (bad-txns-accumulated-fee-outofrange)" {
+    let l = ledger_new()
+    assert_eq(ledger_add_coin(l, 1, 0, MAX_MONEY, 1, 0), LEDGER_OK)
+    assert_eq(ledger_add_coin(l, 2, 0, MAX_MONEY, 1, 0), LEDGER_OK)
+    let b = block_new(200)
+    block_add_tx(b, cb(20, 200, 0))
+    block_add_tx(b, tx1(21, 1, 0, 0))
+    block_add_tx(b, tx1(22, 2, 0, 0))
+    assert_eq(ledger_connect_block(l, b, undo_new()), BAD_TXNS_ACCUMULATED_FEE_OUTOFRANGE)
+    assert_eq(ledger_supply(l), MAX_MONEY + MAX_MONEY)
+}
+
+test "block: a transaction failing the context-free rules fails the block (CheckBlock before inputs)" {
+    let l = ledger_with(10)
+    let b = block_new(200)
+    block_add_tx(b, cb(20, 200, 0))
+    block_add_tx(b, tx1(21, 1, 0, 0 - 1))
+    assert_eq(ledger_connect_block(l, b, undo_new()), BAD_TXNS_VOUT_NEGATIVE)
+    assert_eq(ledger_have(l, 1, 0), 1)
+}
+
+test "block: an immature coinbase spend fails the block and leaves the coin" {
+    let l = ledger_new()
+    let b1 = block_new(1)
+    block_add_tx(b1, cb(1, 1, 50 * COIN))
+    assert_eq(ledger_connect_block(l, b1, undo_new()), LEDGER_OK)
+    let b2 = block_new(100)
+    block_add_tx(b2, cb(2, 100, 50 * COIN))
+    block_add_tx(b2, tx1(3, 1, 0, 50 * COIN))
+    assert_eq(ledger_connect_block(l, b2, undo_new()), BAD_TXNS_PREMATURE_SPEND_OF_COINBASE)
+    assert_eq(ledger_have(l, 1, 0), 1)
+    assert_eq(ledger_have(l, 2, 0), 0)
+}
+
+test "ledger: a clone is equal, and diverges only where it is changed" {
+    let l = ledger_with(10)
+    assert_eq(ledger_add_coin(l, 2, 3, 4, 5, COIN_COINBASE), LEDGER_OK)
+    let c = ledger_clone(l)
+    assert_eq(ledger_same(l, c), 1)
+    assert_eq(ledger_spend_coin(c, 2, 3), 1)
+    assert_eq(ledger_same(l, c), 0)
+    assert_eq(ledger_same(c, l), 0)
+    assert_eq(ledger_add_coin(c, 2, 3, 4, 5, 0), LEDGER_OK)
+    // Same outpoint and value, but no longer a coinbase: not the same coin.
+    assert_eq(ledger_same(l, c), 0)
+}
+
+test "ledger: coins and transactions can be walked by index, in a stable order" {
+    let l = ledger_new()
+    assert_eq(ledger_add_coin(l, 4, 2, 30, 7, COIN_COINBASE), LEDGER_OK)
+    assert_eq(ledger_add_coin(l, 5, 0, 12, 8, 0), LEDGER_OK)
+    assert_eq(ledger_count(l), 2)
+    let mut seen = 0
+    for i in 0..ledger_count(l) {
+        if ledger_coin_txid_at(l, i) == 4 {
+            assert_eq(ledger_coin_n_at(l, i), 2)
+            assert_eq(ledger_coin_value_at(l, i), 30)
+            assert_eq(ledger_coin_height_at(l, i), 7)
+            assert_eq(ledger_coin_coinbase_at(l, i), 1)
+            seen = seen + 1
+        }
+        if ledger_coin_txid_at(l, i) == 5 {
+            assert_eq(ledger_coin_coinbase_at(l, i), 0)
+            seen = seen + 1
+        }
+    }
+    assert_eq(seen, 2)
+    let t = tx1(9, 4, 2, 25)
+    tx_add_output(t, 5)
+    assert_eq(tx_input_count(t), 1)
+    assert_eq(tx_input_txid(t, 0), 4)
+    assert_eq(tx_input_n(t, 0), 2)
+    assert_eq(tx_output_count(t), 2)
+    assert_eq(tx_output_value(t, 1), 5)
+    assert_eq(tx_id(t), 9)
+}
+
+test "ledger: the halving interval can be set per ledger and decides the coinbase limit" {
+    let l = ledger_new()
+    ledger_set_halving_interval(l, 150)
+    let b = block_new(150)
+    block_add_tx(b, cb(1, 150, 25 * COIN + 1))
+    assert_eq(ledger_connect_block(l, b, undo_new()), BAD_CB_AMOUNT)
+    let c = block_new(150)
+    block_add_tx(c, cb(1, 150, 25 * COIN))
+    assert_eq(ledger_connect_block(l, c, undo_new()), LEDGER_OK)
+}
+
+test "coins: the flags of ledger_add_coin are distinct bits" {
+    assert_eq(COIN_COINBASE & COIN_OVERWRITE, 0)
+    assert(COIN_COINBASE != 0)
+    assert(COIN_OVERWRITE != 0)
+}

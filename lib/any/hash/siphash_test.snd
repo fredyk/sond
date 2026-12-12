@@ -1,0 +1,77 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Tests for SipHash-2-4 (lib/any/hash/siphash.snd). Run with:
+//   sond test lib/any/hash/siphash_test.snd
+// The expected values are the reference vectors of the SipHash paper (vectors_sip64): key
+// 00 01 .. 0f, message 00 01 .. (n-1), the output read as a little-endian 64-bit word, and
+// written here as a signed decimal, since an i64 literal cannot hold the high bit.
+include "siphash.snd"
+include "x86_64/linux/heap.snd"
+include "x86_64/linux/testing.snd"
+
+// The bytes 0, 1, .., n-1 as a slice: the reference message of length n.
+fn reference_message(n: i64) -> u8[] {
+    let m: u8[] = heap_alloc(n)
+    let mut i = 0
+    for i < n {
+        if i < m.len { m[i] = i }
+        i = i + 1
+    }
+    m
+}
+
+// The reference key: k0 = 0x0706050403020100, k1 = 0x0f0e0d0c0b0a0908.
+fn k0() -> i64 { 506097522914230528 }
+fn k1() -> i64 { 1084818905618843912 }
+
+// SipHash-2-4 of the reference message of length n under the reference key. The message is
+// bound to a local first: a slice-returning call passed straight in as an argument is not safe.
+fn sip_of_reference(n: i64) -> i64 {
+    let m: u8[] = reference_message(n)
+    siphash24(k0(), k1(), m)
+}
+
+test "SipHash-2-4 of the empty message matches the reference" {
+    assert_eq(sip_of_reference(0), 8246050544436514353)
+}
+
+test "SipHash-2-4 of one byte matches the reference" {
+    assert_eq(sip_of_reference(1), 8428550223375919101)
+}
+
+test "SipHash-2-4 of exactly one 8-byte block matches the reference" {
+    assert_eq(sip_of_reference(8), 0 - 7785046478206851998)
+}
+
+test "SipHash-2-4 of 15 bytes (a block and a 7-byte tail) matches the reference" {
+    assert_eq(sip_of_reference(15), 0 - 6833708440360172059)
+}
+
+test "SipHash-2-4 of two full blocks matches the reference" {
+    assert_eq(sip_of_reference(16), 4551675220716592091)
+}
+
+test "SipHash-2-4 of 17 bytes matches the reference" {
+    assert_eq(sip_of_reference(17), 7609651759622801300)
+}
+
+test "a different key gives a different hash of the same message" {
+    let m: u8[] = reference_message(8)
+    assert_ne(siphash24(k0(), k1(), m), siphash24(k0(), k1() + 1, m))
+}
+
+// The word form hashes the 8 little-endian bytes of one word, as the byte form does. It is what
+// integer keys use, so a lookup by integer needs no byte buffer.
+test "siphash24_word equals siphash24 of the word's eight bytes" {
+    let w = 81985529216486895
+    let m: u8[] = heap_alloc(8)
+    word_set(m, 0, w)
+    assert_eq(siphash24_word(k0(), k1(), w), siphash24(k0(), k1(), m))
+}
+
+test "siphash24_word of a negative word hashes its two's complement bytes" {
+    let m: u8[] = heap_alloc(8)
+    word_set(m, 0, 0 - 1)
+    assert_eq(siphash24_word(k0(), k1(), 0 - 1), siphash24(k0(), k1(), m))
+}

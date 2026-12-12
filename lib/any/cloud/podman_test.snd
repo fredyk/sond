@@ -1,0 +1,163 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Tests for lib/any/cloud/podman.snd against a fake Podman API in a fork, on a unix socket in this
+// process. The fake's transport is lib/any/cloud/fake_engine.snd, shared with docker_test.snd.
+//
+// Waits for a known compiler bug, see lib/any/cloud/docker_request_reply_repro_test.snd: a forked
+// child that reads a request through a helper returning *Bytes gets 0 bytes at the parent. Every
+// test in this file needs the fake's reply to reach the client, so every test here is expected to
+// fail until that bug is fixed.
+
+unsafe
+
+include "any/cloud/podman.snd"
+include "any/cloud/fake_engine.snd"
+include "x86_64/linux/testing.snd"
+
+// ── fake Podman ─────────────────────────────────────────────────────────────────
+
+// Forks a child that answers `count` requests on `path`; its exit status is 0 when all were answered.
+fn podman_spawn(path: string, count: i64) -> i64 {
+    let lsn = fake_listen(path)
+    if lsn < 0 { return 0 - 1 }
+    unsafe {
+        let pid = syscall(SYS_fork)
+        if pid == 0 { syscall(SYS_exit, podman_serve(lsn, count)) }
+    }
+    pid
+}
+
+fn podman_serve(lsn: i64, count: i64) -> i64 {
+    for i in 0..count {
+        unsafe {
+            let afd = syscall(SYS_accept, lsn, 0, 0)
+            if afd < 0 { return 1 }
+            let req = fake_read_request(afd)
+            let resp = podman_route(req)
+            unix_send_all(fd_from_int(afd), bytes_data(resp), bytes_len(resp))
+            syscall(SYS_close, afd)
+        }
+    }
+    0
+}
+
+fn podman_route(raw: Bytes) -> *Bytes {
+    let m = fake_method(raw)
+    let p = fake_path(raw)
+    if fake_is(m, "POST") == 1 && fake_is(p, "/libpod/pods/create") == 1 {
+        return fake_json("201 Created", "{\"Id\":\"pod1\",\"Name\":\"web\"}")
+    }
+    if fake_is(m, "GET") == 1 && fake_is(p, "/libpod/pods/json") == 1 {
+        return fake_json("200 OK", "[{\"Id\":\"pod1\",\"Name\":\"web\"}]")
+    }
+    if fake_is(m, "GET") == 1 && fake_is(p, "/libpod/pods/pod1/json") == 1 {
+        return fake_json("200 OK", "{\"Id\":\"pod1\",\"State\":\"Created\"}")
+    }
+    if fake_is(m, "POST") == 1 && fake_is(p, "/libpod/pods/pod1/start") == 1 {
+        return fake_json("200 OK", "{\"Id\":\"pod1\",\"Errs\":[]}")
+    }
+    if fake_is(m, "POST") == 1 && fake_is(p, "/libpod/pods/pod1/stop") == 1 {
+        return fake_json("200 OK", "{\"Id\":\"pod1\",\"Errs\":[]}")
+    }
+    if fake_is(m, "DELETE") == 1 && fake_is(p, "/libpod/pods/pod1") == 1 {
+        return fake_json("200 OK", "{\"Id\":\"pod1\",\"Err\":null}")
+    }
+    if fake_is(m, "GET") == 1 && fake_is(p, "/libpod/generate/kube") == 1 {
+        return fake_reply("200 OK", "application/yaml", bytes_from_str("apiVersion: v1\nkind: Pod\n"))
+    }
+    if fake_is(m, "POST") == 1 && fake_is(p, "/libpod/play/kube") == 1 {
+        return fake_json("200 OK", "{\"Pods\":[{\"ID\":\"pod1\"}]}")
+    }
+    if fake_is(m, "GET") == 1 && fake_is(p, "/libpod/info") == 1 {
+        return fake_json("200 OK", "{\"version\":{\"Version\":\"5.4.0\"}}")
+    }
+    if fake_is(m, "GET") == 1 && fake_is(p, "/libpod/version") == 1 {
+        return fake_json("200 OK", "{\"Version\":\"5.4.0\",\"APIVersion\":\"5.4.0\"}")
+    }
+    if fake_is(m, "POST") == 1 && fake_is(p, "/libpod/containers/c1/healthcheck") == 1 {
+        return fake_json("200 OK", "{\"Status\":\"healthy\",\"FailingStreak\":0}")
+    }
+    fake_json("404 Not Found", "{\"message\":\"page not found\"}")
+}
+
+// ── tests (all wait for the compiler bug above) ─────────────────────────────────
+
+test "pod create posts the name and reads the pod id back" {
+    let path: string = "/tmp/sond-podman-create.sock"
+    let pid = podman_spawn(path, 1)
+    assert(pid > 0)
+    let c = podman_connect_path(path)
+    let r = podman_pod_create(c, "web")
+    assert_eq(r.status, 201)
+    assert_eq(bytes_eq(podman_pod_id(r), bytes_from_str("pod1")), 1)
+    let st: i64[1]
+    unsafe {
+        syscall(SYS_wait4, pid, st, 0, 0)
+        assert_eq(*(st as *u32) >>> 8, 0)
+    }
+}
+
+test "pod list returns the pods, and pod inspect the one asked for" {
+    let path: string = "/tmp/sond-podman-list.sock"
+    let pid = podman_spawn(path, 2)
+    let c = podman_connect_path(path)
+    assert_eq(docker_ok(podman_pod_list(c)), 1)
+    let r = podman_pod_inspect(c, bytes_from_str("pod1"))
+    assert_eq(bytes_eq(docker_json_string(r.body, "State"), bytes_from_str("Created")), 1)
+    let st: i64[1]
+    unsafe { syscall(SYS_wait4, pid, st, 0, 0) }
+}
+
+test "pod start, stop and rm are answered ok" {
+    let path: string = "/tmp/sond-podman-lifecycle.sock"
+    let pid = podman_spawn(path, 3)
+    let c = podman_connect_path(path)
+    assert_eq(docker_ok(podman_pod_start(c, bytes_from_str("pod1"))), 1)
+    assert_eq(docker_ok(podman_pod_stop(c, bytes_from_str("pod1"), 5)), 1)
+    assert_eq(docker_ok(podman_pod_rm(c, bytes_from_str("pod1"), 1)), 1)
+    let st: i64[1]
+    unsafe { syscall(SYS_wait4, pid, st, 0, 0) }
+}
+
+test "generate kube returns the pod's YAML as the body" {
+    let path: string = "/tmp/sond-podman-kube.sock"
+    let pid = podman_spawn(path, 1)
+    let c = podman_connect_path(path)
+    let r = podman_generate_kube(c, "web")
+    assert_eq(docker_ok(r), 1)
+    assert_eq(bytes_eq(r.body, bytes_from_str("apiVersion: v1\nkind: Pod\n")), 1)
+    let st: i64[1]
+    unsafe { syscall(SYS_wait4, pid, st, 0, 0) }
+}
+
+test "play kube posts the YAML and is answered ok" {
+    let path: string = "/tmp/sond-podman-play.sock"
+    let pid = podman_spawn(path, 1)
+    let c = podman_connect_path(path)
+    let r = podman_play_kube(c, bytes_from_str("apiVersion: v1\nkind: Pod\n"))
+    assert_eq(docker_ok(r), 1)
+    let st: i64[1]
+    unsafe { syscall(SYS_wait4, pid, st, 0, 0) }
+}
+
+test "info and version come from the libpod paths" {
+    let path: string = "/tmp/sond-podman-info.sock"
+    let pid = podman_spawn(path, 2)
+    let c = podman_connect_path(path)
+    assert_eq(docker_ok(podman_info(c)), 1)
+    let v = podman_libpod_version(c)
+    assert_eq(bytes_eq(docker_json_string(v.body, "Version"), bytes_from_str("5.4.0")), 1)
+    let st: i64[1]
+    unsafe { syscall(SYS_wait4, pid, st, 0, 0) }
+}
+
+test "a healthcheck run reports its status" {
+    let path: string = "/tmp/sond-podman-health.sock"
+    let pid = podman_spawn(path, 1)
+    let c = podman_connect_path(path)
+    let r = podman_healthcheck_run(c, bytes_from_str("c1"))
+    assert_eq(bytes_eq(podman_health_status(r), bytes_from_str("healthy")), 1)
+    let st: i64[1]
+    unsafe { syscall(SYS_wait4, pid, st, 0, 0) }
+}
