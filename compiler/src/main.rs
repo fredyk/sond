@@ -30,7 +30,7 @@ fn main() -> ExitCode {
     }
     if args.len() < 2 {
         eprintln!(
-            "usage: sondc <input.snd> [-o <output>] [--freestanding | --uefi | --windows | --shared | --object] | sondc --version"
+            "usage: sondc <input.snd> [-o <output>] [--freestanding | --uefi | --windows | --shared | --object | --pkg-module] [--emit-header | --emit-c-header | --pkg-key] | sondc --version"
         );
         return ExitCode::from(2);
     }
@@ -104,6 +104,11 @@ fn main() -> ExitCode {
     let target_android = target == Some("android");
     let target_aarch64 = target_android || target == Some("aarch64");
     let emit_header = args.iter().any(|a| a == "--emit-header");
+    let emit_c_header = args.iter().any(|a| a == "--emit-c-header");
+    let pkg_key_query = args.iter().any(|a| a == "--pkg-key");
+    // `--pkg-module`: the prebuilt object of one library module (`sondc::pkg`), what `sond pkg
+    // build` writes under `pkg/<target>/`.
+    let pkg_module = args.iter().any(|a| a == "--pkg-module");
     let debug = args.iter().any(|a| a == "--debug");
 
     // --- Binary obfuscation (anti-piracy; OFF by default, the default build is byte-identical) ---
@@ -239,6 +244,10 @@ fn main() -> ExitCode {
     }
     let declared_features = resolved.declared_features.clone();
     let cov_files = resolved.cov_files.clone();
+    // The files of the program and the names the splice told apart: what a build with prebuilt
+    // library objects (`sondc::pkg`) needs to know of each file.
+    let pkg_files = resolved.files.clone();
+    let pkg_colliding = resolved.colliding.clone();
     let mut src = resolved.src;
     // RFC-0018: `--replicas` checks the replicated-mode rules on the user's source (the runtime's
     // own syscalls come later, so they are not seen), strips `unreplicated`, and appends the runtime.
@@ -321,6 +330,9 @@ fn main() -> ExitCode {
     // Compilation cache: keyed on the resolved source, the target, and a
     // fingerprint of the compiler itself. On a hit, copy the cached binary and
     // skip the whole pipeline (parse/verify/codegen/link).
+    // A host program built with the prebuilt library objects is the same program as the one built
+    // from source, but `SOND_NO_PKG=1` asks for the source build itself, so it has its own entry.
+    let no_pkg = std::env::var_os(sondc::pkg::NO_PKG_ENV).is_some();
     let target_tag = if uefi {
         "uefi"
     } else if windows {
@@ -335,6 +347,8 @@ fn main() -> ExitCode {
         // A --debug build has extra instrumentation, so it must not share a cache entry with the
         // normal build of the same source (they are different binaries).
         "host-debug"
+    } else if no_pkg {
+        "host-nopkg"
     } else {
         "host"
     };
@@ -365,16 +379,36 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let cache_path = if is_test_build || pic16 || only_query || obfuscated || target_aarch64 {
+    // The `unsafe` declarations are not in the spliced text (the resolver carries them per line),
+    // so they join the key: a file that drops its declaration must be checked again, not served
+    // the binary it had while it was unsafe.
+    let unsafe_key: String = unsafe_lines.iter().map(|&u| if u { '1' } else { '0' }).collect();
+    let pins_key = pins.as_ref().map(|p| format!("\0{}", p.key())).unwrap_or_default();
+    // Everything a compile of this entry read: the key of the build cache and of a prebuilt archive.
+    let build_material = format!("{src}\0{unsafe_key}{pins_key}");
+    let cache_path = if is_test_build || pic16 || only_query || obfuscated || target_aarch64 || pkg_module {
         None
     } else {
-        // The `unsafe` declarations are not in the spliced text (the resolver carries them per
-        // line), so they join the key: a file that drops its declaration must be checked again,
-        // not served the binary it had while it was unsafe.
-        let unsafe_key: String = unsafe_lines.iter().map(|&u| if u { '1' } else { '0' }).collect();
-        let pins_key = pins.as_ref().map(|p| format!("\0{}", p.key())).unwrap_or_default();
-        build_cache_path(&format!("{src}\0{unsafe_key}{pins_key}"), target_tag, &active_features)
+        build_cache_path(&build_material, target_tag, &active_features)
     };
+
+    // `--pkg-key`: the key a library module's prebuilt object is listed under (`sondc::pkg`).
+    if pkg_key_query {
+        match sondc::pkg::file_keys(&pkg_files, sondc::pkg::TARGETS[0], &active_features)
+            .first()
+            .cloned()
+            .flatten()
+        {
+            Some(k) => {
+                println!("{k}");
+                return ExitCode::SUCCESS;
+            }
+            None => {
+                eprintln!("sondc: {input}: no pkg key (a file it includes cannot be read, or includes itself)");
+                return ExitCode::from(2);
+            }
+        }
+    }
     if let Some(cp) = &cache_path
         && cp.exists()
         && std::fs::copy(cp, &output).is_ok()
@@ -650,6 +684,17 @@ fn main() -> ExitCode {
     }
 
     mark("lower");
+    if emit_c_header {
+        // The module is named by its path under its library root (or its file name), never by
+        // where the tree happens to sit on the machine that generated the header.
+        let module = sondc::pkg::locate(Path::new(input))
+            .map(|(_, rel)| format!("{rel}.snd"))
+            .unwrap_or_else(|| {
+                Path::new(input).file_name().map_or(input.clone(), |n| n.to_string_lossy().into_owned())
+            });
+        print!("{}", sondc::c_header::emit_c_header(&module, &funcs, &structs));
+        return ExitCode::SUCCESS;
+    }
     if emit_header {
         print!(
             "{}",
@@ -661,8 +706,9 @@ fn main() -> ExitCode {
     // A Sond program is a set of `fn` declarations. If parsing produced none, the
     // source starts with something else (e.g. a top-level `let`: module-level
     // statements are not supported). Fail clearly instead of emitting a broken
-    // binary that references an undefined entry point.
-    if funcs.is_empty() {
+    // binary that references an undefined entry point. A library module of declarations only
+    // (`--pkg-module`) is the exception: its object holds no code, its globals are the program's.
+    if funcs.is_empty() && !pkg_module {
         eprintln!(
             "sondc: no functions found: a Sond program is made of `fn` declarations \
              (top-level statements such as `let` at module scope are not supported yet)"
@@ -703,6 +749,52 @@ fn main() -> ExitCode {
         Some(loc) => format!("{}:{}", loc.file.display(), loc.line),
         None => format!("{input}:{line}"),
     };
+    if pkg_module {
+        if pic16 || uefi || windows || freestanding || shared || object || target_aarch64 || debug || coverage
+            || test_mode || obfuscated || replicas_list.is_some()
+        {
+            eprintln!("sondc: --pkg-module builds a library module's object for the x86-64 host, and takes no other form");
+            return ExitCode::from(2);
+        }
+        return build_pkg_module(input, &output, &pkg_files, &pkg_colliding, &active_features, &globals, &structs, &funcs);
+    }
+    // A hosted program links the prebuilt objects of the library modules it includes, when they
+    // are fresh, and generates code only for the rest (`sondc::pkg`). The forms that compile the
+    // library differently (instrumented, obfuscated, another target) take everything from source.
+    let pkg_plan = if pic16 || uefi || windows || freestanding || shared || object || target_aarch64 || debug
+        || coverage || obfuscated || replicas_list.is_some()
+        || args.iter().any(|a| a.starts_with("--target-feature="))
+    {
+        None
+    } else {
+        Some(plan_prebuilt(&pkg_files, &pkg_colliding, &active_features, &globals, &funcs, no_pkg))
+    };
+    if let Some(plan) = pkg_plan.as_ref().filter(|p| p.prebuilt > 0) {
+        let emitted = std::panic::catch_unwind(|| {
+            sondc::codegen::emit_program_with_prebuilt(&globals, &structs, &funcs, jobs, &plan.skip, &plan.runtime)
+        });
+        if let Ok(asm) = emitted {
+            let mut asm = sondc::pkg::respell_asm(&asm, &plan.respell);
+            for n in &plan.needs {
+                asm.push_str(&format!(".globl {n}\n"));
+            }
+            mark("codegen");
+            if link_with_prebuilt(&asm, &output, strip_link_args, &plan.objects) {
+                if let Some(cp) = cache_path.as_ref().filter(|_| warnings.is_empty()) {
+                    if let Some(parent) = cp.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let _ = std::fs::copy(&output, cp);
+                }
+                if std::env::var_os("SONDC_TIMINGS").is_some() {
+                    eprintln!("sondc-pkg: {} prebuilt, {} from source", plan.prebuilt, plan.source);
+                }
+                println!("sondc: wrote native x86-64 binary `{output}`");
+                return ExitCode::SUCCESS;
+            }
+        }
+        // The objects did not link with this program: it is built from source, as if none was there.
+    }
     let asm = match std::panic::catch_unwind(|| {
         if pic16 {
             sondc::codegen::pic16::emit_pic16(&funcs)
@@ -898,6 +990,11 @@ fn main() -> ExitCode {
                 }
                 let _ = std::fs::copy(&output, cp);
             }
+            if let Some(plan) = &pkg_plan
+                && std::env::var_os("SONDC_TIMINGS").is_some()
+            {
+                eprintln!("sondc-pkg: 0 prebuilt, {} from source", plan.prebuilt + plan.source);
+            }
             println!("sondc: wrote native x86-64 binary `{output}`");
             ExitCode::SUCCESS
         }
@@ -1017,6 +1114,193 @@ fn jobs_from_args(args: &[String]) -> Result<usize, String> {
         Ok(n) if n >= 1 => Ok(n),
         _ => Err(format!("the job count must be a number of at least 1, got `{raw}`")),
     }
+}
+
+/// Which library modules of a program come prebuilt (`sondc::pkg`), and what the program's own
+/// code generation needs to know for that.
+struct PkgPlan {
+    /// Per function of the program: its code is in a prebuilt object.
+    skip: Vec<bool>,
+    /// The objects to link.
+    objects: Vec<std::path::PathBuf>,
+    /// The runtime helpers the objects call.
+    runtime: Vec<String>,
+    /// The symbols the objects leave for the program to define: global in the program's assembly.
+    needs: std::collections::BTreeSet<String>,
+    /// The program's spelling of each name the prebuilt files define, to the objects' spelling.
+    respell: std::collections::HashMap<String, String>,
+    /// How many library modules come prebuilt, and how many are compiled from source.
+    prebuilt: usize,
+    source: usize,
+}
+
+/// The library files of a program (every file but the entry that is under a library root) whose
+/// objects are fresh: listed with the key the file has now, intact, and asking for no runtime this
+/// compiler does not emit. None at all under `SOND_NO_PKG`.
+fn plan_prebuilt(
+    files: &[sondc::resolve::ProgramFile],
+    colliding: &std::collections::HashSet<String>,
+    features: &[String],
+    globals: &[sondc::ast::Global],
+    funcs: &[sondc::ast::Function],
+    no_pkg: bool,
+) -> PkgPlan {
+    let lib_files: Vec<usize> =
+        (1..files.len()).filter(|&i| sondc::pkg::locate(&files[i].path).is_some()).collect();
+    let mut plan = PkgPlan {
+        skip: vec![false; funcs.len()],
+        objects: Vec::new(),
+        runtime: Vec::new(),
+        needs: Default::default(),
+        respell: Default::default(),
+        prebuilt: 0,
+        source: lib_files.len(),
+    };
+    if no_pkg || lib_files.is_empty() {
+        return plan;
+    }
+    let target = sondc::pkg::TARGETS[0];
+    let keys = sondc::pkg::file_keys(files, target, features);
+    let mut manifests = std::collections::HashMap::new();
+    let mut taken = Vec::new();
+    let mut defines = std::collections::HashSet::new();
+    for &i in &lib_files {
+        let Some(key) = &keys[i] else { continue };
+        let Some(p) = sondc::pkg::prebuilt(&files[i].path, target, key, &mut manifests) else { continue };
+        if !p.meta.runtime.iter().all(|r| sondc::codegen::RUNTIME_HELPERS.contains(&r.as_str())) {
+            continue;
+        }
+        taken.push(i);
+        defines.extend(p.meta.defines.iter().cloned());
+        plan.needs.extend(p.meta.needs.iter().cloned());
+        for r in p.meta.runtime {
+            if !plan.runtime.contains(&r) {
+                plan.runtime.push(r);
+            }
+        }
+        plan.objects.push(p.object);
+    }
+    let symbols: std::collections::HashSet<&str> =
+        funcs.iter().map(|f| f.name.as_str()).chain(globals.iter().map(|g| g.name.as_str())).collect();
+    // Every library file's names are spelled as the objects spell them, the ones compiled from
+    // source too: an object calls into a module below it by that spelling, prebuilt or not.
+    plan.respell = sondc::pkg::respellings(files, &lib_files, colliding, &|n| symbols.contains(n));
+    for (i, f) in funcs.iter().enumerate() {
+        plan.skip[i] = plan.respell.get(&f.name).is_some_and(|c| defines.contains(c));
+    }
+    // What a prebuilt object defines, the program does not need to export.
+    plan.needs.retain(|n| !defines.contains(n));
+    plan.prebuilt = taken.len();
+    plan.source = lib_files.len() - taken.len();
+    plan
+}
+
+/// Assembles the program's own code and links it with the prebuilt objects. False, with nothing
+/// written and nothing printed, when that does not work: the caller then builds from source.
+fn link_with_prebuilt(asm: &str, output: &str, flags: &[&str], objects: &[std::path::PathBuf]) -> bool {
+    let asm_path = format!("{output}.s");
+    let obj = format!("{output}.o");
+    if std::fs::write(&asm_path, asm).is_err() {
+        return false;
+    }
+    let assembled = Command::new("cc").args(["-c", &asm_path, "-o", &obj]).output();
+    let linked = assembled.is_ok_and(|o| o.status.success())
+        && Command::new("cc")
+            .args(flags)
+            .arg(&obj)
+            .args(objects)
+            .arg("-o")
+            .arg(output)
+            .output()
+            .is_ok_and(|o| o.status.success());
+    let _ = std::fs::remove_file(&asm_path);
+    let _ = std::fs::remove_file(&obj);
+    if !linked {
+        let _ = std::fs::remove_file(output);
+    }
+    linked
+}
+
+/// `--pkg-module`: the prebuilt object of the library module `input` (`sondc::pkg`), with its meta
+/// beside it. The object holds the code of the module's own functions (and of what the compiler
+/// generated for them), every name a library file defines spelled canonically.
+#[allow(clippy::too_many_arguments)]
+fn build_pkg_module(
+    input: &str,
+    output: &str,
+    files: &[sondc::resolve::ProgramFile],
+    colliding: &std::collections::HashSet<String>,
+    features: &[String],
+    globals: &[sondc::ast::Global],
+    structs: &[sondc::ast::StructDef],
+    funcs: &[sondc::ast::Function],
+) -> ExitCode {
+    let refuse = |why: &str| {
+        eprintln!("sondc: {input} cannot be prebuilt: {why}");
+        ExitCode::FAILURE
+    };
+    if files.iter().any(|f| sondc::pkg::locate(&f.path).is_none())
+        || sondc::pkg::file_keys(files, sondc::pkg::TARGETS[0], features).first().cloned().flatten().is_none()
+    {
+        return refuse("it, or a file it includes, is under no `lib` root");
+    }
+    let symbols: std::collections::HashSet<&str> =
+        funcs.iter().map(|f| f.name.as_str()).chain(globals.iter().map(|g| g.name.as_str())).collect();
+    let all: Vec<usize> = (0..files.len()).collect();
+    let respell = sondc::pkg::respellings(files, &all, colliding, &|n| symbols.contains(n));
+    // Every name some file of the library defines: what is not one of them, the compiler made.
+    let owned: std::collections::HashSet<String> = files
+        .iter()
+        .flat_map(|f| f.names.iter().map(|n| sondc::pkg::spliced(n, f, colliding)))
+        .collect();
+    let own: std::collections::HashSet<String> = files[0]
+        .names
+        .iter()
+        .map(|n| sondc::pkg::spliced(n, &files[0], colliding))
+        .filter(|n| funcs.iter().any(|f| &f.name == n))
+        .collect();
+    if own.iter().any(|n| !respell.contains_key(n)) {
+        return refuse("it defines a platform entry point (`main`), which a program owns");
+    }
+    let emit: Vec<bool> = funcs.iter().map(|f| own.contains(&f.name) || !owned.contains(&f.name)).collect();
+    let emitted = std::panic::catch_unwind(|| sondc::codegen::emit_module_g(globals, structs, funcs, &emit, &own));
+    let (asm, runtime) = match emitted {
+        Ok(Ok(r)) => r,
+        Ok(Err(why)) => return refuse(&why),
+        Err(e) => return refuse(&panic_message(&e)),
+    };
+    let asm = sondc::pkg::respell_asm(&asm, &respell);
+    let asm_path = format!("{output}.s");
+    if let Err(e) = std::fs::write(&asm_path, &asm) {
+        eprintln!("sondc: cannot write {asm_path}: {e}");
+        return ExitCode::FAILURE;
+    }
+    let assembled = Command::new("cc").args(["-c", &asm_path, "-o", output]).status();
+    let _ = std::fs::remove_file(&asm_path);
+    if !assembled.is_ok_and(|s| s.success()) {
+        eprintln!("sondc: assembler (cc) failed");
+        return ExitCode::FAILURE;
+    }
+    let needs = match Command::new("nm").args(["-u", output]).output() {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .filter_map(|l| l.split_whitespace().last().map(str::to_string))
+            .collect::<std::collections::BTreeSet<String>>(),
+        _ => {
+            eprintln!("sondc: cannot list the undefined symbols of {output} (nm)");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut defines: Vec<String> = own.iter().map(|n| respell[n].clone()).collect();
+    defines.sort();
+    let meta = sondc::pkg::Meta { runtime, needs: needs.into_iter().collect(), defines };
+    let meta_path = Path::new(output).with_extension("meta");
+    if let Err(e) = std::fs::write(&meta_path, meta.render()) {
+        eprintln!("sondc: cannot write {}: {e}", meta_path.display());
+        return ExitCode::FAILURE;
+    }
+    println!("sondc: wrote library object `{output}`");
+    ExitCode::SUCCESS
 }
 
 /// Assembles `asm` to an object named after the output, then links it with `flags`. Linking the

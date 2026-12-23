@@ -3,7 +3,12 @@
 # content-addressed packages:
 #
 #   sondc-linux-amd64, sondc-linux-arm64  bin/sondc and bin/sond, static musl binaries
-#   sond-stdlib                           lib/sond (no tests), Sond.md and the man pages
+#   sond-stdlib                           lib/sond (no tests), its modules prebuilt as objects
+#                                         (lib/sond-pkg) with their C and Sond headers
+#                                         (include/sond), Sond.md and the man pages
+#
+# The same library also comes back as sond-lib-<version>.tgz (lib/, pkg/<target>/, include/), kept
+# as an artifact of the run.
 #
 # Started by a published GitHub Release, by the versioning workflow (release-please.yml) when it
 # creates a release, or by hand (workflow_dispatch, a dry run unless told otherwise). Every job runs
@@ -129,8 +134,9 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  # The library's modules are prebuilt by the linux-amd64 compiler of this release.
   stdlib:
-    needs: prepare
+    needs: [prepare, build]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -139,6 +145,16 @@ jobs:
           ref: ${{ needs.prepare.outputs.commit }}
           fetch-depth: 0
           persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: bundle-sondc-linux-amd64
+          path: ${{ runner.temp }}/compiler
+      - name: The linux-amd64 compiler
+        id: compiler
+        run: |
+          c="$RUNNER_TEMP/compiler"
+          tar -C "$c" -xf "$c/bundle.tar"
+          echo "bin=$(echo "$c"/sondc-linux-amd64-*/payload/bin)" >>"$GITHUB_OUTPUT"
       - id: package
         uses: fredyk/sond-build-action@v1
         with:
@@ -146,12 +162,30 @@ jobs:
           version: ${{ needs.prepare.outputs.version }}
           license: Apache-2.0
           upstream: github.com/${{ github.repository }}@${{ needs.prepare.outputs.commit }}
-          linkage: "none: Sond source library, architecture independent"
+          linkage: "none: Sond source library; lib/sond-pkg holds its prebuilt objects for x86_64-linux, built by sondc ${{ needs.prepare.outputs.version }}"
           license-files: |
             LICENSE=share/licenses/sond-stdlib/COPYING
             NOTICE
-          build: ci/release/stage-stdlib-package.sh . "$SOND_PAYLOAD"
+          build: >-
+            ci/release/stage-stdlib-package.sh . "$SOND_PAYLOAD" &&
+            "${{ steps.compiler.outputs.bin }}/sond" pkg build "$SOND_PAYLOAD/lib/sond"
+            "$SOND_PAYLOAD/lib/sond-pkg" --target x86_64-linux --include "$SOND_PAYLOAD/include/sond"
           upload-artifact: "false"
+      # The same trees as one tarball, checked before anything ships: the objects are the listed
+      # ones, libsond.a defines no symbol twice, and every header parses.
+      - name: sond-lib-<version>.tgz
+        env:
+          BUNDLE: ${{ steps.package.outputs.bundle }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          SOND_BIN: ${{ steps.compiler.outputs.bin }}
+        run: |
+          sk="$BUNDLE/payload/lib/sond-pkg/x86_64-linux/SKIPPED"
+          if [ -s "$sk" ]; then
+            echo "not prebuilt: $(wc -l <"$sk") module(s)"
+            cut -c1-200 "$sk" | head -40
+          fi
+          ci/release/lib-tarball.sh "$BUNDLE/payload" "$VERSION" "$RUNNER_TEMP/tarballs"
+          ci/release/check-lib-tarball.sh "$RUNNER_TEMP/tarballs/sond-lib-$VERSION.tgz" "$SOND_BIN/sondc"
       - name: Keep the bundle
         env:
           BUNDLE: ${{ steps.package.outputs.bundle }}
@@ -160,6 +194,12 @@ jobs:
         with:
           name: bundle-sond-stdlib
           path: ${{ runner.temp }}/bundle.tar
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sond-lib-${{ needs.prepare.outputs.version }}
+          path: ${{ runner.temp }}/tarballs/*.tgz
           if-no-files-found: error
           retention-days: 14
 

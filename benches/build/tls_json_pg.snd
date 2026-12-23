@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// A program that uses three library stacks: HTTPS, JSON and the PostgreSQL client.
+include "any/tls/https.snd"
+include "any/json.snd"
+include "any/db/postgres/client.snd"
+
+fn main() -> i64 {
+    return 0
+}

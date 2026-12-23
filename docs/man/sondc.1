@@ -6,8 +6,8 @@ sondc \- compile a Sond source file to a native x86-64 program
 .I input.snd
 .RB [ \-o
 .IR output ]
-.RB [ \-\-freestanding " | " \-\-uefi " | " \-\-shared ]
-.RB [ \-\-emit\-header ]
+.RB [ \-\-freestanding " | " \-\-uefi " | " \-\-shared " | " \-\-object " | " \-\-pkg\-module ]
+.RB [ \-\-emit\-header " | " \-\-emit\-c\-header " | " \-\-pkg\-key ]
 .br
 .B sondc \-\-version
 .SH DESCRIPTION
@@ -51,15 +51,83 @@ position\-independent and libc\-free, with each
 .B pub fn
 exported in the dynamic symbol table, importable from C/C++/Go/Rust/Python.
 .TP
+.B \-\-object
+Emit a relocatable object with the same C ABI as
+.BR \-\-shared ,
+for linking in at build time (\fBar rcs libX.a\fR, \fBcc main.c x.o\fR).
+.TP
+.B \-\-pkg\-module
+Write the prebuilt object of a library module (see
+.BR "PREBUILT LIBRARY OBJECTS" ),
+and its meta beside it
+.RI ( output
+with the extension
+.BR .meta ).
+A module whose code needs what only a whole program sets up (threads, a serial port) is
+refused, naming why.
+.TP
 .B \-\-emit\-header
 Print the module's public interface (the
 .B pub
 declarations with their contracts, bodies stripped) and exit.
 .TP
+.B \-\-emit\-c\-header
+Print the C header of the module's
+.B \-\-object
+build: one declaration per
+.B pub fn
+a C caller can call (integers and
+.B bool
+as 64\-bit integers, pointers, views and structs as addresses); the others are named in a
+comment. Writes nothing else.
+.TP
+.B \-\-pkg\-key
+Print the key the module's prebuilt object is listed under, and exit.
+.TP
 .B \-\-version
 Print
 .B sondc
 and its version on one line, and exit.
+.SH PREBUILT LIBRARY OBJECTS
+.B sond pkg build
+compiles every library module into an object of its own,
+.IR <pkg>/<target>/<module>.o ,
+with the code of that module's functions and nothing else (no entry, no runtime, no data of
+its globals), and a meta
+.I <module>.meta
+naming what the object needs from the program that links it. The objects are listed in
+.IR <pkg>/<target>/MANIFEST
+with a key and their SHA\-256, and grouped in
+.IR <pkg>/<target>/libsond.a .
+The key of a file covers its own bytes, its path under its library root, the keys of the files
+it includes, the target, the active features and the compiler's identity (its version and the
+hash of its sources): a change anywhere below a module makes its object stale.
+.PP
+A hosted program
+.RB ( sondc
+.IR prog.snd ,
+and
+.B \-\-test
+builds) takes the object of every library module it includes that is fresh: listed with the key
+the file has now, with the bytes listed. It still reads and checks the whole program, so every
+error and warning is the one a build from source gives, but it generates and assembles code only
+for its own functions and for the modules without a fresh object, and links the objects. When
+they do not link, the program is built from source. Objects are looked for beside the module's
+library root
+.RI ( pkg/
+beside a
+.I lib/
+root,
+.I <prefix>/lib/sond\-pkg
+beside
+.IR <prefix>/lib/sond ).
+Coverage, debug, obfuscated, replicated and cross builds, and every other target, compile the
+library from source.
+.B SOND_NO_PKG=1
+always compiles from source. With
+.BR SONDC_TIMINGS ,
+the compiler says how many modules came prebuilt
+.RB ( "sondc\-pkg: N prebuilt, M from source" ).
 .SH DEFAULT TARGET
 With no target flag, the output is a hosted executable linked with the C runtime;
 the entry function's value becomes the process exit code.
@@ -85,6 +153,11 @@ The standard library (a copy of the repository's
 .TP
 .I ~/.local/include/sond/
 Generated header interfaces.
+.TP
+.I ~/.local/lib/sond\-pkg/<target>/
+Prebuilt objects of the standard library (installed with the
+.B sond\-stdlib
+package).
 .TP
 .I ~/.cache/sond/build/
 Compilation cache.

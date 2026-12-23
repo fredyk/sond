@@ -32,6 +32,35 @@ Point an AI model or an editor at it.
 sondc hello.snd -o hello   # compile
 ./hello                     # run (exit code = the entry function's value)
 .fi
+.PP
+.B sond pkg build
+.I lib pkg
+.RB [ \-\-target " x86_64\-linux] [" \-\-include
+.IR dir ]
+.RB [ \-j
+.IR N ]
+compiles every library module under
+.I lib
+(tests left out) into a prebuilt object
+.I pkg/<target>/<module>.o
+and its meta
+.IR <module>.meta ,
+groups the objects in
+.IR pkg/<target>/libsond.a ,
+lists them with their keys in
+.IR pkg/<target>/MANIFEST ,
+and lists in
+.I pkg/<target>/SKIPPED
+each module that cannot be prebuilt, with the compiler's first line (a program compiles it from
+source). With
+.BR \-\-include ,
+each module built for the first target also gets its C header
+.RI ( dir/<module>.h )
+and its Sond header
+.RI ( dir/<module>.snd ).
+See
+.BR sondc (1),
+PREBUILT LIBRARY OBJECTS.
 .SH USING SOND AS A TOOLCHAIN
 .B tools/install.sh
 installs Sond like a self\-contained toolchain (in the spirit of Go's

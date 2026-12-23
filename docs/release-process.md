@@ -47,7 +47,7 @@ without a valid prefix are not counted towards a release.
    |---|---|---|
    | `prepare` | checks out the tag and checks that it is `v` plus the version in `compiler/Cargo.toml` (`ci/release/check-version.sh`) | none |
    | `build` | for `linux-amd64` and `linux-arm64`: builds `sondc` and `sond` as static musl binaries with cargo (`ci/release/build-compiler.sh`) and packs them with [`fredyk/sond-build-action`](https://github.com/fredyk/sond-build-action) | none |
-   | `stdlib` | lays out the standard library package (`ci/release/stage-stdlib-package.sh`) and packs it the same way | none |
+   | `stdlib` | lays out the standard library package (`ci/release/stage-stdlib-package.sh`), prebuilds its modules with the linux-amd64 compiler (`sond pkg build`, see below), packs it the same way, and writes and checks `sond-lib-<version>.tgz` | none |
    | `smoke` | per target, installs the packages into a throwaway home and checks that `sondc --version` and `sond --version` report the release, that a hello program compiles and runs, and that `sond test` passes on a library test (`ci/release/smoke.sh`); arm64 runs under qemu-user | none |
    | `preflight` | verifies every bundle, refuses any test or source file, and asks dist.sond.dev whether each version is new or already published with the same object (`ci/release/publish.sh --dry-run`); prints the Homebrew formula the release would get | none |
    | `publish` | signs and publishes each package with [`fredyk/sond-publish-action`](https://github.com/fredyk/sond-publish-action), which also checks its inclusion in the transparency log; then commits the formula to the Homebrew tap (`ci/release/update-tap.sh`) | all three |
@@ -70,7 +70,7 @@ computed from the commits. `initial-version` has no effect once a release exists
 | Package | Contents |
 |---|---|
 | `sondc-linux-amd64`, `sondc-linux-arm64` | `bin/sondc`, `bin/sond`, `share/licenses/<name>/` |
-| `sond-stdlib` | `lib/sond/` (no `*_test.snd`, no `tests/`), `share/sond/Sond.md`, `share/man/man1/` |
+| `sond-stdlib` | `lib/sond/` (no `*_test.snd`, no `tests/`), `lib/sond-pkg/<target>/` (every module prebuilt as an object, grouped in `libsond.a`), `include/sond/` (each module's C and Sond header), `share/sond/Sond.md`, `share/man/man1/` |
 
 The packages install into the same prefix (`~/.local`), the layout `sondc` looks in
 (`~/.local/bin/sondc`, `~/.local/lib/sond`). The version of every package is the tag without its
@@ -101,6 +101,57 @@ yourself instead of trusting the key the registry serves:
 It prints the object id, the log index and the tree size it checked. The same check on a bundle
 you built yourself is `sondpkg verify-published <bundle> --url https://dist.sond.dev --log-key
 <key>`, and `sondpkg object-id <bundle>` gives the object a rebuild must match.
+
+## The library tarball and its prebuilt objects
+
+The `stdlib` job runs the linux-amd64 compiler of the `build` job over the staged library:
+
+    sond pkg build <stdlib>/lib/sond <stdlib>/lib/sond-pkg --target x86_64-linux \
+      --include <stdlib>/include/sond
+
+Every library module becomes `lib/sond-pkg/x86_64-linux/<module path>.o`, exactly what `sondc
+<module> --pkg-module` writes: the code of that module's own functions and nothing else (no entry, no
+runtime helpers, no data of its globals, which the program linking it defines once), every name a
+library file defines spelled canonically (`name__p<hash of the file's path>`), so the object links
+into any program whatever the program calls its own functions. Beside it, `<module path>.meta`
+lists the runtime helpers the object calls, the symbols it leaves undefined and the ones it
+defines. `libsond.a` groups every object once. `MANIFEST` lists every object as `<key> <sha256 of
+the object> <sha256 of the meta> <path>`; `SKIPPED` lists each module that cannot be prebuilt (it
+does not compile alone, or its code needs what only a whole program sets up: threads, a serial
+port), with the compiler's first line (the job log prints it); a program compiles those from
+source. Every module built also gets `include/sond/<module path>.h`, the C declarations of the
+functions a C caller can call through a `sondc --object` build (`sondc --emit-c-header`), and
+`include/sond/<module path>.snd`, its Sond interface (`sondc --emit-header`). Both published
+compilers emit x86-64 by default, so one set of objects serves both.
+
+The same three trees ship once more as `sond-lib-<version>.tgz` (`ci/release/lib-tarball.sh`):
+
+    lib/                       the library sources
+    pkg/x86_64-linux/          <module path>.o and .meta, libsond.a, MANIFEST, SKIPPED
+    include/                   <module path>.h and <module path>.snd
+
+Its bytes depend on the library only (sorted, no times, no owners). Before anything ships,
+`ci/release/check-lib-tarball.sh` checks it: no test and no source, every MANIFEST lists exactly the
+objects beside it with the hashes of each object and its meta, `libsond.a` holds exactly those
+objects and defines no symbol twice, every object has both headers, every C header parses (`cc
+-fsyntax-only`) and every Sond header parses (`sondc --entry-info`). A failure there fails the
+`stdlib` job, and nothing is published. The tarball is kept as the run's artifact
+`sond-lib-<version>`; on dist.sond.dev the same content is the `sond-stdlib` package.
+
+What the objects are for: a hosted program (`sondc prog.snd`, `sond build`, `sond run`, and
+`--test` builds) that includes library modules takes the object of each one that is fresh, and
+generates and assembles code only for its own functions and for the modules without one. It still
+reads and checks the whole program, so every error and warning is the one a source build gives.
+Fresh means listed with the key the file has now: a Merkle hash of the file's bytes, its path under
+the library root, the keys of the files it includes, the target, the active features and the
+compiler's identity (its version and the SHA-256 of its sources, the same for every host), with the
+object's and meta's bytes the ones listed. A change in a module makes its object and the objects of
+every module above it stale; the modules below it stay prebuilt. Objects are looked for beside the
+library root (`pkg/` beside `lib/`, as in the tarball; `<prefix>/lib/sond-pkg` beside the installed
+`<prefix>/lib/sond`). When the objects do not link with the program, it is built from source.
+Coverage, debug, obfuscated, replicated and cross builds compile the library from source, and
+`SOND_NO_PKG=1` always does. With `SONDC_TIMINGS` set, the compiler prints `sondc-pkg: N prebuilt,
+M from source`; `ci/lib-pkg-bench.sh` measures what the objects save on real programs.
 
 ## Dry run
 

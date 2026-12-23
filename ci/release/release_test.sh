@@ -374,5 +374,71 @@ wfcheck "versioning bot: only features, fixes and reverts make a release; other 
 wfcheck "commit lint: every pull request title and commit is checked" \
 	'set(w["commit-lint"]["on"]["pull_request"]["types"]) >= {"opened", "edited", "synchronize", "reopened"} and "check-commit-title.sh" in text(w["commit-lint"])'
 
+# ---- lib-tarball.sh STDLIB VERSION OUT: sond-lib-<version>.tgz from the stdlib payload ----------
+# A payload as the release's stdlib job stages it: lib/sond (sources), lib/sond-pkg/<target> (objects,
+# their metas, libsond.a and the MANIFEST) and include/sond (headers). The objects are real, from
+# cc, so ar and nm see real members and symbols.
+command -v cc >/dev/null && command -v nm >/dev/null && command -v ar >/dev/null ||
+	{ apt-get update -qq && apt-get install -y -qq gcc libc6-dev binutils; } >/dev/null 2>&1
+lt="$here/lib-tarball.sh"
+cl="$here/check-lib-tarball.sh"
+mkpayload() { # mkpayload DIR: a well-formed stdlib payload with one module, any/m
+	local p=$1 pk=$1/lib/sond-pkg/x86_64-linux
+	mkdir -p "$p/lib/sond/any" "$pk/any" "$p/include/sond/any" "$p/share/sond"
+	printf 'pub fn add(a: i64, b: i64) -> i64 {\n    a + b\n}\n' >"$p/lib/sond/any/m.snd"
+	echo "reference" >"$p/share/sond/Sond.md"
+	printf '#include <stdint.h>\nint64_t add__p0123456789(int64_t a, int64_t b) { return a + b; }\n' >"$t/m.c"
+	cc -c "$t/m.c" -o "$pk/any/m.o"
+	printf '# sond pkg 2 module\nruntime\nneeds\ndefines add__p0123456789\n' >"$pk/any/m.meta"
+	cp "$pk/any/m.o" "$t/any__m.o" && rm -f "$pk/libsond.a" && ar rcsD "$pk/libsond.a" "$t/any__m.o"
+	printf '# sond pkg 2 x86_64-linux\n%s %s %s any/m.o\n' "$(h64 a)" "$(sha256sum "$pk/any/m.o" | cut -d' ' -f1)" \
+		"$(sha256sum "$pk/any/m.meta" | cut -d' ' -f1)" >"$pk/MANIFEST"
+	: >"$pk/SKIPPED"
+	printf '#pragma once\n#include <stdint.h>\nint64_t add(int64_t a, int64_t b);\n' >"$p/include/sond/any/m.h"
+	printf '// Auto-generated Sond header.\n\npub extern fn add(a: i64, b: i64) -> i64\n' >"$p/include/sond/any/m.snd"
+}
+# A fake sondc for the Sond headers: `--entry-info FILE` parses when FILE has no `broken`.
+printf '#!/bin/sh\n[ "$1" = --entry-info ] && ! grep -q broken "$2"\n' >"$t/fakesondc"; chmod +x "$t/fakesondc"
+mkpayload "$t/std"
+"$lt" "$t/std" 0.4.0 "$t/tb" >/dev/null 2>&1
+tgz=$t/tb/sond-lib-0.4.0.tgz
+check "lib-tarball: sond-lib-<version>.tgz is written" test -f "$tgz"
+check "lib-tarball: lib/, pkg/<target>/ and include/ at the top, nothing else" \
+	test "$(tar -tzf "$tgz" 2>/dev/null | grep -v '/$' | sort | tr '\n' ' ')" = \
+	"include/any/m.h include/any/m.snd lib/any/m.snd pkg/x86_64-linux/MANIFEST pkg/x86_64-linux/SKIPPED pkg/x86_64-linux/any/m.meta pkg/x86_64-linux/any/m.o pkg/x86_64-linux/libsond.a "
+"$lt" "$t/std" 0.4.0 "$t/tb2" >/dev/null 2>&1
+check "lib-tarball: two builds of one payload are the same bytes" cmp -s "$tgz" "$t/tb2/sond-lib-0.4.0.tgz"
+check "lib-tarball: an existing tarball is refused, never overwritten" fails_with "$lt" "$t/std" 0.4.0 "$t/tb"
+mkdir -p "$t/nopkg"; cp -a "$t/std/." "$t/nopkg/"; rm -rf "$t/nopkg/lib/sond-pkg"
+check "lib-tarball: a payload without objects is refused" fails_with "$lt" "$t/nopkg" 0.4.0 "$t/tb3"
+mkdir -p "$t/noinc"; cp -a "$t/std/." "$t/noinc/"; rm -rf "$t/noinc/include"
+check "lib-tarball: a payload without headers is refused" fails_with "$lt" "$t/noinc" 0.4.0 "$t/tb4"
+
+# ---- check-lib-tarball.sh TGZ SONDC: the objects are the listed ones and the headers parse ------
+check "check-lib: a well-formed tarball passes" "$cl" "$tgz" "$t/fakesondc"
+badtgz() { # badtgz NAME EDIT...: a tarball of a payload changed by EDIT (run in the payload)
+	rm -rf "$t/bad-$1"; mkpayload "$t/bad-$1"; local n=$1; shift
+	(cd "$t/bad-$n" && "$@") && "$lt" "$t/bad-$n" 0.4.0 "$t/tb-$n" >/dev/null 2>&1
+	echo "$t/tb-$n/sond-lib-0.4.0.tgz"
+}
+b=$(badtgz cparse sh -c 'printf "int64_t (;\n" >>include/sond/any/m.h')
+check "check-lib: a C header that does not parse fails" fails_with "$cl" "$b" "$t/fakesondc"
+b=$(badtgz sndparse sh -c 'printf "broken\n" >>include/sond/any/m.snd')
+check "check-lib: a Sond header that does not parse fails" fails_with "$cl" "$b" "$t/fakesondc"
+b=$(badtgz sum sh -c 'echo x >>lib/sond-pkg/x86_64-linux/any/m.o')
+check "check-lib: an object that is not the one its MANIFEST lists fails" fails_with "$cl" "$b" "$t/fakesondc"
+b=$(badtgz msum sh -c 'echo x >>lib/sond-pkg/x86_64-linux/any/m.meta')
+check "check-lib: a meta that is not the one its MANIFEST lists fails" fails_with "$cl" "$b" "$t/fakesondc"
+b=$(badtgz stray sh -c 'cp lib/sond-pkg/x86_64-linux/any/m.o lib/sond-pkg/x86_64-linux/any/n.o')
+check "check-lib: an object its MANIFEST does not list fails" fails_with "$cl" "$b" "$t/fakesondc"
+b=$(badtgz noar sh -c 'rm lib/sond-pkg/x86_64-linux/libsond.a')
+check "check-lib: a target without libsond.a fails" fails_with "$cl" "$b" "$t/fakesondc"
+b=$(badtgz twice sh -c 'cp lib/sond-pkg/x86_64-linux/any/m.o any__n.o && ar rcsD lib/sond-pkg/x86_64-linux/libsond.a any__n.o && rm any__n.o')
+check "check-lib: a libsond.a with a member not listed, defining a symbol twice, fails" fails_with "$cl" "$b" "$t/fakesondc"
+b=$(badtgz nohdr sh -c 'rm include/sond/any/m.h')
+check "check-lib: an object without its C header fails" fails_with "$cl" "$b" "$t/fakesondc"
+b=$(badtgz test sh -c 'echo x >lib/sond/any/m_test.snd')
+check "check-lib: a test file in the tarball fails" fails_with "$cl" "$b" "$t/fakesondc"
+
 echo "release_test: $fails failed"
 [ "$fails" = 0 ]

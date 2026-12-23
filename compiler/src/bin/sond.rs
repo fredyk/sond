@@ -9,6 +9,7 @@
 //!   sond run   <file.snd>   compile the file and run it
 //!   sond iface-hash <dir-or-file>   the contract hash of a module (RFC-0006)
 //!   sond verify [deps.snd]  recompute both hashes of every pinned module from the cache
+//!   sond pkg build <lib> <pkg>   every library module as a prebuilt archive (`sondc::pkg`)
 //!
 //! `sond test` compiles with `sondc --test` (which synthesizes a harness that runs each
 //! test) to a temporary binary, runs it, and propagates its exit code, nonzero if any
@@ -42,7 +43,10 @@ fn usage() -> ExitCode {
          run   <file.snd>   compile the file and run it\n  \
          iface-hash [--text] <dir-or-file>\n  \
          \x20                 the contract hash of a module (--text: the interface it is taken over)\n  \
-         verify [deps.snd]  recompute both hashes of every pinned module from the cache"
+         verify [deps.snd]  recompute both hashes of every pinned module from the cache\n  \
+         pkg build <lib> <pkg> [--target x86_64-linux|aarch64-linux]... [--include <dir>] [-j N]\n  \
+         \x20                 every library module as a prebuilt archive pkg/<target>/<module>.a,\n  \
+         \x20                 and with --include its C and Sond headers"
     );
     ExitCode::from(2)
 }
@@ -703,6 +707,7 @@ fn main() -> ExitCode {
             }
             run_binary(&out)
         }
+        "pkg" => pkg_command(&sondc, &args[2..]),
         "iface-hash" => {
             // sond iface-hash [--text] <dir-or-file>, the contract hash of a module: the hash of its
             // public interface, which a `contract` pin in deps.snd names (RFC-0006).
@@ -768,4 +773,299 @@ mod compiler_crash_tests {
         assert!(!compiler_crashed(Some(0)));
         assert!(!compiler_crashed(None));
     }
+}
+
+/// `sond pkg build <lib> <pkg> [--target T]... [--include DIR] [-j N]`: compiles every library
+/// module under `<lib>` (`sondc::pkg::library_modules`) into its prebuilt object
+/// `<pkg>/<T>/<module>.o` and meta `<module>.meta`, as `sondc <module> --pkg-module` writes them,
+/// groups the objects in `<pkg>/<T>/libsond.a`, and lists them in `<pkg>/<T>/MANIFEST` keyed by
+/// the compiler (`sondc --pkg-key`). A module that cannot be prebuilt for a target is listed in
+/// `<pkg>/<T>/SKIPPED` with the compiler's first line, never silently dropped: a program that
+/// includes it compiles it from source. With `--include`, every module built for the first
+/// target also gets its C header (`<dir>/<module>.h`) and its Sond header (`<dir>/<module>.snd`).
+fn pkg_command(sondc: &Path, rest: &[String]) -> ExitCode {
+    let usage = || {
+        eprintln!(
+            "usage: sond pkg build <lib> <pkg> [--target x86_64-linux] [--include <dir>] [-j N]"
+        );
+        ExitCode::from(2)
+    };
+    if rest.first().map(String::as_str) != Some("build") {
+        return usage();
+    }
+    let mut positional = Vec::new();
+    let mut targets: Vec<String> = Vec::new();
+    let mut include: Option<PathBuf> = None;
+    let mut jobs = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let mut it = rest[1..].iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--target" => match it.next() {
+                Some(t) if sondc::pkg::TARGETS.contains(&t.as_str()) => targets.push(t.clone()),
+                other => {
+                    eprintln!(
+                        "sond pkg: unknown target `{}`; the targets are {}",
+                        other.map_or("", |s| s.as_str()),
+                        sondc::pkg::TARGETS.join(", ")
+                    );
+                    return ExitCode::from(2);
+                }
+            },
+            "--include" => match it.next() {
+                Some(d) => include = Some(PathBuf::from(d)),
+                None => return usage(),
+            },
+            "-j" | "--jobs" => match it.next().and_then(|n| n.parse::<usize>().ok()).filter(|&n| n > 0) {
+                Some(n) => jobs = n,
+                None => return usage(),
+            },
+            f if f.starts_with('-') => return usage(),
+            p => positional.push(PathBuf::from(p)),
+        }
+    }
+    let [lib, out] = positional.as_slice() else { return usage() };
+    if targets.is_empty() {
+        targets.push(sondc::pkg::TARGETS[0].to_string());
+    }
+    targets.dedup();
+    let Ok(lib) = std::path::absolute(lib) else { return usage() };
+    if !lib.is_dir() {
+        eprintln!("sond pkg: no library at {}", lib.display());
+        return ExitCode::FAILURE;
+    }
+    for d in targets.iter().map(|t| out.join(t)).chain(include.clone()) {
+        if d.exists() {
+            eprintln!("sond pkg: {} already exists; objects are built into a new directory, never merged", d.display());
+            return ExitCode::FAILURE;
+        }
+    }
+    let modules = sondc::pkg::library_modules(&lib);
+    if modules.is_empty() {
+        eprintln!("sond pkg: no library module under {}", lib.display());
+        return ExitCode::FAILURE;
+    }
+    // The modules are compiled from a copy of the library in a root named `lib`, the root an
+    // `include` walks up to, and with a HOME of their own: whatever the library is called where it
+    // sits (an installed `lib/sond`, a staged tree), every include resolves inside this library
+    // and never in another one installed on the machine. The key does not depend on where the
+    // tree is, so the objects stay fresh wherever the library is put next.
+    let work_root = out.join(format!(".sond-pkg-work-{}", std::process::id()));
+    let home = work_root.join("home");
+    let src_lib = work_root.join("lib");
+    if let Err(e) = std::fs::create_dir_all(&home).and_then(|_| copy_tree(&lib, &src_lib)) {
+        eprintln!("sond pkg: cannot stage the library in {}: {e}", work_root.display());
+        let _ = std::fs::remove_dir_all(&work_root);
+        return ExitCode::FAILURE;
+    }
+    let code = pkg_build(sondc, &src_lib, &home, &work_root, &modules, &targets, out, include, jobs);
+    let _ = std::fs::remove_dir_all(&work_root);
+    code
+}
+
+/// Copies the tree `from` into `to` (created), files and directories, following links.
+fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for e in std::fs::read_dir(from)? {
+        let e = e?;
+        let (src, dst) = (e.path(), to.join(e.file_name()));
+        if src.is_dir() {
+            copy_tree(&src, &dst)?;
+        } else {
+            std::fs::copy(&src, &dst)?;
+        }
+    }
+    Ok(())
+}
+
+/// The body of `sond pkg build`, over the staged copy `lib` of the library.
+#[allow(clippy::too_many_arguments)]
+fn pkg_build(
+    sondc: &Path,
+    lib: &Path,
+    home: &Path,
+    work_root: &Path,
+    modules: &[String],
+    targets: &[String],
+    out: &Path,
+    include: Option<PathBuf>,
+    jobs: usize,
+) -> ExitCode {
+
+    let mut first_built: Vec<String> = Vec::new();
+    for (ti, target) in targets.iter().enumerate() {
+        let dir = out.join(target);
+        let work = work_root.join("obj").join(target);
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            eprintln!("sond pkg: cannot create {}: {e}", dir.display());
+            return ExitCode::FAILURE;
+        }
+        if let Err(e) = std::fs::create_dir_all(&work) {
+            eprintln!("sond pkg: cannot create {}: {e}", work.display());
+            return ExitCode::FAILURE;
+        }
+        // What the compiler says names the staged copy: say the library path instead.
+        let staged = format!("{}/", lib.display());
+        let members = work.join("members");
+        if let Err(e) = std::fs::create_dir_all(&members) {
+            eprintln!("sond pkg: cannot create {}: {e}", members.display());
+            return ExitCode::FAILURE;
+        }
+        let results = sondc::pkg::parallel_map(modules, jobs, |_, rel| {
+            pkg_one(sondc, lib, home, rel, &dir, &members).map_err(|e| e.replace(&staged, ""))
+        });
+        let results = modules.iter().cloned().zip(results);
+        let mut entries = Vec::new();
+        let mut skipped = String::new();
+        for (rel, r) in results {
+            match r {
+                Ok(e) => {
+                    if ti == 0 {
+                        first_built.push(rel);
+                    }
+                    entries.push(e);
+                }
+                Err(why) => skipped.push_str(&format!("{rel}.snd: {why}\n")),
+            }
+        }
+        let manifest = sondc::pkg::render_manifest(target, &entries);
+        if let Err(e) = std::fs::write(dir.join("MANIFEST"), manifest)
+            .and_then(|_| std::fs::write(dir.join("SKIPPED"), &skipped))
+        {
+            eprintln!("sond pkg: cannot write the MANIFEST of {target}: {e}");
+            return ExitCode::FAILURE;
+        }
+        println!(
+            "sond pkg: {target}: {} built, {} skipped",
+            entries.len(),
+            skipped.lines().count()
+        );
+        if entries.is_empty() {
+            eprintln!("sond pkg: no module compiled for {target}; see {}", dir.join("SKIPPED").display());
+            return ExitCode::FAILURE;
+        }
+        // libsond.a: every object once, under a member name that keeps its path.
+        let mut objs: Vec<PathBuf> = entries
+            .iter()
+            .map(|e| members.join(sondc::pkg::member_name(e.path.trim_end_matches(".o"))))
+            .collect();
+        objs.sort();
+        let ar = env::var("SOND_AR").ok().filter(|a| !a.is_empty()).unwrap_or_else(|| "ar".into());
+        match Command::new(&ar).arg("rcsD").arg(dir.join("libsond.a")).args(&objs).output() {
+            Ok(o) if o.status.success() => {}
+            Ok(o) => {
+                eprintln!("sond pkg: {ar} failed on libsond.a: {}", first_line(&o));
+                return ExitCode::FAILURE;
+            }
+            Err(e) => {
+                eprintln!("sond pkg: cannot run {ar}: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    if let Some(inc) = include {
+        for rel in &first_built {
+            let src = lib.join(format!("{rel}.snd"));
+            for (flag, ext) in [("--emit-c-header", "h"), ("--emit-header", "snd")] {
+                let dst = inc.join(format!("{rel}.{ext}"));
+                let o = Command::new(sondc)
+                    .arg(&src)
+                    .arg(flag)
+                    .env(sondc::pkg::NO_PKG_ENV, "1")
+                    .env("HOME", home)
+                    .output();
+                match o {
+                    Ok(o) if o.status.success() => {
+                        if let Err(e) = dst
+                            .parent()
+                            .map_or(Ok(()), std::fs::create_dir_all)
+                            .and_then(|_| std::fs::write(&dst, &o.stdout))
+                        {
+                            eprintln!("sond pkg: cannot write {}: {e}", dst.display());
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                    Ok(o) => {
+                        eprintln!(
+                            "sond pkg: {rel}.snd {flag} failed: {}",
+                            String::from_utf8_lossy(&o.stderr).lines().next().unwrap_or("")
+                        );
+                        return ExitCode::FAILURE;
+                    }
+                    Err(e) => {
+                        eprintln!("sond pkg: cannot run {}: {e}", sondc.display());
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+        }
+        println!("sond pkg: headers of {} modules in {}", first_built.len(), inc.display());
+    }
+    ExitCode::SUCCESS
+}
+
+/// The first line of what a failed command said, for SKIPPED.
+fn first_line(o: &std::process::Output) -> String {
+    let err = String::from_utf8_lossy(&o.stderr);
+    let out = String::from_utf8_lossy(&o.stdout);
+    err.lines().chain(out.lines()).find(|l| !l.trim().is_empty()).unwrap_or("failed, saying nothing").to_string()
+}
+
+/// Builds one module's object and meta into `dir`, with a copy of the object in `members` under
+/// its member name in libsond.a.
+fn pkg_one(
+    sondc: &Path,
+    lib: &Path,
+    home: &Path,
+    rel: &str,
+    dir: &Path,
+    members: &Path,
+) -> Result<sondc::pkg::Entry, String> {
+    let src = lib.join(format!("{rel}.snd"));
+    let obj = dir.join(format!("{rel}.o"));
+    let meta = dir.join(format!("{rel}.meta"));
+    if let Some(p) = obj.parent() {
+        std::fs::create_dir_all(p).map_err(|e| format!("cannot create {}: {e}", p.display()))?;
+    }
+    let sondc_cmd = |extra: &[&std::ffi::OsStr]| {
+        let mut c = Command::new(sondc);
+        c.arg(&src).args(extra).env(sondc::pkg::NO_PKG_ENV, "1").env("SONDC_JOBS", "1").env("HOME", home);
+        c
+    };
+    let key = |when: &str| -> Result<String, String> {
+        let o = sondc_cmd(&["--pkg-key".as_ref()]).output().map_err(|e| format!("cannot run sondc: {e}"))?;
+        let k = String::from_utf8_lossy(&o.stdout).trim().to_string();
+        if !o.status.success() || k.len() != 64 {
+            return Err(format!("no key {when}: {}", first_line(&o)));
+        }
+        Ok(k)
+    };
+    let drop_outputs = || {
+        let _ = std::fs::remove_file(&obj);
+        let _ = std::fs::remove_file(&meta);
+    };
+    // The key is taken before and after the compile: a source that changed in between would
+    // otherwise be listed with the key of a text the object was not compiled from.
+    let before = key("before compiling")?;
+    let o = sondc_cmd(&["--pkg-module".as_ref(), "-o".as_ref(), obj.as_os_str()])
+        .output()
+        .map_err(|e| format!("cannot run sondc: {e}"))?;
+    if !o.status.success() || !obj.is_file() || !meta.is_file() {
+        drop_outputs();
+        return Err(first_line(&o));
+    }
+    if key("after compiling")? != before {
+        drop_outputs();
+        return Err("the module changed while it was compiled".into());
+    }
+    let bytes = std::fs::read(&obj).map_err(|e| format!("cannot read {}: {e}", obj.display()))?;
+    let meta_bytes = std::fs::read(&meta).map_err(|e| format!("cannot read {}: {e}", meta.display()))?;
+    std::fs::write(members.join(sondc::pkg::member_name(rel)), &bytes)
+        .map_err(|e| format!("cannot stage {rel} for libsond.a: {e}"))?;
+    Ok(sondc::pkg::Entry {
+        key: before,
+        sha256: sondc::sha256::hex(&sondc::sha256::sha256(&bytes)),
+        meta_sha256: sondc::sha256::hex(&sondc::sha256::sha256(&meta_bytes)),
+        path: format!("{rel}.o"),
+    })
 }

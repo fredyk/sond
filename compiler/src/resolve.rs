@@ -562,6 +562,27 @@ pub struct ResolvedProgram {
     /// include tree. The driver validates each `--feature=NAME` against this set, and a gate on a
     /// name absent from it is a compile error.
     pub declared_features: HashSet<String>,
+    /// Every file of the program, the entry first, in the order the include walk met them, with
+    /// what the splice did to its names.
+    pub files: Vec<ProgramFile>,
+    /// The names two or more files define, which the splice renamed `name__f<id>` in every file
+    /// but the entry.
+    pub colliding: HashSet<String>,
+}
+
+/// One file of a resolved program.
+#[derive(Debug, Clone)]
+pub struct ProgramFile {
+    /// The path the walk opened it by (symbolic links kept).
+    pub path: PathBuf,
+    /// Its canonical path: the identity the include edges and the spans use.
+    pub canon: PathBuf,
+    /// The mangling id of its colliding names (`None` for the entry, which is never renamed).
+    pub id: Option<u32>,
+    /// The top-level names it defines: its private functions and globals and its public surface.
+    pub names: HashSet<String>,
+    /// The files it includes, canonical.
+    pub includes: Vec<PathBuf>,
 }
 
 /// Like [`resolve_includes_scoped`], but also hands back the [`SpanMap`] every diagnostic needs:
@@ -908,7 +929,27 @@ fn resolve_includes_located_core(
     }
     cov_files.sort();
 
+    let files = g
+        .order
+        .iter()
+        .map(|(canon, path)| ProgramFile {
+            path: path.clone(),
+            canon: canon.clone(),
+            id: g.ids.get(canon).copied(),
+            names: g
+                .defines
+                .get(canon)
+                .into_iter()
+                .chain(g.exports.get(canon))
+                .flatten()
+                .cloned()
+                .collect(),
+            includes: g.edges.get(canon).cloned().unwrap_or_default(),
+        })
+        .collect();
     Ok(ResolvedProgram {
+        files,
+        colliding,
         src: out,
         cov_scope: scope,
         cov_files,
@@ -928,6 +969,8 @@ fn resolve_includes_located_core(
 /// (depth 0) gets no id, so a program's own functions are never mangled.
 #[derive(Default)]
 struct IncludeGraph {
+    /// Each file the walk met, in order: (canonical path, the path it was opened by).
+    order: Vec<(PathBuf, PathBuf)>,
     ids: std::collections::HashMap<PathBuf, u32>,
     defines: std::collections::HashMap<PathBuf, HashSet<String>>,
     /// Each file's `pub` surface: what `module::name` may reach.
@@ -1116,6 +1159,7 @@ fn build_graph(
     let Ok(src) = std::fs::read_to_string(path) else {
         return;
     };
+    g.order.push((canon.clone(), path.to_path_buf()));
     // Drop the feature-gated `include`/`import` lines the active set excludes before the graph sees
     // them, so an excluded file is never an edge and its private names never enter the mangling: a
     // program alternates files by gating its includes. An undeclared-feature gate is ignored here
@@ -1484,8 +1528,8 @@ pub(crate) fn include_candidates(rel: &str) -> Vec<String> {
 
 /// Searches for one candidate path through the roots, in order: relative to the
 /// including file, then a `lib/` root found by walking up the tree, then the system
-/// library `~/.local/lib/sond/`. The system root lets an isolated program (e.g. a
-/// sandboxed AI worker) pull in the shared libraries by their canonical path, while
+/// library `~/.local/lib/sond/`. The system root lets an isolated build (e.g. a
+/// sandboxed build directory) pull in the shared libraries by their canonical path, while
 /// seeing only the `.snd` libraries, never the compiler's own source.
 fn find_in_roots(dir: &Path, rel: &str) -> Option<PathBuf> {
     let direct = dir.join(rel);

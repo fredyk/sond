@@ -261,13 +261,21 @@ fn entry_pos(funcs: &[Function], name: &str) -> usize {
 /// Emits every function. The entry function goes under the internal label
 /// `sond_start` (so its Sond name can't collide with the platform entry point);
 /// the rest keep their names and are user-callable.
-fn emit_all(
+fn emit_all(cg: &mut Codegen, structs: &[StructDef], funcs: &[Function], entry: &str, jobs: Option<usize>) {
+    emit_all_but(cg, structs, funcs, entry, jobs, &[]);
+}
+
+/// [`emit_all`], leaving out the code of the functions marked in `skip` (a prebuilt object
+/// defines them): every function is still known to the calls of the others.
+fn emit_all_but(
     cg: &mut Codegen,
     structs: &[StructDef],
     funcs: &[Function],
     entry: &str,
     jobs: Option<usize>,
+    skip: &[bool],
 ) {
+    let skipped = |i: usize| skip.get(i).copied().unwrap_or(false);
     let ep = entry_pos(funcs, entry);
     // The entry function is compiled under the internal label `sond_start`, not its
     // own name.  For a library file with no `main`, the last function becomes the
@@ -304,6 +312,9 @@ fn emit_all(
     }
     let Some(jobs) = jobs else {
         for (i, f) in funcs.iter().enumerate() {
+            if skipped(i) && i != ep {
+                continue;
+            }
             if i == ep {
                 cg.emit_function(f, "sond_start");
                 if needs_trampoline {
@@ -322,13 +333,20 @@ fn emit_all(
     // order. Nothing a function does is seen by another, so the output is the same for any `jobs`.
     let mut base = cg.clone();
     base.take_fn_output(); // the pools start empty in every copy; `cg` keeps what it already holds
-    let labels: Vec<String> = funcs
+    let kept: Vec<usize> = (0..funcs.len()).filter(|&i| i == ep || !skipped(i)).collect();
+    let emitted: Vec<Function> = if kept.len() == funcs.len() {
+        Vec::new()
+    } else {
+        kept.iter().map(|&i| funcs[i].clone()).collect()
+    };
+    let emitted: &[Function] = if kept.len() == funcs.len() { funcs } else { &emitted };
+    let labels: Vec<String> = kept
         .iter()
-        .enumerate()
-        .map(|(i, f)| if i == ep { "sond_start".to_string() } else { f.name.clone() })
+        .map(|&i| if i == ep { "sond_start".to_string() } else { funcs[i].name.clone() })
         .collect();
-    let outputs = emit_functions_isolated(&base, funcs, &labels, jobs);
-    for (i, out) in outputs.into_iter().enumerate() {
+    let outputs = emit_functions_isolated(&base, emitted, &labels, jobs);
+    for (k, out) in outputs.into_iter().enumerate() {
+        let i = kept[k];
         cg.absorb(out);
         if i == ep && needs_trampoline {
             cg.line(&format!(".globl {entry_name}"));
@@ -508,6 +526,35 @@ impl Codegen {
         self.uses_swtch |= o.uses_swtch;
         self.uses_spawn |= o.uses_spawn;
     }
+
+    /// The runtime helpers of a hosted program the code emitted so far calls, by the names a
+    /// prebuilt module lists them under.
+    pub(crate) fn runtime_used(&self) -> Vec<String> {
+        [
+            (self.uses_print_int, "print_int"),
+            (self.uses_print_int_signed, "print_int_signed"),
+            (self.uses_view_alloc, "view_alloc"),
+            (self.uses_arena, "arena"),
+        ]
+        .iter()
+        .filter(|(used, _)| *used)
+        .map(|(_, n)| n.to_string())
+        .collect()
+    }
+
+    /// Asks for the runtime helpers named (as [`Codegen::runtime_used`] names them): code this
+    /// program links prebuilt calls them.
+    pub(crate) fn use_runtime(&mut self, names: &[String]) {
+        for n in names {
+            match n.as_str() {
+                "print_int" => self.uses_print_int = true,
+                "print_int_signed" => self.uses_print_int_signed = true,
+                "view_alloc" => self.uses_view_alloc = true,
+                "arena" => self.uses_arena = true,
+                _ => {}
+            }
+        }
+    }
 }
 
 /// Emits one function from its own copy of `base`, with its labels in the namespace of `index`.
@@ -654,6 +701,35 @@ fn emit_program_maybe_debug(
     obf: &ObfOptions,
     jobs: Option<usize>,
 ) -> String {
+    emit_program_but(globals, structs, funcs, debug, obf, jobs, &[], &[])
+}
+
+/// Like [`emit_program_jobs_g`], but the code of the functions marked in `skip` is left out:
+/// prebuilt library objects define them, and `runtime` names the runtime helpers
+/// those objects call ([`Codegen::runtime_used`]), which the program emits for them. The data of
+/// every global is still the program's, so the objects' globals are defined once, here.
+pub fn emit_program_with_prebuilt(
+    globals: &[Global],
+    structs: &[StructDef],
+    funcs: &[Function],
+    jobs: usize,
+    skip: &[bool],
+    runtime: &[String],
+) -> String {
+    emit_program_but(globals, structs, funcs, false, &ObfOptions::default(), Some(jobs.max(1)), skip, runtime)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_program_but(
+    globals: &[Global],
+    structs: &[StructDef],
+    funcs: &[Function],
+    debug: bool,
+    obf: &ObfOptions,
+    jobs: Option<usize>,
+    skip: &[bool],
+    runtime: &[String],
+) -> String {
     let mut cg = Codegen {
         check_contracts: true,
         debug,
@@ -661,7 +737,8 @@ fn emit_program_maybe_debug(
         ..Default::default()
     };
     cg.set_globals(globals);
-    emit_all(&mut cg, structs, funcs, "main", jobs);
+    emit_all_but(&mut cg, structs, funcs, "main", jobs, skip);
+    cg.use_runtime(runtime);
     cg.line(".globl main");
     cg.line("main:");
     // The C runtime hands us argc in %rdi and argv in %rsi, stash them so the
@@ -832,6 +909,66 @@ pub fn emit_program_coverage_g(
     cg.out
 }
 
+/// The runtime helpers a prebuilt module's code may call, by the names its meta lists them under.
+pub const RUNTIME_HELPERS: &[&str] = &["print_int", "print_int_signed", "view_alloc", "arena"];
+
+/// Emits the code of one library module for its prebuilt object: the functions
+/// marked in `emit`, under their own names, with no entry, no runtime helpers and no data of the
+/// globals. The program that links the object emits those, once. Only the functions named in
+/// `exported` stay global symbols; the rest of what is emitted (code the compiler generated for
+/// the module) is local to the object. Returns the assembly and the runtime helpers its code calls
+/// ([`Codegen::runtime_used`]), or why the module cannot be prebuilt: code that needs per-program
+/// state an object does not carry (threads, a serial port, a CPU feature probe).
+pub fn emit_module_g(
+    globals: &[Global],
+    structs: &[StructDef],
+    funcs: &[Function],
+    emit: &[bool],
+    exported: &HashSet<String>,
+) -> Result<(String, Vec<String>), String> {
+    let mut cg = Codegen {
+        check_contracts: true,
+        ..Default::default()
+    };
+    cg.set_globals(globals);
+    cg.fn_names = Arc::new(funcs.iter().map(|f| f.name.clone()).collect());
+    cg.fn_ret_types = Arc::new(funcs.iter().map(|f| (f.name.clone(), ret_kind(f))).collect());
+    cg.set_struct_sizes(structs);
+    cg.set_vector_sigs(funcs);
+    if !cg.mut_globals.is_empty() {
+        cg.graph_effects = Some(crate::check::compute_global_effects(funcs, &cg.mut_globals));
+    }
+    for (i, f) in funcs.iter().enumerate() {
+        if emit.get(i).copied().unwrap_or(false) {
+            cg.emit_function(f, &f.name.clone());
+        }
+    }
+    let per_program = [
+        (cg.uses_spawn || !cg.spawn_tables.is_empty() || !cg.all_ctids.is_empty(), "threads"),
+        (!cg.all_owner_cells.is_empty() || !cg.all_result_cells.is_empty(), "par"),
+        (cg.uses_swtch, "context switches"),
+        (cg.uses_serial || cg.uses_serial_int || cg.uses_print_serial || cg.uses_print_int_uefi, "a serial port"),
+        (cg.vec.clone().take_fn_output().1, "a CPU feature probe"),
+    ];
+    if let Some((_, what)) = per_program.iter().find(|(used, _)| *used) {
+        return Err(format!("its code uses {what}, which a program sets up for itself"));
+    }
+    let runtime = cg.runtime_used();
+    cg.emit_rodata();
+    cg.emit_gnu_stack_note();
+    let mut out = String::with_capacity(cg.out.len());
+    for line in cg.out.lines() {
+        if let Some(name) = line.trim().strip_prefix(".globl ")
+            && !exported.contains(name.trim())
+        {
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    Ok((out, runtime))
+}
+
 /// Emits a **shared library** (`.so`): every function keeps its own C-ABI name and
 /// there is no entry point. `pub fn` are exported in the dynamic symbol table (callable
 /// from C/C++/Go/Rust/Python via the System V AMD64 C ABI Sond already uses); private
@@ -968,7 +1105,8 @@ pub fn emit_freestanding_obf_g(
 /// SystemTable into a global, calls the user function, and returns its value as
 /// the EFI status.
 ///
-/// This is the `uefi` target of RFC-0003: Sond booting from scratch. Linked with
+/// This is the bare-metal UEFI target (the firmware side of the RFC-0003 `kernel` profile):
+/// Sond booting from scratch. Linked with
 /// a PE toolchain (mingw) as `BOOTX64.EFI`, subsystem 10 (EFI application).
 pub fn emit_uefi(funcs: &[Function]) -> String {
     emit_uefi_g(&[], &[], funcs)

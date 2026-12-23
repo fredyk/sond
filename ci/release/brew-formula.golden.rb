@@ -39,6 +39,10 @@ class Sond < Formula
     # sondc reads the library of its own prefix: <prefix>/bin/sondc -> <prefix>/lib/sond.
     resource("stdlib").stage do
       (lib/"sond").install Dir["payload/lib/sond/*"]
+      # Its modules prebuilt as objects (sondc links them from <prefix>/lib/sond-pkg),
+      # and their C and Sond headers.
+      (lib/"sond-pkg").install Dir["payload/lib/sond-pkg/*"]
+      (include/"sond").install Dir["payload/include/sond/*"]
       pkgshare.install "payload/share/sond/Sond.md"
       man1.install Dir["payload/share/man/man1/*.1"]
     end

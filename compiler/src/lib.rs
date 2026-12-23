@@ -29,12 +29,14 @@ pub mod eval;
 pub mod intrinsics;
 pub mod fork;
 pub mod free;
+pub mod c_header;
 pub mod header;
 pub mod lexer;
 pub mod money;
 pub mod old_values;
 pub mod quantifiers;
 pub mod parser;
+pub mod pkg;
 pub mod ports;
 pub mod ptrcheck;
 pub mod extend;
@@ -61,7 +63,7 @@ pub mod watch;
 /// question is read. That was fixed once by naming `--entry-info` by hand, and `--emit-header`
 /// was left out: with a warm cache, `tools/install.sh` published the line "sondc: wrote native
 /// x86-64 binary ..." as a header. A list is the only thing that also covers the next one.
-pub const QUERIES: &[&str] = &["--entry-info", "--emit-header"];
+pub const QUERIES: &[&str] = &["--entry-info", "--emit-header", "--emit-c-header", "--pkg-key"];
 
 use ast::{EnumDef, Function, Global, LinearKind, Signature, StructDef, Type, Watcher};
 use std::collections::HashSet;
