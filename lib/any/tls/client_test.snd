@@ -131,23 +131,23 @@ fn t_full_probe(announce: i64, aead: i64) -> i64 {
     let port = sfd_port[0]
     let ip = 0x7f000001
 
-    unsafe { let pid = syscall(SYS_fork) }
+    let pid = unsafe { syscall(SYS_fork) }
     if pid == 0 {
         // CHILD: the minimal server.
         let afd = accept_within(sfd, 10000)
+        unsafe { if afd < 0 { syscall(SYS_exit, 2) } }
+        // read the ClientHello record; its fragment is the ClientHello message.
+        let mut crec: u8[8192]
+        let crl = unsafe { tls_read_record(fd_from_int(afd), crec, 1024) }
         unsafe {
-            if afd < 0 { syscall(SYS_exit, 2) }
-            // read the ClientHello record; its fragment is the ClientHello message.
-            let mut crec: u8[8192]
-            let crl = tls_read_record(fd_from_int(afd), crec, 1024)
             if crl <= 0 { syscall(SYS_exit, 3) }
             if crl <= 5 || crl > 8192 { syscall(SYS_exit, 3) }
-            let cwhole: u8[] = crec
-            let cmsg: u8[] = cwhole[5:crl]
-            let cmsglen = crl - 5
-            let mut cpub: u8[256]  // the client's x25519 key share
-            if tls_ch_key_share(crec, crl, 0x001d, cpub, 32) != 32 { syscall(SYS_exit, 4) }
         }
+        let cwhole: u8[] = crec
+        let cmsg: u8[] = unsafe { cwhole[5:crl] }
+        let cmsglen = unsafe { crl - 5 }
+        let mut cpub: u8[256] // the client's x25519 key share
+        unsafe { if tls_ch_key_share(crec, crl, 0x001d, cpub, 32) != 32 { syscall(SYS_exit, 4) } }
         // server keypair and shared secret
         let mut spriv: u8[256]
         tls_random(spriv, 32)

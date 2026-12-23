@@ -7,16 +7,14 @@ fn icmp_checksum(buf: i64, len: i64) -> i64 {
     let mut sum = 0
     let mut i = 0
     for i + 1 < len {
-        unsafe {
-            let b0 = *((buf + i) as *u8)
-            let b1 = *((buf + i + 1) as *u8)
-        }
+        let b0 = unsafe { *((buf + i) as *u8) }
+        let b1 = unsafe { *((buf + i + 1) as *u8) }
         let word = b0 << 8 | b1
         sum = sum + word
         i = i + 2
     }
     if i < len {
-        unsafe { let b0 = *((buf + i) as *u8) }
+        let b0 = unsafe { *((buf + i) as *u8) }
         sum = sum + b0 << 8
     }
     for sum >> 16 != 0 {
@@ -44,10 +42,8 @@ fn efi_main() -> i64 {
         }
     }
     build_echo_reply(buf, 64)
-    unsafe {
-        let typ = *(buf as *u8)
-        let cs = *((buf + 2) as *u8) << 8 | *((buf + 3) as *u8)
-    }
+    let typ = unsafe { *(buf as *u8) }
+    let cs = unsafe { *((buf + 2) as *u8) << 8 | *((buf + 3) as *u8) }
     print_int(typ)
     print_int(cs)
     0

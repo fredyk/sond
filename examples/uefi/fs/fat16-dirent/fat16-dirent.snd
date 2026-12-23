@@ -7,20 +7,16 @@
 unsafe
 
 fn get_le16(buf: i64, off: i64) -> i64 {
-    unsafe {
-        let lo = *((buf + off) as *u8)
-        let hi = *((buf + off + 1) as *u8)
-    }
+    let lo = unsafe { *((buf + off) as *u8) }
+    let hi = unsafe { *((buf + off + 1) as *u8) }
     hi << 8 | lo
 }
 
 fn get_le32(buf: i64, off: i64) -> i64 {
-    unsafe {
-        let b0 = *((buf + off) as *u8)
-        let b1 = *((buf + off + 1) as *u8)
-        let b2 = *((buf + off + 2) as *u8)
-        let b3 = *((buf + off + 3) as *u8)
-    }
+    let b0 = unsafe { *((buf + off) as *u8) }
+    let b1 = unsafe { *((buf + off + 1) as *u8) }
+    let b2 = unsafe { *((buf + off + 2) as *u8) }
+    let b3 = unsafe { *((buf + off + 3) as *u8) }
     b0 | b1 << 8 | b2 << 16 | b3 << 24
 }
 
@@ -81,7 +77,7 @@ fn efi_main() -> i64 {
     // cond1: b0 != 0x00 AND b0 != 0xE5  →  hi(nibble of b0) == 0  (since 0xE5>>4==0xE≠0, 0x00>>4==0)
     // cond2: (attr & 0x18) == 0  →  (attr | 0x18) == attr  →  (attr | 0x18) >> 5 == attr >> 5
     let is_valid_file = fn(buf: i64) -> i64 {
-        unsafe { let b0 = *(buf as *u8) }
+        let b0 = unsafe { *(buf as *u8) }
         // attr at offset 11
         let dirent_attr = fn(buf: i64) -> i64 {
             unsafe { *((buf + 11) as *u8) }

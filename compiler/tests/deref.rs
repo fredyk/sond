@@ -79,20 +79,20 @@ fn exit_of(case: &str, src: &str) -> i32 {
 
 #[test]
 fn a_byte_pointer_stores_and_loads_through_the_star() {
-    let src = "unsafe\nfn main() -> i64 {\n    let buf: u8[16]\n    unsafe { let p: *u8 = ptr_of(buf) }\n    unsafe { *p = 7 }\n    unsafe { let q: *u8 = p + 1 }\n    unsafe { *q = 35 }\n    unsafe { *p + *q }\n}\n";
+    let src = "unsafe\nfn main() -> i64 {\n    let buf: u8[16]\n    let p: *u8 = unsafe { ptr_of(buf) }\n    unsafe { *p = 7 }\n    let q: *u8 = unsafe { p + 1 }\n    unsafe { *q = 35 }\n    unsafe { *p + *q }\n}\n";
     assert_eq!(exit_of("bytes", src), 42);
 }
 
 #[test]
 fn the_width_of_a_store_is_the_width_of_the_pointee() {
     // A 32-bit store through `*u32` writes 4 bytes, little endian: the first byte is 0x04.
-    let src = "unsafe\nfn main() -> i64 {\n    let buf: u8[16]\n    unsafe { let w: *u32 = ptr_of(buf) }\n    unsafe { *w = 0x01020304 }\n    unsafe { let b: *u8 = ptr_of(buf) }\n    unsafe { *b * 10 + *(b + 3) }\n}\n";
+    let src = "unsafe\nfn main() -> i64 {\n    let buf: u8[16]\n    let w: *u32 = unsafe { ptr_of(buf) }\n    unsafe { *w = 0x01020304 }\n    let b: *u8 = unsafe { ptr_of(buf) }\n    unsafe { *b * 10 + *(b + 3) }\n}\n";
     assert_eq!(exit_of("width", src), 41);
 }
 
 #[test]
 fn a_signed_pointee_sign_extends_on_load() {
-    let src = "unsafe\nfn main() -> i64 {\n    let buf: u8[16]\n    unsafe { let p: *i8 = ptr_of(buf) }\n    unsafe { *p = -1 }\n    unsafe { *p + 43 }\n}\n";
+    let src = "unsafe\nfn main() -> i64 {\n    let buf: u8[16]\n    let p: *i8 = unsafe { ptr_of(buf) }\n    unsafe { *p = -1 }\n    unsafe { *p + 43 }\n}\n";
     assert_eq!(exit_of("signed", src), 42);
 }
 
@@ -100,7 +100,7 @@ fn a_signed_pointee_sign_extends_on_load() {
 fn a_literal_that_does_not_fit_the_pointee_is_refused() {
     let said = refused_alone(
         "literal",
-        "unsafe\nfn main() -> i64 {\n    let buf: u8[16]\n    unsafe { let p: *u8 = ptr_of(buf) }\n    unsafe { *p = 300 }\n    0\n}\n",
+        "unsafe\nfn main() -> i64 {\n    let buf: u8[16]\n    let p: *u8 = unsafe { ptr_of(buf) }\n    unsafe { *p = 300 }\n    0\n}\n",
     );
     assert!(said.contains("E2506"), "{said}");
 }
@@ -124,7 +124,7 @@ fn a_pointer_to_a_number_is_not_a_type_in_a_normal_file() {
 fn peek_and_poke_no_longer_exist_even_in_an_unsafe_file() {
     let said = refused_alone(
         "peek-gone",
-        "unsafe\nfn main() -> i64 {\n    let buf: u8[16]\n    unsafe { let p: *u8 = ptr_of(buf) }\n    peek8(p)\n}\n",
+        "unsafe\nfn main() -> i64 {\n    let buf: u8[16]\n    let p: *u8 = unsafe { ptr_of(buf) }\n    peek8(p)\n}\n",
     );
     assert!(said.contains("E2505") && said.contains("*p"), "{said}");
 }
@@ -141,7 +141,7 @@ fn a_constant_register_address_written_with_ptr_from_int_reaches_pic16_as_a_lite
     let entry = write(
         &dir,
         "prog.snd",
-        "unsafe\nfn main() {\n    unsafe { *(ptr_from_int(0x85) as *u8) = 0x3E }\n    unsafe { let v = *(ptr_from_int(0x05) as *u8) }\n}\n",
+        "unsafe\nfn main() {\n    unsafe { *(ptr_from_int(0x85) as *u8) = 0x3E }\n    let v = unsafe { *(ptr_from_int(0x05) as *u8) }\n}\n",
     );
     let out = Command::new(env!("CARGO_BIN_EXE_sondc"))
         .arg("--pic16")
@@ -196,7 +196,7 @@ fn a_pointer_declared_without_a_value_that_never_leaves_the_frame_is_refused() {
 #[test]
 fn a_syscall_takes_a_buffer_a_pointer_and_a_slice_without_an_integer_bridge() {
     let src = format!(
-        "unsafe\n{}struct Point {{ x: i64, y: i64 }}\nfn emit(msg: u8[], n: i64) -> i64 {{\n    unsafe {{ syscall(1, 1, msg, n) }}\n}}\nfn relay(buf: u8[]) -> i64 {{\n    unsafe {{ syscall(1, 1, buf, 3) }}\n}}\nfn main() -> i64 {{\n    let a: u8[8]\n    a[0] = 104\n    a[1] = 105\n    a[2] = 10\n    let local: u8[8]\n    local[0] = 111\n    local[1] = 107\n    local[2] = 10\n    let s = local[0:3]\n    let first = emit(a, 3) + relay(local[0:3]) - 3\n    unsafe {{ let second = syscall(1, 1, local, 3) }}\n    unsafe {{ let third = syscall(1, 1, s, 3) }}\n    first + second + third\n}}\n",
+        "unsafe\n{}struct Point {{ x: i64, y: i64 }}\nfn emit(msg: u8[], n: i64) -> i64 {{\n    unsafe {{ syscall(1, 1, msg, n) }}\n}}\nfn relay(buf: u8[]) -> i64 {{\n    unsafe {{ syscall(1, 1, buf, 3) }}\n}}\nfn main() -> i64 {{\n    let a: u8[8]\n    a[0] = 104\n    a[1] = 105\n    a[2] = 10\n    let local: u8[8]\n    local[0] = 111\n    local[1] = 107\n    local[2] = 10\n    let s = local[0:3]\n    let first = emit(a, 3) + relay(local[0:3]) - 3\n    let second = unsafe {{ syscall(1, 1, local, 3) }}\n    let third = unsafe {{ syscall(1, 1, s, 3) }}\n    first + second + third\n}}\n",
         heap_prelude()
     );
     assert_eq!(exit_of("syscall-takes-buffers", &src), 9);
@@ -205,7 +205,7 @@ fn a_syscall_takes_a_buffer_a_pointer_and_a_slice_without_an_integer_bridge() {
 #[test]
 fn a_scalar_pointer_declared_without_a_value_points_at_one_zeroed_element() {
     let src = format!(
-        "unsafe\n{}fn make() -> *i64 {{\n    unsafe {{ let p: *i64 }}\n    p\n}}\nfn main() -> i64 {{\n    unsafe {{ let q: *i64 = make() }}\n    unsafe {{ *q + 3 }}\n}}\n",
+        "unsafe\n{}fn make() -> *i64 {{\n    let p: *i64\n    p\n}}\nfn main() -> i64 {{\n    let q: *i64 = unsafe {{ make() }}\n    unsafe {{ *q + 3 }}\n}}\n",
         heap_prelude()
     );
     assert_eq!(exit_of("uninit-scalar-ptr", &src), 3);

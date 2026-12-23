@@ -27,7 +27,7 @@ fn __setup_allocator(npages: i64) -> i64 {
     // handed out by alloc_page. The first caller to write into that page
     // overwrites the bitmap that tracks it, and from then on the allocator is
     // reasoning about its own corrupted state.
-    unsafe { let reg = syscall(SYS_mmap, 0, (npages + 1) * 4096, 3, 34, 0 - 1, 0) }
+    let reg = unsafe { syscall(SYS_mmap, 0, (npages + 1) * 4096, 3, 34, 0 - 1, 0) }
     if reg == 0 {
         return 0
     }

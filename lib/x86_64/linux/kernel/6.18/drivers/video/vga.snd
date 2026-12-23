@@ -191,7 +191,7 @@ pub fn vgacon_putchar(ch: i64, attr: i64) {
 pub fn vgacon_puts(s: i64) {
     let mut i = 0
     for {
-        unsafe { let b = *((s + i) as *u8) }
+        let b = unsafe { *((s + i) as *u8) }
         if b == 0 { break }
         vgacon_putchar(b, VGA_ATTR)
         i = i + 1

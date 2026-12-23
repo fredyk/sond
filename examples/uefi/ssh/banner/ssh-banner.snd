@@ -113,10 +113,10 @@ fn efi_main() -> i64 {
             let et = peek16b(r + 12)
             if et == 0x0806 {
                 let op = peek16b(r + 20)
-                unsafe {
-                    let ta0 = *((r + 38) as *u8); let ta1 = *((r + 39) as *u8)
-                    let ta2 = *((r + 40) as *u8); let ta3 = *((r + 41) as *u8)
-                }
+                let ta0 = unsafe { *((r + 38) as *u8) }
+                let ta1 = unsafe { *((r + 39) as *u8) }
+                let ta2 = unsafe { *((r + 40) as *u8) }
+                let ta3 = unsafe { *((r + 41) as *u8) }
                 if op == 1 && ta0 == MY_B0 && ta1 == MY_B1 && ta2 == MY_B2 && ta3 == MY_B3 {
                     unsafe {
                         macp(p, *((r + 6) as *u8), *((r + 7) as *u8), *((r + 8) as *u8), *((r + 9) as *u8), *((r + 10) as *u8), *((r + 11) as *u8))
@@ -134,31 +134,31 @@ fn efi_main() -> i64 {
                 }
             }
             if et == 0x0800 {
-                unsafe { let vihl = *((r + 14) as *u8) }
+                let vihl = unsafe { *((r + 14) as *u8) }
                 if vihl == 0x45 {
-                    unsafe { let pro = *((r + 23) as *u8) }
+                    let pro = unsafe { *((r + 23) as *u8) }
                     if pro == 6 {
-                        unsafe {
-                            let d0 = *((r + 30) as *u8); let d1 = *((r + 31) as *u8)
-                            let d2 = *((r + 32) as *u8); let d3 = *((r + 33) as *u8)
-                        }
+                        let d0 = unsafe { *((r + 30) as *u8) }
+                        let d1 = unsafe { *((r + 31) as *u8) }
+                        let d2 = unsafe { *((r + 32) as *u8) }
+                        let d3 = unsafe { *((r + 33) as *u8) }
                         if d0 == MY_B0 && d1 == MY_B1 && d2 == MY_B2 && d3 == MY_B3 {
                             let dp = peek16b(r + 36)
                             if dp == 22 {
-                                unsafe { let fl = *((r + 47) as *u8) }
+                                let fl = unsafe { *((r + 47) as *u8) }
                                 let peek32b = fn(a: i64) -> i64 {
                                     unsafe { (*(a as *u8) << 24) | (*((a + 1) as *u8) << 16) | (*((a + 2) as *u8) << 8) | *((a + 3) as *u8) }
                                 }
                                 let ts = peek32b(r + 38)
                                 let tl = peek16b(r + 16)
-                                unsafe {
-                                    let thl = (*((r + 46) as *u8) >> 4) * 4
-                                    let tcpseg = tl - 20
-                                    let dlen = tcpseg - thl
-                                    let cp = peek16b(r + 34)
-                                    let sip0 = *((r + 26) as *u8); let sip1 = *((r + 27) as *u8)
-                                    let sip2 = *((r + 28) as *u8); let sip3 = *((r + 29) as *u8)
-                                }
+                                let thl = unsafe { (*((r + 46) as *u8) >> 4) * 4 }
+                                let tcpseg = unsafe { tl - 20 }
+                                let dlen = unsafe { tcpseg - thl }
+                                let cp = unsafe { peek16b(r + 34) }
+                                let sip0 = unsafe { *((r + 26) as *u8) }
+                                let sip1 = unsafe { *((r + 27) as *u8) }
+                                let sip2 = unsafe { *((r + 28) as *u8) }
+                                let sip3 = unsafe { *((r + 29) as *u8) }
                                 if fl & 2 == 2 && fl & 16 == 0 {
                                     unsafe {
                                         macp(p, *((r + 6) as *u8), *((r + 7) as *u8), *((r + 8) as *u8), *((r + 9) as *u8), *((r + 10) as *u8), *((r + 11) as *u8))

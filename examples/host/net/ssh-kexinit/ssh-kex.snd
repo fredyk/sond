@@ -244,7 +244,7 @@ fn build_kexinit(buf: i64) -> i64 {
 fn parse_kexinit(buf: i64) -> i64 {
     let mut pos = 0
 
-    unsafe { let msg = *(buf as *u8) }
+    let msg = unsafe { *(buf as *u8) }
     pos = 17
 
     let len1 = read_u32be(buf, pos)

@@ -39,7 +39,7 @@ impl Serial for pic16 {
         let mut i = 0
         for i < 8 {
             delay_loop(16)                  // advance ~one bit to the next centre
-            unsafe { let bit = (*((ptr_from_int(0x05)) as *u8) >> 1) & 1 } // sample RA1 -> 0/1
+            let bit = unsafe { (*((ptr_from_int(0x05)) as *u8) >> 1) & 1 }
             b = (b >> 1) | (bit << 7)       // shift it in, LSB first (rrf-style)
             i = i + 1
         }

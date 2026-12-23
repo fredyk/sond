@@ -31,7 +31,9 @@ fn dhcp_build(f: i64, msgtype: i64, ryip: i64, svip: i64) -> i64 {
         *((f + 6) as *u8) = 0x52; *((f + 7) as *u8) = 0x54; *((f + 8) as *u8) = 0x00
         *((f + 9) as *u8) = 0x12; *((f + 10) as *u8) = 0x34; *((f + 11) as *u8) = 0x56 // src MAC
         *((f + 12) as *u8) = 0x08; *((f + 13) as *u8) = 0x00 // ethertype IPv4
-        let ip = f + 14
+    }
+    let ip = unsafe { f + 14 }
+    unsafe {
         *((ip + 0) as *u8) = 0x45; *((ip + 2) as *u8) = (272 >> 8) & 0xFF; *((ip + 3) as *u8) = 272 & 0xFF
         *((ip + 8) as *u8) = 64; *((ip + 9) as *u8) = 17 // TTL, proto UDP
         *((ip + 16) as *u8) = 0xff; *((ip + 17) as *u8) = 0xff; *((ip + 18) as *u8) = 0xff; *((ip + 19) as *u8) = 0xff // dst broadcast
@@ -46,10 +48,14 @@ fn dhcp_build(f: i64, msgtype: i64, ryip: i64, svip: i64) -> i64 {
     let c = dhcp_cksum(ip, 20)
     unsafe {
         *((ip + 10) as *u8) = (c >> 8) & 0xFF; *((ip + 11) as *u8) = c & 0xFF
-        let udp = ip + 20
+    }
+    let udp = unsafe { ip + 20 }
+    unsafe {
         *((udp + 0) as *u8) = 0; *((udp + 1) as *u8) = 68; *((udp + 2) as *u8) = 0; *((udp + 3) as *u8) = 67
         *((udp + 4) as *u8) = (252 >> 8) & 0xFF; *((udp + 5) as *u8) = 252 & 0xFF
-        let dh = udp + 8
+    }
+    let dh = unsafe { udp + 8 }
+    unsafe {
         *((dh + 0) as *u8) = 1; *((dh + 1) as *u8) = 1; *((dh + 2) as *u8) = 6 // op, htype, hlen
         *((dh + 4) as *u8) = 0x39; *((dh + 5) as *u8) = 0x03; *((dh + 6) as *u8) = 0xF3; *((dh + 7) as *u8) = 0x26 // xid
         *((dh + 10) as *u8) = 0x80 // flags: broadcast
@@ -109,11 +115,9 @@ pub fn dhcp_lease() -> i64 {
         0
     } else {
         let d = out + 14 + 28
-        unsafe {
-            let yip = (*((d + 16) as *u8) << 24) | (*((d + 17) as *u8) << 16) | (*((d + 18) as *u8) << 8) | *((d + 19) as *u8)
-            let s = out + 14
-            let sip = (*((s + 12) as *u8) << 24) | (*((s + 13) as *u8) << 16) | (*((s + 14) as *u8) << 8) | *((s + 15) as *u8)
-        }
+        let yip = unsafe { (*((d + 16) as *u8) << 24) | (*((d + 17) as *u8) << 16) | (*((d + 18) as *u8) << 8) | *((d + 19) as *u8) }
+        let s = out + 14
+        let sip = unsafe { (*((s + 12) as *u8) << 24) | (*((s + 13) as *u8) << 16) | (*((s + 14) as *u8) << 8) | *((s + 15) as *u8) }
         dhcp_build(f, 3, yip, sip)
         tx_send(f, 14 + 272)
         if dhcp_poll(out, 5) == 1 { dhcp_ip = yip  1 } else { 0 }

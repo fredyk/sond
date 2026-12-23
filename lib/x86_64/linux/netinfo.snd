@@ -266,7 +266,7 @@ fn ni_table(path: u8[]) -> (i64, i64) {
 }
 
 fn ni_table_free(a: i64) {
-    unsafe { let b: *FreeBlock = ptr_from_int(a) }
+    let b: *FreeBlock = unsafe { ptr_from_int(a) }
     heap_free(b, NI_TABLE_CAP)
 }
 

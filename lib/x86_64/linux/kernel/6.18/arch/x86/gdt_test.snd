@@ -21,16 +21,14 @@ include "gdt.snd"
 // byte 6 is limit[19:16]. Split across the entry because the 386 grew the field and left the
 // old bytes where the 286 had them.
 fn desc_limit(idx: i64) -> i64 {
-    unsafe {
-        let low = *((gdt_table + idx * 8) as *u16)
-        let high = *((gdt_table + idx * 8 + 6) as *u8) & 0x0F
-    }
+    let low = unsafe { *((gdt_table + idx * 8) as *u16) }
+    let high = unsafe { *((gdt_table + idx * 8 + 6) as *u8) & 0x0F }
     low | (high << 16)
 }
 
 // The 32-bit base, in the four places the descriptor keeps it.
 fn desc_base(idx: i64) -> i64 {
-    unsafe { let e = gdt_table + idx * 8 }
+    let e = unsafe { gdt_table + idx * 8 }
     unsafe {
         let b = *((e + 2) as *u8) | (*((e + 3) as *u8) << 8)
         b | (*((e + 4) as *u8) << 16) | (*((e + 7) as *u8) << 24)
@@ -106,7 +104,7 @@ test "a 64-bit code segment declares no default operand size" {
     // L=1 with D=1 is a reserved combination; the processor is entitled to fault on it, and what
     // it faults on is the far transfer, not the descriptor.
     gdt_build()
-    unsafe { let desc_db = fn(idx: i64) -> i64 { (*((gdt_table + idx * 8 + 6) as *u8) >> 6) & 1 } }
+    let desc_db = unsafe { fn(idx: i64) -> i64 { (*((gdt_table + idx * 8 + 6) as *u8) >> 6) & 1 } }
     assert_eq(desc_db(1), 0)
 }
 

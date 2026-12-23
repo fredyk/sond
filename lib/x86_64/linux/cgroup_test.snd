@@ -66,7 +66,7 @@ fn t_append_int(dst: u8[], n: i64, val: i64) -> i64 {
 // the temporary buffers of the helper calls that build the paths below it. The slice is the path;
 // the byte after it is the terminating NUL (the arena hands out zeroed memory).
 fn t_root(tag: string) -> u8[] {
-    unsafe { let pid = syscall(SYS_getpid) }
+    let pid = unsafe { syscall(SYS_getpid) }
     let buf: u8[] = heap_alloc(256)
     let mut n = 0
     n = t_append(buf, n, T_TMP_PREFIX)
@@ -155,7 +155,7 @@ fn t_rmtree(path: u8[]) {
     if fd >= 0 {
         let buf: u8[] = heap_alloc(8192)
         for {
-            unsafe { let r = syscall(SYS_getdents64, fd, buf.ptr, 8192) }
+            let r = unsafe { syscall(SYS_getdents64, fd, buf.ptr, 8192) }
             if r <= 0 {
                 break
             }

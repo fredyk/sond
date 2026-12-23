@@ -17,12 +17,10 @@ let DHCP_END: i64 = 253
 // ---- Big-endian helpers ----
 
 fn get_be32(buf: i64, off: i64) -> i64 {
-    unsafe {
-        let b0 = *((buf + off) as *u8)
-        let b1 = *((buf + off + 1) as *u8)
-        let b2 = *((buf + off + 2) as *u8)
-        let b3 = *((buf + off + 3) as *u8)
-    }
+    let b0 = unsafe { *((buf + off) as *u8) }
+    let b1 = unsafe { *((buf + off + 1) as *u8) }
+    let b2 = unsafe { *((buf + off + 2) as *u8) }
+    let b3 = unsafe { *((buf + off + 3) as *u8) }
     b0 << 24 | b1 << 16 | b2 << 8 | b3
 }
 
@@ -172,16 +170,13 @@ fn efi_main() -> i64 {
         *((mac + 3) as *u8) = 0x33
         *((mac + 4) as *u8) = 0x44
         *((mac + 5) as *u8) = 0x55
-
         // Build a DISCOVER: xid = 0xDEADBEEF
         write_dhcp_discover(buf, 0xDEADBEEF, mac)
-
         // Verify op = 1
         print("DHCP DISCOVER verification:")
         print("")
-
-        let op = *((buf + 0) as *u8)
     }
+    let op = unsafe { *((buf + 0) as *u8) }
     print("op=")
     print_int(op)
     print("")
@@ -193,7 +188,7 @@ fn efi_main() -> i64 {
     print("")
 
     // Verify message type option at offset 242
-    unsafe { let mtype = *((buf + 242) as *u8) }
+    let mtype = unsafe { *((buf + 242) as *u8) }
     print("msgtype=")
     print_int(mtype)
     print("")

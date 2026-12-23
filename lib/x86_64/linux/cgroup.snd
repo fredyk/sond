@@ -708,7 +708,7 @@ fn cg_host_cpus() -> i64 {
     for z in 0..128 {
         mask[z] = 0
     }
-    unsafe { let r = syscall(SYS_sched_getaffinity, 0, 128, mask) }
+    let r = unsafe { syscall(SYS_sched_getaffinity, 0, 128, mask) }
     if r < 0 {
         return 1
     }
@@ -768,7 +768,7 @@ fn cg_host_mem(root: u8[]) -> i64 {
     // struct sysinfo as 16 words: totalram is word 4 (byte 32), mem_unit is the low half of
     // word 13 (byte 104).
     let si: i64[16]
-    unsafe { let r = syscall(SYS_sysinfo, si) }
+    let r = unsafe { syscall(SYS_sysinfo, si) }
     if r < 0 {
         return 0
     }

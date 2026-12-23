@@ -279,7 +279,7 @@ fn the_child_closes_every_unlisted_descriptor_before_the_body_runs() {
 fn the_child_keeps_a_listed_descriptor_open() {
     let (code, _) = compile_and_run(
         "keeps-listed",
-        "unsafe\nfn main() -> i64 {\n    unsafe { let extra = fd_from_int(syscall(32, 1)) }\n    let child = fork(extra) {\n        unsafe {\n            if syscall(72, int_from_fd(extra), 1) < 0 {\n                return 1\n            }\n        }\n        return 0\n    }\n    wait(child)\n}\n",
+        "unsafe\nfn main() -> i64 {\n    let extra = unsafe { fd_from_int(syscall(32, 1)) }\n    let child = fork(extra) {\n        unsafe {\n            if syscall(72, int_from_fd(extra), 1) < 0 {\n                return 1\n            }\n        }\n        return 0\n    }\n    wait(child)\n}\n",
     );
     assert_eq!(code, 0, "a listed descriptor must survive into the child");
 }
@@ -357,7 +357,7 @@ fn assert_warned(case: &str, said: &str, line: u32) {
 fn a_raw_fork_syscall_compiles_and_warns_with_function_line_and_spawn_or_par() {
     let said = compile_warning(
         "raw-fork",
-        "unsafe\nfn main() -> i64 {\n    unsafe { let pid = syscall(57) }\n    0\n}\n",
+        "unsafe\nfn main() -> i64 {\n    let pid = unsafe { syscall(57) }\n    0\n}\n",
     );
     assert_warned("raw-fork", &said, 3);
 }

@@ -4,7 +4,7 @@
 // Clean-room IPv4/UDP/DNS over virtio-net from RFCs 791/768/1035. Original work;
 // no third-party source copied.
 //
-// M2: Send a DNS query for example.com to QEMU's resolver (10.0.2.3:53)
+// Send a DNS query for example.com to QEMU's resolver (10.0.2.3:53)
 // over virtio-net and receive + print the DNS response A-record IP address.
 
 unsafe
@@ -106,16 +106,14 @@ fn tx_send(buf: i64, len: i64) {
 fn rx_drain() {
     let avail_off = 16 * QSZ
     let used_off = rx_desc + (avail_off + 4 + QSZ * 2 + PAGE - 1) / PAGE * PAGE
-    unsafe { let mut seen = *((used_off + 2) as *u16) }
+    let mut seen = unsafe { *((used_off + 2) as *u16) }
     let mut limit = 100
     for limit > 0 {
-        unsafe { let nu = *((used_off + 2) as *u16) }
+        let nu = unsafe { *((used_off + 2) as *u16) }
         if nu != seen {
             let ei = (nu - 1) & (QSZ - 1)
-            unsafe {
-                let desc_id = *((used_off + 4 + ei * 8) as *u16)
-                let buf_addr = *((rx_desc + desc_id * 16) as *i64)
-            }
+            let desc_id = unsafe { *((used_off + 4 + ei * 8) as *u16) }
+            let buf_addr = unsafe { *((rx_desc + desc_id * 16) as *i64) }
             post_rx(buf_addr)
             seen = nu
         }
@@ -125,7 +123,7 @@ fn rx_drain() {
 
 fn efi_main() -> i64 {
     sp(10)
-    serial_print("=== M2: IP+UDP+DNS over virtio-net ===")
+    serial_print("=== IP+UDP+DNS over virtio-net ===")
     sp(10)
 
     // PCI scan
@@ -178,18 +176,17 @@ fn efi_main() -> i64 {
     // TX buffer
     tx_buf = alloc(1526)
     let mut z = 0
+    unsafe { for z < 1526 { *((tx_buf + z) as *u8) = 0; z = z + 1 } }
+    // Post 8 RX buffers
+    let rxb0 = unsafe { alloc(1526) }
+    let rxb1 = unsafe { alloc(1526) }
+    let rxb2 = unsafe { alloc(1526) }
+    let rxb3 = unsafe { alloc(1526) }
+    let rxb4 = unsafe { alloc(1526) }
+    let rxb5 = unsafe { alloc(1526) }
+    let rxb6 = unsafe { alloc(1526) }
+    let rxb7 = unsafe { alloc(1526) }
     unsafe {
-        for z < 1526 { *((tx_buf + z) as *u8) = 0; z = z + 1 }
-
-        // Post 8 RX buffers
-        let rxb0 = alloc(1526)
-        let rxb1 = alloc(1526)
-        let rxb2 = alloc(1526)
-        let rxb3 = alloc(1526)
-        let rxb4 = alloc(1526)
-        let rxb5 = alloc(1526)
-        let rxb6 = alloc(1526)
-        let rxb7 = alloc(1526)
         z = 0
         for z < 1526 { *((rxb0 + z) as *u8) = 0; z = z + 1 }
         z = 0
@@ -251,25 +248,23 @@ fn efi_main() -> i64 {
     // Poll for ARP reply
     let avail_off = 16 * QSZ
     let used_off = rx_desc + (avail_off + 4 + QSZ * 2 + PAGE - 1) / PAGE * PAGE
-    unsafe { let mut seen = *((used_off + 2) as *u16) }
+    let mut seen = unsafe { *((used_off + 2) as *u16) }
     let mut dns_mac = 0
     let mut mac_ok = 0
     let mut t = 300000000
     let mut arp_cnt = 0
 
     for t > 0 {
-        unsafe { let nu = *((used_off + 2) as *u16) }
+        let nu = unsafe { *((used_off + 2) as *u16) }
         if nu != seen {
             let ei = (nu - 1) & (QSZ - 1)
-            unsafe {
-                let desc_id = *((used_off + 4 + ei * 8) as *u16)
-                let wlen = *((used_off + 4 + ei * 8 + 4) as *u32)
-                let buf_addr = *((rx_desc + desc_id * 16) as *i64)
-                let frame = buf_addr + 10
-                let ethtype = (*((frame + 12) as *u8) << 8) | *((frame + 13) as *u8)
-            }
+            let desc_id = unsafe { *((used_off + 4 + ei * 8) as *u16) }
+            let wlen = unsafe { *((used_off + 4 + ei * 8 + 4) as *u32) }
+            let buf_addr = unsafe { *((rx_desc + desc_id * 16) as *i64) }
+            let frame = unsafe { buf_addr + 10 }
+            let ethtype = unsafe { (*((frame + 12) as *u8) << 8) | *((frame + 13) as *u8) }
             if ethtype == 0x0806 {
-                unsafe { let arp_op = (*((frame + 20) as *u8) << 8) | *((frame + 21) as *u8) }
+                let arp_op = unsafe { (*((frame + 20) as *u8) << 8) | *((frame + 21) as *u8) }
                 if arp_op == 2 {
                     serial_print("MAC=")
                     sp_mac(frame + 22)
@@ -303,11 +298,10 @@ fn efi_main() -> i64 {
 
     let pkt = alloc(90)
     i = 0
+    unsafe { for i < 90 { *((pkt + i) as *u8) = 0; i = i + 1 } }
+    // Ethernet header at pkt+10
+    let e = unsafe { pkt + 10 }
     unsafe {
-        for i < 90 { *((pkt + i) as *u8) = 0; i = i + 1 }
-
-        // Ethernet header at pkt+10
-        let e = pkt + 10
         // dst MAC
         *((e + 0) as *u8) = (dns_mac >> 40) & 0xFF
         *((e + 1) as *u8) = (dns_mac >> 32) & 0xFF
@@ -316,11 +310,15 @@ fn efi_main() -> i64 {
         *((e + 4) as *u8) = (dns_mac >> 8) & 0xFF
         *((e + 5) as *u8) = dns_mac & 0xFF
         // src MAC 52:54:00:12:34:56
-        *((e + 6) as *u8) = 0x52; *((e + 7) as *u8) = 0x54
-        *((e + 8) as *u8) = 0x00; *((e + 9) as *u8) = 0x12
-        *((e + 10) as *u8) = 0x34; *((e + 11) as *u8) = 0x56
+        *((e + 6) as *u8) = 0x52
+        *((e + 7) as *u8) = 0x54
+        *((e + 8) as *u8) = 0x00
+        *((e + 9) as *u8) = 0x12
+        *((e + 10) as *u8) = 0x34
+        *((e + 11) as *u8) = 0x56
         // EtherType = IPv4
-        *((e + 12) as *u8) = 0x08; *((e + 13) as *u8) = 0x00
+        *((e + 12) as *u8) = 0x08
+        *((e + 13) as *u8) = 0x00
     }
 
     // IPv4 header at e+14
@@ -352,22 +350,34 @@ fn efi_main() -> i64 {
     unsafe {
         *((ip + 10) as *u8) = (csum >> 8) & 0xFF
         *((ip + 11) as *u8) = csum & 0xFF
-
-        // UDP header at ip+20
-        let udp = ip + 20
-        *((udp + 0) as *u8) = 0x30; *((udp + 1) as *u8) = 0x39  // src port 12345
-        *((udp + 2) as *u8) = 0x00; *((udp + 3) as *u8) = 0x35  // dst port 53
-        *((udp + 4) as *u8) = 0x00; *((udp + 5) as *u8) = 0x25  // UDP len=37
-        *((udp + 6) as *u8) = 0x00; *((udp + 7) as *u8) = 0x00  // checksum=0 (skip)
-
-        // DNS query at udp+8
-        let dns = udp + 8
-        *((dns + 0) as *u8) = 0xD2; *((dns + 1) as *u8) = 0x07  // ID
-        *((dns + 2) as *u8) = 0x01; *((dns + 3) as *u8) = 0x00  // flags RD=1
-        *((dns + 4) as *u8) = 0x00; *((dns + 5) as *u8) = 0x01  // QDCOUNT=1
-        *((dns + 6) as *u8) = 0x00; *((dns + 7) as *u8) = 0x00  // ANCOUNT=0
-        *((dns + 8) as *u8) = 0x00; *((dns + 9) as *u8) = 0x00  // NSCOUNT=0
-        *((dns + 10) as *u8) = 0x00; *((dns + 11) as *u8) = 0x00 // ARCOUNT=0
+    }
+    // UDP header at ip+20
+    let udp = unsafe { ip + 20 }
+    unsafe {
+        *((udp + 0) as *u8) = 0x30
+        *((udp + 1) as *u8) = 0x39  // src port 12345
+        *((udp + 2) as *u8) = 0x00
+        *((udp + 3) as *u8) = 0x35  // dst port 53
+        *((udp + 4) as *u8) = 0x00
+        *((udp + 5) as *u8) = 0x25  // UDP len=37
+        *((udp + 6) as *u8) = 0x00
+        *((udp + 7) as *u8) = 0x00  // checksum=0 (skip)
+    }
+    // DNS query at udp+8
+    let dns = unsafe { udp + 8 }
+    unsafe {
+        *((dns + 0) as *u8) = 0xD2
+        *((dns + 1) as *u8) = 0x07  // ID
+        *((dns + 2) as *u8) = 0x01
+        *((dns + 3) as *u8) = 0x00  // flags RD=1
+        *((dns + 4) as *u8) = 0x00
+        *((dns + 5) as *u8) = 0x01  // QDCOUNT=1
+        *((dns + 6) as *u8) = 0x00
+        *((dns + 7) as *u8) = 0x00  // ANCOUNT=0
+        *((dns + 8) as *u8) = 0x00
+        *((dns + 9) as *u8) = 0x00  // NSCOUNT=0
+        *((dns + 10) as *u8) = 0x00
+        *((dns + 11) as *u8) = 0x00 // ARCOUNT=0
         // QNAME: example.com
         *((dns + 12) as *u8) = 7
     }
@@ -393,22 +403,18 @@ fn efi_main() -> i64 {
     arp_cnt = 0
 
     for t > 0 {
-        unsafe { let nu = *((used_off + 2) as *u16) }
+        let nu = unsafe { *((used_off + 2) as *u16) }
         if nu != seen {
             let ei = (nu - 1) & (QSZ - 1)
-            unsafe {
-                let desc_id = *((used_off + 4 + ei * 8) as *u16)
-                let wlen = *((used_off + 4 + ei * 8 + 4) as *u32)
-                let buf_addr = *((rx_desc + desc_id * 16) as *i64)
-                let frame = buf_addr + 10
-                let ethtype = (*((frame + 12) as *u8) << 8) | *((frame + 13) as *u8)
-            }
+            let desc_id = unsafe { *((used_off + 4 + ei * 8) as *u16) }
+            let wlen = unsafe { *((used_off + 4 + ei * 8 + 4) as *u32) }
+            let buf_addr = unsafe { *((rx_desc + desc_id * 16) as *i64) }
+            let frame = unsafe { buf_addr + 10 }
+            let ethtype = unsafe { (*((frame + 12) as *u8) << 8) | *((frame + 13) as *u8) }
 
             if ethtype == 0x0800 {
-                unsafe {
-                    let ihl = *((frame + 14) as *u8) & 0x0F
-                    let proto = *((frame + 23) as *u8)
-                }
+                let ihl = unsafe { *((frame + 14) as *u8) & 0x0F }
+                let proto = unsafe { *((frame + 23) as *u8) }
                 if proto == 17 {
                     let dns_off = 14 + ihl * 4 + 8
 
@@ -426,17 +432,16 @@ fn efi_main() -> i64 {
                         sp(46)
                         sp_dec(*((frame + 29) as *u8))
                         sp(10)
-
-                        // Answer count
-                        let ancount = (*((frame + dns_off + 6) as *u8) << 8) | *((frame + dns_off + 7) as *u8)
                     }
+                    // Answer count
+                    let ancount = unsafe { (*((frame + dns_off + 6) as *u8) << 8) | *((frame + dns_off + 7) as *u8) }
                     serial_print("Answers: ")
                     sp_dec(ancount)
                     sp(10)
 
                     if ancount > 0 {
                         let ans = dns_off + 29
-                        unsafe { let rtype = (*((frame + ans + 2) as *u8) << 8) | *((frame + ans + 3) as *u8) }
+                        let rtype = unsafe { (*((frame + ans + 2) as *u8) << 8) | *((frame + ans + 3) as *u8) }
                         if rtype == 1 {
                             serial_print("A record: ")
                             unsafe {
@@ -473,7 +478,7 @@ fn efi_main() -> i64 {
         sp(10)
     }
 
-    serial_print("=== M2 DONE ===")
+    serial_print("=== DNS DONE ===")
     sp(10)
     halt()
 }

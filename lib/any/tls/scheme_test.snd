@@ -194,7 +194,7 @@ fn sch_spawn(port: i64, certlen: i64) -> i64 {
     sockaddr_in_build(sa, 0x7f000001, port)
     bind_sock(sfd, sa, 16)
     listen_sock(sfd, 4)
-    unsafe { let pid = syscall(SYS_fork) }
+    let pid = unsafe { syscall(SYS_fork) }
     if pid == 0 {
         let afd = accept_sock(sfd, 0, 0)
         unsafe {
@@ -269,7 +269,7 @@ fn sch_spawn_closer(port: i64) -> i64 {
     sockaddr_in_build(sa, 0x7f000001, port)
     bind_sock(sfd, sa, 16)
     listen_sock(sfd, 4)
-    unsafe { let pid = syscall(SYS_fork) }
+    let pid = unsafe { syscall(SYS_fork) }
     if pid == 0 {
         let afd = accept_sock(sfd, 0, 0)
         close_fd(afd)

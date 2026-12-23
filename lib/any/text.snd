@@ -23,7 +23,7 @@ pub fn text_len(s: string) -> i64 {
 
 // A view over the bytes of `s`, without the terminator. Read it; do not write through it.
 pub fn text_view(s: string) -> u8[] {
-    unsafe { let v: u8[] = ptr_from_int(s.utf8, text_len(s)) }
+    let v: u8[] = unsafe { ptr_from_int(s.utf8, text_len(s)) }
     v
 }
 

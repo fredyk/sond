@@ -48,7 +48,7 @@ fn __bitmap_find_first_free() -> i64 {
     for i < __npages {
         let byte_i = i / 8
         let bit_i  = i % 8
-        unsafe { let byte_val = *((__bitmap_ptr + byte_i) as *u8) }
+        let byte_val = unsafe { *((__bitmap_ptr + byte_i) as *u8) }
         // Check each bit of the current byte (up to 8 bits, then move on).
         let mut bi = i
         let mut bit_count = 0

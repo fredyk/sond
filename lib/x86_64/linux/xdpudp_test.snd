@@ -31,10 +31,8 @@ let PEER_MAC = 0x020000000002
 let PEER_IP = 0xC6336407         // 198.51.100.7
 
 fn lowest_free_fd() -> i64 {
-    unsafe {
-        let fd = syscall(SYS_socket, 1, 2, 0)          // AF_UNIX, SOCK_DGRAM
-        syscall(SYS_close, fd)
-    }
+    let fd = unsafe { syscall(SYS_socket, 1, 2, 0) } // AF_UNIX, SOCK_DGRAM
+    unsafe { syscall(SYS_close, fd) }
     fd
 }
 
@@ -61,10 +59,8 @@ fn put_word(at: i64, v: i64) {
 // One end of a connected datagram socket pair: the empty sends of a kick go to the other end.
 fn kick_target() -> i64 {
     let sv: i64[1]
-    unsafe {
-        syscall(SYS_socketpair, 1, 2, 0, sv)
-        let a: i64 = *(sv as *i32)
-    }
+    unsafe { syscall(SYS_socketpair, 1, 2, 0, sv) }
+    let a: i64 = unsafe { *(sv as *i32) }
     a
 }
 
@@ -436,12 +432,10 @@ test "close closes the socket and the redirect and forgets both" {
     let u: XdpUdp
     fake_endpoint(u, -1)
     let x = xu_xsk_at(u.xsk)
-    unsafe {
-        // Close unmaps the frame memory: give it memory of its own to unmap.
-        let mem = syscall(SYS_mmap, 0, XU_FRAMES * 2048, 3, 0x22, -1, 0)
-        let s = syscall(SYS_socket, 1, 2, 0)
-        let m = syscall(SYS_socket, 1, 2, 0)
-    }
+    // Close unmaps the frame memory: give it memory of its own to unmap.
+    let mem = unsafe { syscall(SYS_mmap, 0, XU_FRAMES * 2048, 3, 0x22, -1, 0) }
+    let s = unsafe { syscall(SYS_socket, 1, 2, 0) }
+    let m = unsafe { syscall(SYS_socket, 1, 2, 0) }
     x.umem = mem
     x.fd = s
     let _rs, ra = heap_alloc_ret_addr(32)

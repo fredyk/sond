@@ -596,10 +596,10 @@ Positional parameters `?` are filled in according to the order of arguments at t
 <unsafe_block> ::= "unsafe" "{" <expr_block> "}"
                                   -- RFC-0025: only in a file whose first item is the line
                                   -- `unsafe`; at most 20 lines between the braces; it marks
-                                  -- lines and opens no scope (a name it binds stays visible
-                                  -- after it, and a final expression at the end of the
-                                  -- enclosing block stays that block's value). Where a value
-                                  -- is expected it is an expression instead (§4.15)
+                                  -- lines and is a scope of its own (a name it binds ends
+                                  -- with it; a final expression at the end of the enclosing
+                                  -- block stays that block's value). Where a value is
+                                  -- expected it is an expression instead (§4.15)
 
 <unsafe_file_declaration> ::= "unsafe" ";"? NEWLINE
                                   -- the file's first item, alone on its line (RFC-0025 §2)

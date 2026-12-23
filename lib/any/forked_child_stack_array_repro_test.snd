@@ -77,10 +77,8 @@ fn fill_mid(n: i64) -> *Bytes {
 
 fn run_child_flat(size: i64) -> i64 {
     let res: i64[1]
-    unsafe {
-        syscall(SYS_pipe, res)
-        let pid = syscall(SYS_fork)
-    }
+    unsafe { syscall(SYS_pipe, res) }
+    let pid = unsafe { syscall(SYS_fork) }
     if pid == 0 {
         let child_flat = fn(res_w: i64, size: i64) {
             put(res_w, "S")
@@ -96,14 +94,12 @@ fn run_child_flat(size: i64) -> i64 {
             syscall(SYS_exit, 0)
         }
     }
-    unsafe {
-        syscall(SYS_close, *((res + 4) as *u32))
-        let n = read_to_eof(*(res as *u32))
-        let st: i64[1]
-        syscall(SYS_wait4, pid, st, 0, 0)
-        let sig = *(st as *u32) & 127
-        let code = (*(st as *u32) >>> 8) & 255
-    }
+    unsafe { syscall(SYS_close, *((res + 4) as *u32)) }
+    let n = unsafe { read_to_eof(*(res as *u32)) }
+    let st: i64[1]
+    unsafe { syscall(SYS_wait4, pid, st, 0, 0) }
+    let sig = unsafe { *(st as *u32) & 127 }
+    let code = unsafe { (*(st as *u32) >>> 8) & 255 }
     n * 100000 + code * 1000 + sig
 }
 
@@ -117,10 +113,8 @@ test "flat 4096-byte helper in a forked child reaches its end marker" {
 
 fn run_child(big: i64) -> i64 {
     let res: i64[1]
-    unsafe {
-        syscall(SYS_pipe, res)
-        let pid = syscall(SYS_fork)
-    }
+    unsafe { syscall(SYS_pipe, res) }
+    let pid = unsafe { syscall(SYS_fork) }
     if pid == 0 {
         let child_big = fn(res_w: i64) -> i64 {
             put(res_w, "S")
@@ -139,14 +133,12 @@ fn run_child(big: i64) -> i64 {
             syscall(SYS_exit, child_small(*((res + 4) as *u32)))
         }
     }
-    unsafe {
-        syscall(SYS_close, *((res + 4) as *u32))
-        let n = read_to_eof(*(res as *u32))
-        let st: i64[1]
-        syscall(SYS_wait4, pid, st, 0, 0)
-        let sig = *(st as *u32) & 127
-        let code = (*(st as *u32) >>> 8) & 255
-    }
+    unsafe { syscall(SYS_close, *((res + 4) as *u32)) }
+    let n = unsafe { read_to_eof(*(res as *u32)) }
+    let st: i64[1]
+    unsafe { syscall(SYS_wait4, pid, st, 0, 0) }
+    let sig = unsafe { *(st as *u32) & 127 }
+    let code = unsafe { (*(st as *u32) >>> 8) & 255 }
     n * 100000 + code * 1000 + sig
 }
 

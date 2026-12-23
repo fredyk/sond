@@ -19,12 +19,10 @@ unsafe
 
 // read_be32(buf, offset): read a big-endian 32-bit value from memory
 fn read_be32(buf: i64, off: i64) -> i64 {
-    unsafe {
-        let b0 = *((buf + off) as *u8)
-        let b1 = *((buf + off + 1) as *u8)
-        let b2 = *((buf + off + 2) as *u8)
-        let b3 = *((buf + off + 3) as *u8)
-    }
+    let b0 = unsafe { *((buf + off) as *u8) }
+    let b1 = unsafe { *((buf + off + 1) as *u8) }
+    let b2 = unsafe { *((buf + off + 2) as *u8) }
+    let b3 = unsafe { *((buf + off + 3) as *u8) }
     b0 << 24 | b1 << 16 | b2 << 8 | b3
 }
 
@@ -35,7 +33,7 @@ fn ipv4_checksum(buf: i64, ihl_words: i64) -> i64 {
     let mut i = 0
     let header_bytes = ihl_words * 4
     for i < header_bytes {
-        unsafe { let w = *((buf + i) as *u8) << 8 | *((buf + i + 1) as *u8) }
+        let w = unsafe { *((buf + i) as *u8) << 8 | *((buf + i + 1) as *u8) }
         sum = sum + w
         i = i + 2
     }
@@ -90,7 +88,7 @@ fn efi_main() -> i64 {
 
     // Parse the header
     let parse_ipv4 = fn(buf: i64) -> i64 {
-        unsafe { let v = *(buf as *u8) }
+        let v = unsafe { *(buf as *u8) }
         let ihl = v >> 4
         ihl
     }
@@ -99,24 +97,22 @@ fn efi_main() -> i64 {
     // Read total length and protocol
     // read_be16(buf, offset): read a big-endian 16-bit value from memory
     let read_be16 = fn(buf: i64, off: i64) -> i64 {
-        unsafe {
-            let hi = *((buf + off) as *u8)
-            let lo = *((buf + off + 1) as *u8)
-        }
+        let hi = unsafe { *((buf + off) as *u8) }
+        let lo = unsafe { *((buf + off + 1) as *u8) }
         hi << 8 | lo
     }
     let total_len = read_be16(buf, 2)
+    let proto = unsafe { *((buf + 9) as *u8) }
     unsafe {
-        let proto = *((buf + 9) as *u8)
-
         // Print total length and protocol
         print_int(total_len)
         print("")
         print_int(proto)
         print("")
-
-        // Compute and store the correct checksum
-        let cs = ipv4_checksum(buf, ihl)
+    }
+    // Compute and store the correct checksum
+    let cs = unsafe { ipv4_checksum(buf, ihl) }
+    unsafe {
         *((buf + 10) as *u8) = cs >> 8
         *((buf + 11) as *u8) = cs & 0xFF
     }

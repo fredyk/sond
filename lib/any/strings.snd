@@ -50,10 +50,8 @@ fn memcmp(a: i64, b: i64, n: i64) -> i64 {
 fn streq(a: i64, b: i64) -> i64 {
     let mut i = 0
     for {
-        unsafe {
-            let ca = *((a + i) as *u8)
-            let cb = *((b + i) as *u8)
-        }
+        let ca = unsafe { *((a + i) as *u8) }
+        let cb = unsafe { *((b + i) as *u8) }
         if ca == 0 && cb == 0 {
             return 1
         }
@@ -71,10 +69,8 @@ fn streq(a: i64, b: i64) -> i64 {
 fn starts_with(p: i64, prefix: i64) -> i64 {
     let mut i = 0
     for {
-        unsafe {
-            let cp = *((p + i) as *u8)
-            let cpr = *((prefix + i) as *u8)
-        }
+        let cp = unsafe { *((p + i) as *u8) }
+        let cpr = unsafe { *((prefix + i) as *u8) }
         if cpr == 0 {
             return 1
         }
@@ -149,7 +145,7 @@ fn atoi(p: i64) -> i64 {
     let mut neg = 0
     let mut i = 0
 
-    unsafe { let first = *((p + 0) as *u8) }
+    let first = unsafe { *((p + 0) as *u8) }
     if first == 45 {
         neg = 1
         i = 1
@@ -159,7 +155,7 @@ fn atoi(p: i64) -> i64 {
     // on, which is what this did, reads "12a3" as 123 and "1 2" as 12: numbers that are not
     // in the input, handed back with nothing to tell the caller they were made up.
     for {
-        unsafe { let c = *((p + i) as *u8) }
+        let c = unsafe { *((p + i) as *u8) }
         if c < 48 {
             break
         }
@@ -228,7 +224,7 @@ fn slice_find_byte(s: u8[], c: i64) -> i64 {
 fn slice_starts_with_str(s: u8[], prefix: string) -> i64 {
     let mut i = 0
     for {
-        unsafe { let c = *((prefix.utf8 + i) as *u8) }
+        let c = unsafe { *((prefix.utf8 + i) as *u8) }
         if c == 0 {
             break
         }

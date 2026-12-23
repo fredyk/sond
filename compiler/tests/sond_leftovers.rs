@@ -156,7 +156,7 @@ fn a_child_a_failed_test_left_blocked_does_not_outlive_the_run() {
         base.join("src/orphan_test.snd"),
         "unsafe\ninclude \"x86_64/linux/testing.snd\"\ninclude \"slow.snd\"\n\
          test \"fails with a child behind\" {\n\
-         \x20   unsafe { let pid = syscall(SYS_fork) }\n\
+         \x20   let pid = unsafe { syscall(SYS_fork) }\n\
          \x20   if pid == 0 { unsafe { syscall(34)\n syscall(SYS_exit, 0) } }\n\
          \x20   assert_eq(slow(), 2)\n}\n",
     )

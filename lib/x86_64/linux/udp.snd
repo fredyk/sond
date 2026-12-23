@@ -99,9 +99,9 @@ fn cmsg_find(control: i64, controllen: i64, level: i64, ctype: i64) -> i64 {
     let mut off = 0
     for off + 16 <= controllen {
         let cur = control + off
+        let clen = unsafe { *((cur + 0) as *i64) } // cmsg_len (header + data)
+        if clen < 16 { return 0 } // malformed: a header cannot be shorter than 16
         unsafe {
-            let clen = *((cur + 0) as *i64)          // cmsg_len (header + data)
-            if clen < 16 { return 0 }           // malformed: a header cannot be shorter than 16
             if *((cur + 8) as *u32) == level && *((cur + 12) as *u32) == ctype {
                 return cur + 16                 // CMSG_DATA (header is 16 bytes, already 8-aligned)
             }

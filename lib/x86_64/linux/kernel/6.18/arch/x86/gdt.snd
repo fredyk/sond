@@ -43,7 +43,7 @@ let mut gdt_ptr: i64[16]      // 10-byte pseudo-descriptor for lgdt (aligned)
 fn gdt_desc(idx: i64, kind: i64, dpl: i64, l: i64, db: i64) {
     let base: i64 = 0
     let limit: i64 = 0xFFFFF
-    unsafe { let e = gdt_table + idx * 8 }
+    let e = unsafe { gdt_table + idx * 8 }
     unsafe {
         *(e as *u16) = limit & 0xFFFF
         *((e + 2) as *u8) = base & 0xFF

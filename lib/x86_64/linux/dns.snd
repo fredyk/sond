@@ -102,7 +102,7 @@ fn dns_build_query(buf: i64, host: i64, id: i64) -> i64 {
     let mut i = 0
     let mut label_start = 0
     for {
-        unsafe { let c = *((host + i) as *u8) }
+        let c = unsafe { *((host + i) as *u8) }
         if c == 46 || c == 0 {
             let len = i - label_start
             if len == 0 { return DNS_ENAME }  // "", "a..b" and a trailing dot all land here
@@ -135,7 +135,7 @@ fn dns_skip_name(buf: i64, n: i64, off: i64) -> i64 {
     let mut p = off
     for {
         if p >= n { return DNS_EFORMAT }
-        unsafe { let len = *((buf + p) as *u8) }
+        let len = unsafe { *((buf + p) as *u8) }
         if (len & 0xc0) == 0xc0 {
             if p + 2 > n { return DNS_EFORMAT }
             return p + 2
@@ -202,7 +202,7 @@ fn dns_parse_ipv4(p: i64) -> i64 {
         let mut v = 0
         let mut digits = 0
         for {
-            unsafe { let c = *((p + i) as *u8) }
+            let c = unsafe { *((p + i) as *u8) }
             if c < 48 { break }
             if c > 57 { break }
             v = v * 10 + (c - 48)
@@ -222,7 +222,7 @@ fn dns_parse_ipv4(p: i64) -> i64 {
 
 // Reads a resolv.conf file and returns the first nameserver IP.
 fn resolv_nameserver(path: u8[]) -> i64 {
-    unsafe { let rv: u8[] = ptr_from_int(resolv_buf, RESOLV_BYTES) }
+    let rv: u8[] = unsafe { ptr_from_int(resolv_buf, RESOLV_BYTES) }
     let n = read_file(path, rv, RESOLV_BYTES)
     if n < 0 { return n }
     let mut i = 0
@@ -245,7 +245,7 @@ fn resolv_nameserver(path: u8[]) -> i64 {
                 j = j + 1
             }
             if j > i + 10 {
-                unsafe { let ip = dns_parse_ipv4(resolv_buf + j) }
+                let ip = unsafe { dns_parse_ipv4(resolv_buf + j) }
                 if ip >= 0 { return ip }
             }
         }
@@ -299,7 +299,7 @@ fn dns_resolve(host: i64) -> i64 {
 fn dns_resolve_bytes(host: u8[]) -> i64 {
     if host.len <= 0 || host.len > 255 { return 0 - 1 }
     let raw, at = heap_alloc_ret_addr(256)
-    unsafe { let cs: u8[] = ptr_from_int(at.addr, 256) }
+    let cs: u8[] = unsafe { ptr_from_int(at.addr, 256) }
     for i in 0..256 {
         if i < host.len { cs[i] = host[i] } else { cs[i] = 0 }
     }

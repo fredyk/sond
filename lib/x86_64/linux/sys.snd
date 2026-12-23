@@ -53,10 +53,8 @@ pub fn sys_is_regular(fd: i64) -> i64 {
 
 // The size of the open file `fd` in bytes, leaving its offset at the start; -errno on failure.
 pub fn sys_file_size(fd: i64) -> i64 {
-    unsafe {
-        let sz = syscall(SYS_lseek, fd, 0, 2)
-        syscall(SYS_lseek, fd, 0, 0)
-    }
+    let sz = unsafe { syscall(SYS_lseek, fd, 0, 2) }
+    unsafe { syscall(SYS_lseek, fd, 0, 0) }
     sz
 }
 

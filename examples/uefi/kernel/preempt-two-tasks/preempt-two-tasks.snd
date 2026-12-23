@@ -64,17 +64,23 @@ fn efi_main() -> i64 {
         ctxs = alloc(16)
         *(ctxs as *i64) = 0
         *((ctxs + 8) as *i64) = 0
-        // bootstrap task B's stack: its entry above six callee-saved slots (swtch pops 6, ret)
-        let bstack = alloc(65536)
-        let top = bstack + 65536 - 8
+    }
+    // bootstrap task B's stack: its entry above six callee-saved slots (swtch pops 6, ret)
+    let bstack = unsafe { alloc(65536) }
+    let top = unsafe { bstack + 65536 - 8 }
+    unsafe {
         *(top as *i64) = addr_of(task_b)
         *((ctxs + 8) as *i64) = top - 48
-        // IDT + timer, exactly as the timer-interrupt example
-        let idt = alloc(4096)
-        let mut z = 0
+    }
+    // IDT + timer, exactly as the timer-interrupt example
+    let idt = unsafe { alloc(4096) }
+    let mut z = 0
+    unsafe {
         for z < 4096 { *((idt + z) as *u8) = 0;  z = z + 1 }
         set_gate(idt, 0x20, addr_of(timer_isr), read_cs())
-        let idtr = alloc(16)
+    }
+    let idtr = unsafe { alloc(16) }
+    unsafe {
         *(idtr as *u16) = 4095
         *((idtr + 2) as *i64) = idt
     }

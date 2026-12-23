@@ -3,7 +3,7 @@
 | Field       | Value |
 |-------------|-------|
 | RFC         | 0025 |
-| Status      | **IMPLEMENTED** (declaration, refusals E2501-E2504, the standard library and examples migrated). "File and block" (§6): **IMPLEMENTED** (`unsafe { .. }` blocks of at most 20 lines, E2515-E2518, `lib/` and `examples/` migrated; the block is also an expression where a value is expected). |
+| Status      | **IMPLEMENTED** (declaration, refusals E2501-E2504, the standard library and examples migrated). "File and block" (§6): **IMPLEMENTED** (`unsafe { .. }` blocks of at most 20 lines, E2515-E2518, `lib/` and `examples/` migrated; the block is also an expression where a value is expected, and a scope of its own in both forms). |
 | Date        | 2026-12-17 |
 | Authors     | Jhon Magdalena Vila |
 | Motivation  | Typed pointers (`*T`), views (`T[n]`), slices (`T[]`) and descriptors (`fd`) exist, but nothing stops ordinary code from walking past them with `peek`/`poke`, address arithmetic or a hand-made `syscall`. The raw forms stay, for the code that really talks to the machine, and that code says so. |
@@ -116,22 +116,38 @@ pub fn sys_write(fd: i64, b: u8[]) -> i64 {
   the raw operations keep their refusals E2501-E2503.
 - **At most 20 lines** between the braces (**E2516**, with the count): the block holds the raw
   lines, not the function.
-- **No scope.** The block marks lines; it does not open a scope. A name bound inside it stays
-  visible after it (`unsafe { let pid = syscall(39) }` then `pid`), and a final expression at the
-  end of the enclosing block stays that block's value (`fn f() -> i64 { unsafe { syscall(39) } }`).
+- **A scope of its own, in every position.** The block marks lines and, like any other block,
+  it is a scope: a name bound inside it ends with it. A later use is refused, and a name of the
+  same spelling outside keeps its own value. What the block does to the code around it stays
+  done: an assignment to a variable declared before it, a store, a `return`, a `break`. A value
+  the code after the block needs is bound to the block's value, or declared before it and
+  assigned inside:
+
+  ```
+  let pid = unsafe { syscall(39) }      // a block of one expression binds nothing
+
+  let mut st = 0
+  unsafe {
+      let r = syscall(61, pid, buf, 1, 0)
+      st = r
+  }
+  ```
+
+- **Where a statement starts**, a final expression at the end of the enclosing block stays that
+  block's value (`fn f() -> i64 { unsafe { syscall(39) } }`); elsewhere it is a statement whose
+  value is dropped. A block that starts a statement is always this statement form (`(unsafe {
+  .. }) + 1` when the value is wanted there). Inside an `if` branch, `if c { unsafe { .. } } else
+  { .. }`, the block is the branch's final statement, so it is the branch's value.
 - **Where a value is expected**, the block is an expression: `let x = unsafe { syscall(39) }`,
   `x = unsafe { .. }`, `return unsafe { .. }`, an argument `f(unsafe { .. })`, an operand
   (`n * 10 + unsafe { .. }`), a condition (`if unsafe { .. } == 0 { .. }`). Its value is the value
-  of its final expression (unit without one), and it runs once, where it is written. In this form
-  the block **is a scope**: a name bound inside it ends with it (a later use is refused, and a
-  name of the same spelling outside keeps its own value). The rules are those of the statement
-  form: only in a file declared `unsafe` (E2517), at most 20 lines (E2516), raw operations outside
-  every block refused (E2515); its lines count as block lines, and blocks nest. A block that **starts a
-  statement** is always the statement form above, with no scope (`(unsafe { .. }) + 1` when the
-  value is wanted there). Inside an `if` branch, `if c { unsafe { .. } } else { .. }`, the block is
-  the branch's final statement, so it is the branch's value either way. Provisional: the scope
-  of the two forms, E2515 counted per line rather than per token (`let a = syscall(39) + unsafe
-  { 0 }` passes), and the lowering below are open for review.
+  of its final expression (unit without one), and it runs once, where it is written. A block of
+  one expression is that expression, so a typed binding takes it as it would take the expression:
+  `let v: u8[] = unsafe { ptr_from_int(a, n) }`.
+- **The same rules in both forms**: only in a file declared `unsafe` (E2517), at most 20 lines
+  (E2516), raw operations outside every block refused (E2515); the block's lines count as block
+  lines, and blocks nest. Provisional: E2515 is counted per line rather than per token (`let a =
+  syscall(39) + unsafe { 0 }` passes), and the lowering below is open for review.
 - **No `unsafe fn`** (**E2518**).
 - **A lambda** written inside a block may use raw operations on the block's lines, as the code
   around it may.
@@ -142,15 +158,20 @@ pub fn sys_write(fd: i64, b: u8[]) -> i64 {
   parsed on its own with `unsafe` as its first item) is unsafe as a whole and needs no blocks.
 
 Implementation: the parser records, per function, the first and last line of each block
-(`Function::unsafe_blocks`, both forms) and splices the statement form's statements into the
-enclosing block; the pointer-type pass (`ptrcheck.rs`) accepts a raw operation of an unsafe-file
-function only on those lines. The expression form becomes `if true { block } else { block }`
-once the lambdas are lifted (`finish_unsafe_values` in `compiler/src/parser/mod.rs`): every later
-pass (checks, prover, ownership and linear kinds, both code generators) already treats an `if`
-used as a value, and the arm that never runs is not a coverage point. Tests:
+(`Function::unsafe_blocks`, both forms); the pointer-type pass (`ptrcheck.rs`) accepts a raw
+operation of an unsafe-file function only on those lines. A block whose own statements bind a
+name (`let`, and the forms built on it) becomes `if true { block } else { block }` once the
+lambdas are lifted (`finish_unsafe_values` in `compiler/src/parser/mod.rs`): every later pass
+(checks, prover, ownership and linear kinds, both code generators) already treats an `if` and the
+scope of its branch, and the arm that never runs is not a coverage point. A block that binds no
+name has nothing to keep inside: as a statement its statements are spliced into the enclosing
+block, and as a value a block of one expression is that expression. Tests:
 `compiler/tests/unsafe_files.rs` (the value forms run on x86-64 and, with an AArch64 toolchain and
 qemu, on AArch64).
 
 Migration: every file of `lib/` and `examples/` declared `unsafe` had its raw lines wrapped in
 blocks, by a rewrite driven by the compiler's own E2515 lines and repeated until the tree compiled
 clean (`tree_compile_check`).
+When the statement form became a scope, every block of `lib/` and `examples/` whose names were
+used after it was rewritten: each of its `let NAME = E` became `let NAME = unsafe { E }` in place,
+and its other statements stayed in blocks, in the same order.

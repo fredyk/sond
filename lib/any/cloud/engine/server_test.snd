@@ -36,8 +36,8 @@ fn t_connect(path: Bytes) -> fd {
     if n < 0 { return fd_from_int(n) }
     let sa: u8[110]
     engine_sockaddr_fill(sa, path)
+    let s = unsafe { syscall(SYS_socket, 1, 1, 0) }
     unsafe {
-        let s = syscall(SYS_socket, 1, 1, 0)
         if s < 0 { return fd_from_int(s) }
         if syscall(SYS_connect, s, sa, n) < 0 {
             syscall(SYS_close, s)
@@ -60,25 +60,27 @@ fn t_roundtrip(tag: string, req: string) -> *H1Response {
     unsafe {
         syscall(SYS_shutdown, int_from_fd(c), 1)
         assert_eq(engine_serve_one(engine_new(), lsn), 0)
-        let t_read_all = fn(f: fd) -> *Bytes {
-            let raw = bytes_new()
-            let buf: u8[4096]
-            let mut got = unix_recv(f, buf, 4096)
-            for got > 0 {
-                for i in 0..4096 {
-                    if i < got { bytes_push(raw, buf[i]) }
-                }
-                got = unix_recv(f, buf, 4096)
+    }
+    let t_read_all = unsafe { fn(f: fd) -> *Bytes {
+        let raw = bytes_new()
+        let buf: u8[4096]
+        let mut got = unix_recv(f, buf, 4096)
+        for got > 0 {
+            for i in 0..4096 {
+                if i < got { bytes_push(raw, buf[i]) }
             }
-            raw
+            got = unix_recv(f, buf, 4096)
         }
-        let raw = t_read_all(c)
+        raw
+    } }
+    let raw = unsafe { t_read_all(c) }
+    unsafe {
         unix_close(c)
         syscall(SYS_close, lsn)
-        let cp = t_cstr(path)
-        let cps: u8[] = bytes_data(cp)
-        syscall(SYS_unlink, cps)
     }
+    let cp = unsafe { t_cstr(path) }
+    let cps: u8[] = unsafe { bytes_data(cp) }
+    unsafe { syscall(SYS_unlink, cps) }
     let h = h1_response_new()
     h1_parse_response(raw, h)
     h

@@ -68,20 +68,25 @@ fn efi_main() -> i64 {
     // Modern init on common_cfg: reset, ACK, DRIVER; accept VIRTIO_F_VERSION_1
     // (feature word 1, bit 0); FEATURES_OK and confirm it stuck.
     unsafe {
-        *((common + 20) as *u8) = 0;  *((common + 20) as *u8) = 1;  *((common + 20) as *u8) = 3
-        *((common + 8) as *u32) = 1;  *((common + 12) as *u32) = 1
-        *((common + 8) as *u32) = 0;  *((common + 12) as *u32) = 0
+        *((common + 20) as *u8) = 0
+        *((common + 20) as *u8) = 1
+        *((common + 20) as *u8) = 3
+        *((common + 8) as *u32) = 1
+        *((common + 12) as *u32) = 1
+        *((common + 8) as *u32) = 0
+        *((common + 12) as *u32) = 0
         *((common + 20) as *u8) = 11
         print("FEATURES_OK status (want 11)=") print_int(*((common + 20) as *u8)) print("\r\n")
-
         // Set up the TX queue (queue index 1): read its size, allocate desc/avail/used
         // as separate zeroed buffers, publish their 64-bit addresses, enable.
         *((common + 22) as *u16) = 1
-        let qsz = *((common + 24) as *u16)
-        let desc = alloc(16 * qsz)
-        let avail = alloc(6 + 2 * qsz)
-        let used = alloc(6 + 8 * qsz)
-        let mut z = 0
+    }
+    let qsz = unsafe { *((common + 24) as *u16) }
+    let desc = unsafe { alloc(16 * qsz) }
+    let avail = unsafe { alloc(6 + 2 * qsz) }
+    let used = unsafe { alloc(6 + 8 * qsz) }
+    let mut z = 0
+    unsafe {
         for z < 16 * qsz { *((desc + z) as *u8) = 0;  z = z + 1 }
         z = 0
         for z < 6 + 2 * qsz { *((avail + z) as *u8) = 0;  z = z + 1 }
@@ -113,7 +118,7 @@ fn efi_main() -> i64 {
 
     let mut delay = 0
     for delay < 20000000 { delay = delay + 1 }
-    unsafe { let uidx = *((used + 2) as *u16) }
+    let uidx = unsafe { *((used + 2) as *u16) }
     print("TX used.idx (want 1)=") print_int(uidx) print("\r\n")
     if uidx == 1 { print("PASS: the device consumed the modern TX\r\n") }
     else { print("FAIL: TX not consumed\r\n") }

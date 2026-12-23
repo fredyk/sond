@@ -292,7 +292,7 @@ test "tls12: a full handshake against a real server yields a working session" {
     sockaddr_in_build(sa, 0x7f000001, 55524)
     bind_sock(sfd, sa, 16)
     listen_sock(sfd, 4)
-    unsafe { let pid = syscall(SYS_fork) }
+    let pid = unsafe { syscall(SYS_fork) }
     if pid == 0 {
         let afd = accept_sock(sfd, 0, 0)
         unsafe {
@@ -373,12 +373,10 @@ test "tls12: cut or mislabelled handshake messages are refused by the parsers" {
 // A 1.2 server whose random carries the downgrade sentinel (it saw our 1.3 offer and stepped
 // down anyway) ends the handshake with no session (RFC 8446 4.1.3), zero tolerance.
 fn dg12_serve(sfd: i64, with_marker: i64) -> i64 {
-    unsafe {
-        let pid = syscall(SYS_fork)
-        if pid != 0 { return pid }
-        let afd = accept_within(sfd, 10000)
-        if afd < 0 { syscall(SYS_exit, 2) }
-    }
+    let pid = unsafe { syscall(SYS_fork) }
+    if pid != 0 { return pid }
+    let afd = unsafe { accept_within(sfd, 10000) }
+    unsafe { if afd < 0 { syscall(SYS_exit, 2) } }
     let mut crec: u8[2100]
     tls_read_record(fd_from_int(afd), crec, 2048)
     let mut srand: u8[256]
@@ -459,12 +457,10 @@ test "tls12: a suite outside the offer gives no session" {
                                                // NOT offer needs a different answer
     close_fd(sfd)
     let st: i64[1]
-    unsafe {
-        syscall(SYS_wait4, pid, st, 0, 0)
-        let sport2: i64[1]
-        let sfd2 = listen_loopback(0, 4, sport2)
-        let pid2 = syscall(SYS_fork)
-    }
+    unsafe { syscall(SYS_wait4, pid, st, 0, 0) }
+    let sport2: i64[1]
+    let sfd2 = unsafe { listen_loopback(0, 4, sport2) }
+    let pid2 = unsafe { syscall(SYS_fork) }
     if pid2 == 0 {
         let afd = accept_within(sfd2, 10000)
         unsafe {
@@ -580,7 +576,7 @@ test "tls12: a handshake without the EMS extension uses the classic master secre
     sockaddr_in_build(sa, 0x7f000001, 55525)
     bind_sock(sfd, sa, 16)
     listen_sock(sfd, 4)
-    unsafe { let pid = syscall(SYS_fork) }
+    let pid = unsafe { syscall(SYS_fork) }
     if pid == 0 {
         let afd = accept_sock(sfd, 0, 0)
         unsafe {
@@ -616,7 +612,7 @@ test "tls12: a handshake without the EMS extension uses the classic master secre
 test "tls12: a server that hangs up before the flight gives no session" {
     let sport: i64[1]
     let sfd = listen_loopback(0, 4, sport)
-    unsafe { let pid = syscall(SYS_fork) }
+    let pid = unsafe { syscall(SYS_fork) }
     if pid == 0 {
         let afd = accept_within(sfd, 10000)
         unsafe {
@@ -642,12 +638,10 @@ test "tls12: a server that hangs up before the flight gives no session" {
 // A server whose post-ServerHello traffic is not a handshake record, and one whose flight
 // would outgrow the flight buffer: both end the attempt instead of being fed to the parser.
 fn dg12_garbage_serve(sfd: i64, big: i64) -> i64 {
-    unsafe {
-        let pid = syscall(SYS_fork)
-        if pid != 0 { return pid }
-        let afd = accept_within(sfd, 10000)
-        if afd < 0 { syscall(SYS_exit, 2) }
-    }
+    let pid = unsafe { syscall(SYS_fork) }
+    if pid != 0 { return pid }
+    let afd = unsafe { accept_within(sfd, 10000) }
+    unsafe { if afd < 0 { syscall(SYS_exit, 2) } }
     let mut crec: u8[2100]
     tls_read_record(fd_from_int(afd), crec, 2048)
     let mut srand: u8[256]
@@ -821,7 +815,7 @@ test "tls12: a full handshake over AES-256-GCM-SHA384 yields a working session" 
     sockaddr_in_build(sa, 0x7f000001, 55523)
     bind_sock(sfd, sa, 16)
     listen_sock(sfd, 4)
-    unsafe { let pid = syscall(SYS_fork) }
+    let pid = unsafe { syscall(SYS_fork) }
     if pid == 0 {
         let afd = accept_sock(sfd, 0, 0)
         unsafe {

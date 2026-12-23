@@ -42,10 +42,8 @@ fn pkg_hex_digit(v: i64) -> i64 {
 fn pkg_str_cmp(a: i64, b: i64) -> i64 {
     let mut i = 0
     for {
-        unsafe {
-            let ca = *((a + i) as *u8)
-            let cb = *((b + i) as *u8)
-        }
+        let ca = unsafe { *((a + i) as *u8) }
+        let cb = unsafe { *((b + i) as *u8) }
         if ca != cb {
             if ca < cb { return 0 - 1 }
             return 1
@@ -98,12 +96,10 @@ fn pkg_canon_hash(files: i64[], n: i64) -> i64 {
     let mut i = 0
     for i < n && i < files.len {
         let r = files[i]
-        unsafe {
-            let path = *(r as *i64)
-            let plen = strlen(path)
-            let data = *((r + 8) as *i64)
-            let clen = *((r + 16) as *i64)
-        }
+        let path = unsafe { *(r as *i64) }
+        let plen = unsafe { strlen(path) }
+        let data = unsafe { *((r + 8) as *i64) }
+        let clen = unsafe { *((r + 16) as *i64) }
         pkg_put_u64le(buf, plen)
         let mut j = 0
         for j < plen {

@@ -174,12 +174,10 @@ test "a payload over the record limit goes out as more than one record" {
     // run reported a hang where the code was fine. A test that needs a 64 KB pipe to pass is
     // not testing the split.
     make_keys()
-    unsafe {
-        assert(syscall(SYS_pipe, fds) >= 0)
-        let big: u8[] = heap_alloc(20000)
-        for i in 0..20000 { tls_set(big, i, i % 251) }
-        let pid = syscall(SYS_fork)
-    }
+    unsafe { assert(syscall(SYS_pipe, fds) >= 0) }
+    let big: u8[] = unsafe { heap_alloc(20000) }
+    unsafe { for i in 0..20000 { tls_set(big, i, i % 251) } }
+    let pid = unsafe { syscall(SYS_fork) }
     if pid == 0 {
         close_fd(pipe_r())
         let w = fake_writer(pipe_w())
@@ -242,7 +240,7 @@ fn serve_one(port: i64, certlen: i64) -> i64 {
     sockaddr_in_build(sa, 0x7f000001, port)
     bind_sock(sfd, sa, 16)
     listen_sock(sfd, 4)
-    unsafe { let pid = syscall(SYS_fork) }
+    let pid = unsafe { syscall(SYS_fork) }
     if pid == 0 {
         let afd = accept_sock(sfd, 0, 0)
         unsafe {
@@ -414,11 +412,9 @@ test "a server that sends its ServerHello and then hangs up gives no session" {
 fn flood_serve(afd: i64, chunk: i64, count: i64) {
     let mut crec: u8[2100]
     let crl = tls_read_record(fd_from_int(afd), crec, 2048)
-    unsafe {
-        if crl <= 0 { syscall(SYS_exit, 3) }
-        let mut cpub: u8[256]
-        if tls_ch_key_share(crec, crl, 0x001d, cpub, 32) != 32 { syscall(SYS_exit, 3) }
-    }
+    unsafe { if crl <= 0 { syscall(SYS_exit, 3) } }
+    let mut cpub: u8[256]
+    unsafe { if tls_ch_key_share(crec, crl, 0x001d, cpub, 32) != 32 { syscall(SYS_exit, 3) } }
     let mut spriv: u8[256]
     tls_random(spriv, 32)
     let mut base9: u8[256]
@@ -479,10 +475,10 @@ test "a server flight that outgrows the flight buffer gives no session" {
     let mut sv: i64[2]
     unsafe {
         assert(syscall(SYS_socketpair, 1, 1, 0, sv) >= 0)     // AF_UNIX, SOCK_STREAM
-        let pfd = (sv[0] & 0xffffffff)
-        let cfd = ((sv[0] >> 32) & 0xffffffff)
-        let pid = syscall(SYS_fork)
     }
+    let pfd = unsafe { (sv[0] & 0xffffffff) }
+    let cfd = unsafe { ((sv[0] >> 32) & 0xffffffff) }
+    let pid = unsafe { syscall(SYS_fork) }
     if pid == 0 {
         close_fd(pfd)
         // a peer killed by SIGPIPE cannot say why it stopped: ignore it, report with 42
@@ -596,7 +592,7 @@ test "a handshake over AES-128-GCM yields a session that carries data both ways"
     sockaddr_in_build(sa, 0x7f000001, 55521)
     bind_sock(sfd, sa, 16)
     listen_sock(sfd, 4)
-    unsafe { let pid = syscall(SYS_fork) }
+    let pid = unsafe { syscall(SYS_fork) }
     if pid == 0 {
         let afd = accept_sock(sfd, 0, 0)
         unsafe {
@@ -643,7 +639,7 @@ test "a handshake over AES-256-GCM-SHA384 yields a session that carries data bot
     sockaddr_in_build(sa, 0x7f000001, 55523)
     bind_sock(sfd, sa, 16)
     listen_sock(sfd, 4)
-    unsafe { let pid = syscall(SYS_fork) }
+    let pid = unsafe { syscall(SYS_fork) }
     if pid == 0 {
         let afd = accept_sock(sfd, 0, 0)
         unsafe {
@@ -689,7 +685,7 @@ test "a HelloRetryRequest for secp256r1 produces a working P-256 session" {
     sockaddr_in_build(sa, 0x7f000001, 55522)
     bind_sock(sfd, sa, 16)
     listen_sock(sfd, 4)
-    unsafe { let pid = syscall(SYS_fork) }
+    let pid = unsafe { syscall(SYS_fork) }
     if pid == 0 {
         let afd = accept_sock(sfd, 0, 0)
         unsafe {
@@ -722,12 +718,10 @@ test "a HelloRetryRequest for secp256r1 produces a working P-256 session" {
 // two it offered, or a cipher suite outside its offer. Both end with no session, before any
 // key material is derived from the answer.
 fn bad13_serve(sfd: i64, version: i64, suite: i64) -> i64 {
-    unsafe {
-        let pid = syscall(SYS_fork)
-        if pid != 0 { return pid }
-        let afd = accept_within(sfd, 10000)
-        if afd < 0 { syscall(SYS_exit, 2) }
-    }
+    let pid = unsafe { syscall(SYS_fork) }
+    if pid != 0 { return pid }
+    let afd = unsafe { accept_within(sfd, 10000) }
+    unsafe { if afd < 0 { syscall(SYS_exit, 2) } }
     let mut crec: u8[2100]
     tls_read_record(fd_from_int(afd), crec, 2048)
     let mut spriv: u8[256]
@@ -787,25 +781,25 @@ test "a ServerHello naming a suite this client did not offer gives no session" {
 // A HelloRetryRequest asking for a group the client never offered ends the handshake, as
 // does one that hangs up after the retry.
 fn bad_hrr_serve(sfd: i64, group: i64, hangup: i64) -> i64 {
+    let pid = unsafe { syscall(SYS_fork) }
+    if pid != 0 { return pid }
+    let afd = unsafe { accept_within(sfd, 10000) }
+    unsafe { if afd < 0 { syscall(SYS_exit, 2) } }
+    let mut crec: u8[2100]
+    unsafe { tls_read_record(fd_from_int(afd), crec, 2048) }
+    let mut srand: u8[256]
+    unsafe { tls_random(srand, 32) }
+    let mut hrr: u8[768]
+    let hrrlen = unsafe { tlssrv_build_sh_hrr(srand, group, hrr) }
     unsafe {
-        let pid = syscall(SYS_fork)
-        if pid != 0 { return pid }
-        let afd = accept_within(sfd, 10000)
-        if afd < 0 { syscall(SYS_exit, 2) }
-        let mut crec: u8[2100]
-        tls_read_record(fd_from_int(afd), crec, 2048)
-        let mut srand: u8[256]
-        tls_random(srand, 32)
-        let mut hrr: u8[768]
-        let hrrlen = tlssrv_build_sh_hrr(srand, group, hrr)
         tls_send_plain_handshake(fd_from_int(afd), hrr, hrrlen, sk_sealed)
         if hangup == 1 { close_fd(afd); syscall(SYS_exit, 0) }
-        let mut crec2: u8[2100]
-        let crl2 = tls_read_record(fd_from_int(afd), crec2, 2048)
-        if crl2 <= 0 { close_fd(afd); syscall(SYS_exit, 0) }
-        let mut cpub256: u8[520]
-        if tls_ch_key_share(crec2, crl2, 0x0017, cpub256, 65) != 65 { close_fd(afd); syscall(SYS_exit, 0) }
     }
+    let mut crec2: u8[2100]
+    let crl2 = unsafe { tls_read_record(fd_from_int(afd), crec2, 2048) }
+    unsafe { if crl2 <= 0 { close_fd(afd); syscall(SYS_exit, 0) } }
+    let mut cpub256: u8[520]
+    unsafe { if tls_ch_key_share(crec2, crl2, 0x0017, cpub256, 65) != 65 { close_fd(afd); syscall(SYS_exit, 0) } }
     let mut spriv256: u8[256]
     tls_random(spriv256, 32)
     let mut spub256: u8[520]
@@ -887,7 +881,7 @@ test "a handshake answered with TLS 1.2 dispatches to the 1.2 client and works" 
     sockaddr_in_build(sa, 0x7f000001, 55526)
     bind_sock(sfd, sa, 16)
     listen_sock(sfd, 4)
-    unsafe { let pid = syscall(SYS_fork) }
+    let pid = unsafe { syscall(SYS_fork) }
     if pid == 0 {
         let afd = accept_sock(sfd, 0, 0)
         unsafe {
@@ -970,7 +964,7 @@ fn kx_connect(port: i64, group: i64, cgroup: i64, certlen: i64, both: i64[2]) ->
     bind_sock(sfd, sa, 16)
     listen_sock(sfd, 4)
     tlssrv_group = group
-    unsafe { let pid = syscall(SYS_fork) }
+    let pid = unsafe { syscall(SYS_fork) }
     if pid == 0 {
         let afd = accept_sock(sfd, 0, 0)
         unsafe {

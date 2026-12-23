@@ -16,20 +16,16 @@
 unsafe
 
 fn get_be16(buf: i64, off: i64) -> i64 {
-    unsafe {
-        let hi = *((buf+off) as *u8) & 0xFF
-        let lo = *((buf+off+1) as *u8) & 0xFF
-    }
+    let hi = unsafe { *((buf+off) as *u8) & 0xFF }
+    let lo = unsafe { *((buf+off+1) as *u8) & 0xFF }
     hi << 8 | lo
 }
 
 fn get_be32(buf: i64, off: i64) -> i64 {
-    unsafe {
-        let b0 = *((buf+off) as *u8) & 0xFF
-        let b1 = *((buf+off+1) as *u8) & 0xFF
-        let b2 = *((buf+off+2) as *u8) & 0xFF
-        let b3 = *((buf+off+3) as *u8) & 0xFF
-    }
+    let b0 = unsafe { *((buf+off) as *u8) & 0xFF }
+    let b1 = unsafe { *((buf+off+1) as *u8) & 0xFF }
+    let b2 = unsafe { *((buf+off+2) as *u8) & 0xFF }
+    let b3 = unsafe { *((buf+off+3) as *u8) & 0xFF }
     b0 << 24 | b1 << 16 | b2 << 8 | b3
 }
 
@@ -62,7 +58,7 @@ fn parse_tcp(buf: i64) -> i64 {
     let _ack = get_be32(buf, 8)
 
     // data offset: high nibble of byte 10 (RFC offset 10), times 4 = header length
-    unsafe { let byte10 = *((buf+10) as *u8) }
+    let byte10 = unsafe { *((buf+10) as *u8) }
     let data_offset = byte10 >> 4 & 0xF
     let _header_len = data_offset * 4
 

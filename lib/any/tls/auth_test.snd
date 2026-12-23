@@ -143,22 +143,22 @@ fn at_full_auth(announce: i64, aead: i64) -> i64 {
     assert(sfd >= 0)
     let port = sfd_port[0]
 
-    unsafe { let pid = syscall(SYS_fork) }
+    let pid = unsafe { syscall(SYS_fork) }
     if pid == 0 {
         // CHILD: the minimal server.
         let afd = accept_within(sfd, 10000)
+        unsafe { if afd < 0 { syscall(SYS_exit, 2) } }
+        let mut crec: u8[16384]
+        let crl = unsafe { tls_read_record(fd_from_int(afd), crec, 2048) }
         unsafe {
-            if afd < 0 { syscall(SYS_exit, 2) }
-            let mut crec: u8[16384]
-            let crl = tls_read_record(fd_from_int(afd), crec, 2048)
             if crl <= 0 { syscall(SYS_exit, 3) }
             if crl <= 5 || crl > 8192 { syscall(SYS_exit, 3) }
-            let cwhole: u8[] = crec
-            let cmsg: u8[] = cwhole[5:crl]
-            let cmsglen = crl - 5
-            let mut cpub: u8[256]  // the client's x25519 key share
-            if tls_ch_key_share(crec, crl, 0x001d, cpub, 32) != 32 { syscall(SYS_exit, 4) }
         }
+        let cwhole: u8[] = crec
+        let cmsg: u8[] = unsafe { cwhole[5:crl] }
+        let cmsglen = unsafe { crl - 5 }
+        let mut cpub: u8[256] // the client's x25519 key share
+        unsafe { if tls_ch_key_share(crec, crl, 0x001d, cpub, 32) != 32 { syscall(SYS_exit, 4) } }
         let mut spriv: u8[256]
         tls_random(spriv, 32)
         let mut base9: u8[256]
@@ -299,7 +299,7 @@ test "tls auth: a server that hangs up before ServerHello is not authenticated" 
     let sfd = listen_loopback(0, 4, sfd_port)
     assert(sfd >= 0)
     let port = sfd_port[0]
-    unsafe { let pid = syscall(SYS_fork) }
+    let pid = unsafe { syscall(SYS_fork) }
     if pid == 0 {
         let a = accept_within(sfd, 10000)
         close_fd(a)
@@ -317,7 +317,7 @@ test "tls auth: a non-handshake first record is not authenticated" {
     let sfd = listen_loopback(0, 4, sfd_port)
     assert(sfd >= 0)
     let port = sfd_port[0]
-    unsafe { let pid = syscall(SYS_fork) }
+    let pid = unsafe { syscall(SYS_fork) }
     if pid == 0 {
         let a = accept_within(sfd, 10000)
         let mut cr: u8[16384]
@@ -354,7 +354,7 @@ test "tls auth: a valid ServerHello then a hang-up is not authenticated" {
     let sfd = listen_loopback(0, 4, sfd_port)
     assert(sfd >= 0)
     let port = sfd_port[0]
-    unsafe { let pid = syscall(SYS_fork) }
+    let pid = unsafe { syscall(SYS_fork) }
     if pid == 0 {
         let a = accept_within(sfd, 10000)
         let mut cr: u8[16384]
@@ -387,7 +387,7 @@ test "tls auth: a corrupt flight record is not authenticated" {
     let sfd = listen_loopback(0, 4, sfd_port)
     assert(sfd >= 0)
     let port = sfd_port[0]
-    unsafe { let pid = syscall(SYS_fork) }
+    let pid = unsafe { syscall(SYS_fork) }
     if pid == 0 {
         let a = accept_within(sfd, 10000)
         let mut cr: u8[16384]
@@ -547,20 +547,20 @@ test "tls auth: a record that is neither ChangeCipherSpec nor application_data i
 // Serves one connection through the real key schedule and sends a sealed flight built by the
 // caller: `body`/`bodylen` are the handshake messages to put inside it.
 fn at_serve_flight(sfd: i64, body: u8[], bodylen: i64) -> i64 {
+    let pid = unsafe { syscall(SYS_fork) }
+    if pid != 0 { return pid }
+    let afd = unsafe { accept_sock(sfd, 0, 0) }
+    let mut crec: u8[16384]
+    let crl = unsafe { tls_read_record(fd_from_int(afd), crec, 2048) }
     unsafe {
-        let pid = syscall(SYS_fork)
-        if pid != 0 { return pid }
-        let afd = accept_sock(sfd, 0, 0)
-        let mut crec: u8[16384]
-        let crl = tls_read_record(fd_from_int(afd), crec, 2048)
         if crl <= 0 { syscall(SYS_exit, 3) }
         if crl <= 5 || crl > 8192 { syscall(SYS_exit, 3) }
-        let cwhole: u8[] = crec
-        let cmsg: u8[] = cwhole[5:crl]
-        let cmsglen = crl - 5
-        let mut cpub: u8[256]  // the client's x25519 key share
-        if tls_ch_key_share(crec, crl, 0x001d, cpub, 32) != 32 { syscall(SYS_exit, 4) }
     }
+    let cwhole: u8[] = crec
+    let cmsg: u8[] = unsafe { cwhole[5:crl] }
+    let cmsglen = unsafe { crl - 5 }
+    let mut cpub: u8[256] // the client's x25519 key share
+    unsafe { if tls_ch_key_share(crec, crl, 0x001d, cpub, 32) != 32 { syscall(SYS_exit, 4) } }
     let mut spriv: u8[256]
     tls_random(spriv, 32)
     let mut base9: u8[256]

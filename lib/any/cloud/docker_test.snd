@@ -20,10 +20,8 @@ include "x86_64/linux/testing.snd"
 fn fake_spawn(path: string, count: i64) -> i64 {
     let lsn = fake_listen(path)
     if lsn < 0 { return 0 - 1 }
-    unsafe {
-        let pid = syscall(SYS_fork)
-        if pid == 0 { syscall(SYS_exit, fake_serve(lsn, count)) }
-    }
+    let pid = unsafe { syscall(SYS_fork) }
+    unsafe { if pid == 0 { syscall(SYS_exit, fake_serve(lsn, count)) } }
     pid
 }
 

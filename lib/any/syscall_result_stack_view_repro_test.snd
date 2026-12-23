@@ -18,7 +18,7 @@ include "x86_64/linux/testing.snd"
 test "the result of a syscall given a stack view's address may be returned" {
     let sr_uname_status = fn() -> i64 {
         let u: u8[390]
-        unsafe { let r = syscall(SYS_uname, u) }
+        let r = unsafe { syscall(SYS_uname, u) }
         if r < 0 { return r }
         r
     }

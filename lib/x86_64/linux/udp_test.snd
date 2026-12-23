@@ -75,11 +75,10 @@ test "udp sendmsg/recvmsg round-trip over loopback" {
     unsafe {
         *(alen as *u32) = 16
         assert(syscall(SYS_getsockname, rfd, ra, alen) >= 0)
-        let port = sockaddr_in_port(ra)
-        assert_eq(set_rcvtimeo(rfd, 5), 0)
-
-        let pid = syscall(SYS_fork)
     }
+    let port = unsafe { sockaddr_in_port(ra) }
+    unsafe { assert_eq(set_rcvtimeo(rfd, 5), 0) }
+    let pid = unsafe { syscall(SYS_fork) }
     if pid == 0 {
         let __f0_67: string = "SOND"
         // CHILD: send one 4-byte datagram (__f0_67.utf8) via sendmsg.

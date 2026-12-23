@@ -115,11 +115,11 @@ test "splice_pump moves the bytes through a pipe unchanged" {
         assert(syscall(SYS_pipe, p1) >= 0)
         assert(syscall(SYS_pipe, p2) >= 0)
         assert(syscall(SYS_pipe, p3) >= 0)
-        let p1r = *(p1 as *u32)
-        let p1w = *((p1 + 4) as *u32)
-        let p3r = *(p3 as *u32)
-        let p3w = *((p3 + 4) as *u32)
     }
+    let p1r = unsafe { *(p1 as *u32) }
+    let p1w = unsafe { *((p1 + 4) as *u32) }
+    let p3r = unsafe { *(p3 as *u32) }
+    let p3w = unsafe { *((p3 + 4) as *u32) }
 
     write_buf(p1w, text_view(CONTENT), 11)
     close_fd(p1w) // EOF at the source
@@ -142,17 +142,17 @@ test "a stalled output gives up instead of hanging forever" {
         assert(syscall(SYS_pipe, s1) >= 0)
         assert(syscall(SYS_pipe, s2) >= 0)
         assert(syscall(SYS_pipe, s3) >= 0)
-        let s1r = *(s1 as *u32)
-        let s1w = *((s1 + 4) as *u32)
-        let s3w = *((s3 + 4) as *u32)
-        // A pipe's capacity is NOT a constant. Once the user is over `fs.pipe-user-pages-soft`
-        // the kernel hands out smaller pipes (measured here, the twelfth live pipe of this
-        // user already came back at 8 KiB), and writing a fixed 64 KiB into one of those blocks
-        // forever. That is how the test that exists to prove nothing hangs became the hang, in
-        // the full tree run and never on its own. So: ask for a size, and fill exactly what the
-        // kernel says it gave.
-        let cap = syscall(SYS_fcntl, s3w, F_SETPIPE_SZ, 4096)
     }
+    let s1r = unsafe { *(s1 as *u32) }
+    let s1w = unsafe { *((s1 + 4) as *u32) }
+    let s3w = unsafe { *((s3 + 4) as *u32) }
+    // A pipe's capacity is NOT a constant. Once the user is over `fs.pipe-user-pages-soft`
+    // the kernel hands out smaller pipes (measured here, the twelfth live pipe of this
+    // user already came back at 8 KiB), and writing a fixed 64 KiB into one of those blocks
+    // forever. That is how the test that exists to prove nothing hangs became the hang, in
+    // the full tree run and never on its own. So: ask for a size, and fill exactly what the
+    // kernel says it gave.
+    let cap = unsafe { syscall(SYS_fcntl, s3w, F_SETPIPE_SZ, 4096) }
     assert(cap > 0)
     assert(cap <= 65536)
     write_buf(s3w, big, cap) // the pipe's whole capacity, and nobody is reading
@@ -196,7 +196,7 @@ test "read_file_slice reads into a slice and refuses a file that does not fit it
     assert_eq(write_fixture(text_view(SMALL_PATH), text_view(CONTENT), 11), 11)
     let mut i = 0
     for i < 63 {
-        unsafe { let c = *((SMALL_PATH.utf8 + i) as *u8) }
+        let c = unsafe { *((SMALL_PATH.utf8 + i) as *u8) }
         if c == 0 { break }
         slice_path[i] = c
         i = i + 1

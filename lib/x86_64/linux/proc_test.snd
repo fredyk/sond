@@ -76,7 +76,9 @@ test "a fork that cannot happen is -1, not a child that never ran" {
         assert_eq(syscall(SYS_prlimit64, 0, RLIMIT_NPROC, lim, 0), 0)
         argv[0] = TRUE_PATH.utf8
         argv[1] = 0
-        let r = run(TRUE_PATH.utf8, argv)
+    }
+    let r = unsafe { run(TRUE_PATH.utf8, argv) }
+    unsafe {
         // Restored before the assert: a failure here must not leave the rest of this child unable to
         // fork, which would look like a hang instead of a failed assertion.
         syscall(SYS_prlimit64, 0, RLIMIT_NPROC, old, 0)
@@ -97,7 +99,9 @@ test "a program that ignores SIGCHLD gets -1 instead of a made-up exit code" {
         assert_eq(syscall(SYS_rt_sigaction, SIGCHLD, act, 0, 8), 0)
         argv[0] = TRUE_PATH.utf8
         argv[1] = 0
-        let r = run(TRUE_PATH.utf8, argv)
+    }
+    let r = unsafe { run(TRUE_PATH.utf8, argv) }
+    unsafe {
         act[0] = SIG_DFL
         syscall(SYS_rt_sigaction, SIGCHLD, act, 0, 8)
     }

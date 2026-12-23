@@ -65,11 +65,9 @@ fn unix_path_len(path: string) -> i64 {
 // The socket and connect of an address already in `addr` (`addrlen` bytes), for family `family`.
 // Returns the connected descriptor, or -errno. Nothing else leaves this call.
 fn unix_socket_connect(addr: u8[], addrlen: i64, family: i64) -> i64 {
-    unsafe {
-        let s = syscall(SYS_socket, family, UDS_SOCK_STREAM, 0)
-        if s < 0 { return s }
-        let r = syscall(SYS_connect, s, addr, addrlen)
-    }
+    let s = unsafe { syscall(SYS_socket, family, UDS_SOCK_STREAM, 0) }
+    if s < 0 { return s }
+    let r = unsafe { syscall(SYS_connect, s, addr, addrlen) }
     if r < 0 {
         unsafe { syscall(SYS_close, s) }
         return r
@@ -125,7 +123,7 @@ pub fn unix_send_all(f: fd, buf: u8[], n: i64) -> i64 {
     let mut done = 0
     for done < n {
         let rest = buf[done:n]
-        unsafe { let w = syscall(SYS_sendto, int_from_fd(f), rest, n - done, UDS_MSG_NOSIGNAL, 0, 0) }
+        let w = unsafe { syscall(SYS_sendto, int_from_fd(f), rest, n - done, UDS_MSG_NOSIGNAL, 0, 0) }
         if w == 0 - UDS_EINTR { continue }
         if w < 0 { return w }
         done = done + w
@@ -136,7 +134,7 @@ pub fn unix_send_all(f: fd, buf: u8[], n: i64) -> i64 {
 // Reads up to `n` bytes into `buf`. Returns the count, 0 at the end of the stream, or -errno.
 pub fn unix_recv(f: fd, buf: u8[], n: i64) -> i64 {
     if n < 0 || n > buf.len { return 0 - 22 }
-    unsafe { let mut r = syscall(SYS_read, int_from_fd(f), buf, n) }
+    let mut r = unsafe { syscall(SYS_read, int_from_fd(f), buf, n) }
     for r == 0 - UDS_EINTR {
         unsafe { r = syscall(SYS_read, int_from_fd(f), buf, n) }
     }

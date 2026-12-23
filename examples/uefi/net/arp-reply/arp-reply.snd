@@ -79,22 +79,18 @@ fn efi_main() -> i64 {
         *((buf1 + 39) as *u8) = 0xA8
         *((buf1 + 40) as *u8) = 0x01
     }
-    unsafe {
-        *((buf1 + 41) as *u8) = 0x01
-
-        // === Read oper from buf1 ===
-        let oper_hi = *((buf1 + 20) as *u8)
-        let oper_lo = *((buf1 + 21) as *u8)
-        let oper = oper_hi << 8 | oper_lo
-
-        // === is_arp_request_for(buf, our_ip) ===
-        // Check oper == 1 and target IP == our IP
-        let our_ip = 0xC0A80101
-        let tip1 = *((buf1 + 38) as *u8)
-        let tip2 = *((buf1 + 39) as *u8)
-        let tip3 = *((buf1 + 40) as *u8)
-        let tip4 = *((buf1 + 41) as *u8)
-    }
+    unsafe { *((buf1 + 41) as *u8) = 0x01 }
+    // === Read oper from buf1 ===
+    let oper_hi = unsafe { *((buf1 + 20) as *u8) }
+    let oper_lo = unsafe { *((buf1 + 21) as *u8) }
+    let oper = unsafe { oper_hi << 8 | oper_lo }
+    // === is_arp_request_for(buf, our_ip) ===
+    // Check oper == 1 and target IP == our IP
+    let our_ip = 0xC0A80101
+    let tip1 = unsafe { *((buf1 + 38) as *u8) }
+    let tip2 = unsafe { *((buf1 + 39) as *u8) }
+    let tip3 = unsafe { *((buf1 + 40) as *u8) }
+    let tip4 = unsafe { *((buf1 + 41) as *u8) }
     let tip = tip1 << 24 | tip2 << 16 | tip3 << 8 | tip4
     let ip_match = tip == our_ip
     let is_req = oper == 1
@@ -212,11 +208,10 @@ fn efi_main() -> i64 {
     unsafe {
         *((buf2 + 40) as *u8) = 0x01
         *((buf2 + 41) as *u8) = 0x01
-
-        // === serial_int the reply oper ===
-        let reply_op_hi = *((buf2 + 20) as *u8)
-        let reply_op_lo = *((buf2 + 21) as *u8)
     }
+    // === serial_int the reply oper ===
+    let reply_op_hi = unsafe { *((buf2 + 20) as *u8) }
+    let reply_op_lo = unsafe { *((buf2 + 21) as *u8) }
     let reply_oper = reply_op_hi << 8 | reply_op_lo
 
     serial_print(" reply_oper=")

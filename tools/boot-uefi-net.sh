@@ -3,12 +3,12 @@
 # Copyright 2026 Jhon Magdalena Vila and the Sond contributors
 #
 # Boot a Sond UEFI binary in QEMU with a REAL virtio-net NIC: the fast (dev)
-# counterpart to boot-vbox.sh for the networking milestones (M1/M2 on the road
-# to SSH). Same NIC type (virtio) as VirtualBox so the driver is identical.
+# counterpart to boot-vbox.sh for the networking examples on the road to SSH.
+# Same NIC type (virtio) as VirtualBox so the driver is identical.
 #
 # - NAT/user networking with host 2222 -> guest 22 forwarded (the OS's SSH port).
 # - Every frame on the NIC is dumped to a pcap so you can PROVE the OS put a
-#   packet on the wire (M1) without any guest cooperation.
+#   packet on the wire without any guest cooperation.
 #
 # Usage: boot-uefi-net.sh <BOOTX64.EFI> [seconds] [pcap-out]
 set -euo pipefail

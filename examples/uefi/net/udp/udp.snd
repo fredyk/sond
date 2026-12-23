@@ -21,15 +21,14 @@ fn efi_main() -> i64 {
         // checksum = 0
         *((buf + 6) as *u8) = 0 >> 8
         *((buf + 7) as *u8) = 0 & 0xFF
-
-        // Parse back: be16 read
-        let mut src: i64
-        src = *((buf + 0) as *u8) << 8 | *((buf + 1) as *u8)
-        let mut dst: i64
-        dst = *((buf + 2) as *u8) << 8 | *((buf + 3) as *u8)
-        let mut len: i64
-        len = *((buf + 4) as *u8) << 8 | *((buf + 5) as *u8)
     }
+    // Parse back: be16 read
+    let mut src: i64
+    unsafe { src = *((buf + 0) as *u8) << 8 | *((buf + 1) as *u8) }
+    let mut dst: i64
+    unsafe { dst = *((buf + 2) as *u8) << 8 | *((buf + 3) as *u8) }
+    let mut len: i64
+    unsafe { len = *((buf + 4) as *u8) << 8 | *((buf + 5) as *u8) }
 
     serial_int(src)
     serial_print(" ")

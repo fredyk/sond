@@ -116,7 +116,7 @@ fn new_id() -> i64 {
 // subsidy plus all fees, minus a random amount it leaves unclaimed (burned). Asserts it connects.
 fn honest_block(l: *Ledger, height: i64, max_tx: i64, u: *Undo) -> *Block {
     let b = block_new(height)
-    unsafe { let spends = vec_new<*Tx>() }
+    let spends = unsafe { vec_new<*Tx>() }
     let mut fees = 0
     let shadow = ledger_clone(l)
     let n_tx = rng_below(max_tx + 1)
@@ -226,11 +226,9 @@ test "property: random reorgs of random depth always give back the exact earlier
     rng_seed(7)
     let l = ledger_new()
     ledger_set_halving_interval(l, 150)
-    unsafe {
-        let blocks = vec_new<*Block>()
-        let undos = vec_new<*Undo>()
-        let snaps = vec_new<*Ledger>()
-    }
+    let blocks = unsafe { vec_new<*Block>() }
+    let undos = unsafe { vec_new<*Undo>() }
+    let snaps = unsafe { vec_new<*Ledger>() }
     let mut h = 1
     for round in 0..40 {
         // Grow by 1 to 6 blocks, keeping the set before each one.

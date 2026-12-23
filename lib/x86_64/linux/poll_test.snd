@@ -108,10 +108,10 @@ test "a descriptor that is not open is not read as 'nothing yet'" {
     // 0 the deadline returns, so `while poll_readable(fd, t) == 0 { }` spins forever on a
     // descriptor that will never be anything: the answer never changes and nothing ever fails.
     let p: i64[1]
+    unsafe { assert(syscall(SYS_pipe, p) >= 0) }
+    let rd = unsafe { fd_from_int(*(p as *u32)) }
+    let wr = unsafe { fd_from_int(*((p + 4) as *u32)) }
     unsafe {
-        assert(syscall(SYS_pipe, p) >= 0)
-        let rd = fd_from_int(*(p as *u32))
-        let wr = fd_from_int(*((p + 4) as *u32))
         syscall(SYS_close, int_from_fd(rd))
         syscall(SYS_close, int_from_fd(wr))
     }

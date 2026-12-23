@@ -59,18 +59,16 @@ pub fn engine_sockaddr_fill(sa: u8[110], path: Bytes) {
 // lib/any/syscall_result_stack_view_repro_test.snd for why the syscalls are not made where the
 // sockaddr lives.
 fn engine_bind_listen(addr: u8[], addrlen: i64) -> i64 {
-    unsafe {
-        let lsn = syscall(SYS_socket, UDS_AF_UNIX, UDS_SOCK_STREAM, 0)
-        if lsn < 0 { return lsn }
-        let old = syscall(ENGINE_SYS_umask, 127)
-        let b = syscall(SYS_bind, lsn, addr, addrlen)
-        syscall(ENGINE_SYS_umask, old)
-    }
+    let lsn = unsafe { syscall(SYS_socket, UDS_AF_UNIX, UDS_SOCK_STREAM, 0) }
+    if lsn < 0 { return lsn }
+    let old = unsafe { syscall(ENGINE_SYS_umask, 127) }
+    let b = unsafe { syscall(SYS_bind, lsn, addr, addrlen) }
+    unsafe { syscall(ENGINE_SYS_umask, old) }
     if b < 0 {
         unsafe { syscall(SYS_close, lsn) }
         return b
     }
-    unsafe { let l = syscall(SYS_listen, lsn, ENGINE_BACKLOG) }
+    let l = unsafe { syscall(SYS_listen, lsn, ENGINE_BACKLOG) }
     if l < 0 {
         unsafe { syscall(SYS_close, lsn) }
         return l
@@ -130,7 +128,7 @@ fn engine_read_request(f: fd) -> *Bytes {
 // Accepts one connection on `lsn`, answers its request and closes it. Returns 0, or the accept
 // error (-errno).
 pub fn engine_serve_one(e: Engine, lsn: i64) -> i64 {
-    unsafe { let afd = syscall(SYS_accept, lsn, 0, 0) }
+    let afd = unsafe { syscall(SYS_accept, lsn, 0, 0) }
     if afd < 0 { return afd }
     engine_set_recv_timeout(afd)
     let f = fd_from_int(afd)

@@ -8,8 +8,8 @@
 //! of them. The declaration covers the functions written in that file and nothing else: a normal
 //! file that includes an unsafe one stays normal, and an unsafe file does not lend its permission
 //! to the files it includes. Inside an unsafe file the raw operations sit in `unsafe { .. }` blocks
-//! of at most 20 lines (RFC-0025 section 6); `unsafe fn` is not Sond. Every case goes through
-//! the real `sondc` binary.
+//! of at most 20 lines (RFC-0025 section 6), each a scope of its own; `unsafe fn` is not Sond.
+//! Every case goes through the real `sondc` binary.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -140,7 +140,7 @@ fn the_refusal_points_at_the_line_that_breaks_the_rule() {
 fn a_file_declared_unsafe_may_use_all_of_them() {
     accepted_alone(
         "declared",
-        "// Raw access to the machine, on purpose.\n\nunsafe\n\nfn f(s: string) -> i64 {\n    unsafe {\n        *(s.utf8 as *u8) = 7\n        *((s.utf8 + 1) as *u8)\n    }\n}\nfn main() -> i64 {\n    unsafe {\n        let q: u8[] = ptr_from_int(4096, 8)\n        asm(\"nop\")\n        let pid = syscall(39)\n    }\n    pid\n}\n",
+        "// Raw access to the machine, on purpose.\n\nunsafe\n\nfn f(s: string) -> i64 {\n    unsafe {\n        *(s.utf8 as *u8) = 7\n        *((s.utf8 + 1) as *u8)\n    }\n}\nfn main() -> i64 {\n    unsafe {\n        let q: u8[] = ptr_from_int(4096, 8)\n        asm(\"nop\")\n    }\n    let pid = unsafe { syscall(39) }\n    pid\n}\n",
     );
 }
 
@@ -322,18 +322,109 @@ fn every_kind_of_raw_operation_needs_the_block() {
 }
 
 #[test]
-fn a_block_does_not_open_a_scope_and_its_tail_is_the_value_of_the_function() {
-    let dir = case_dir("block-value");
-    let entry = write(
-        &dir,
-        "prog.snd",
-        "unsafe\nfn pid() -> i64 {\n    unsafe { syscall(39) }\n}\nfn main() -> i64 {\n    unsafe {\n        let p = syscall(39)\n    }\n    if p == pid() { return 7 }\n    1\n}\n",
-    );
-    let bin = dir.join("prog.bin");
-    let out = Command::new(env!("CARGO_BIN_EXE_sondc")).arg(&entry).arg("-o").arg(&bin).output().unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    let st = Command::new(&bin).status().unwrap();
-    assert_eq!(st.code(), Some(7), "the name bound in the block is seen after it, and the tail is returned");
+fn a_statement_block_is_a_scope_and_its_tail_is_the_value_of_the_function() {
+    // The value reaches the code after the block through a variable declared before it; the
+    // block that ends a function, with names of its own or without, is still its value.
+    let src = "unsafe\n\
+fn pid() -> i64 {\n    unsafe { syscall(39) }\n}\n\
+fn pid_plus(k: i64) -> i64 {\n    unsafe {\n        let p = syscall(39)\n        p + k\n    }\n}\n\
+fn main() -> i64 {\n\
+    let mut p = 0\n\
+    unsafe {\n\
+        let t = syscall(39)\n\
+        p = t\n\
+    }\n\
+    if p == pid() && pid_plus(3) - 3 == p { return 7 }\n\
+    1\n\
+}\n";
+    assert_eq!(exit_code("block-value", src), 7, "the assignment outlives the block, and the tail is returned");
+}
+
+#[test]
+fn a_name_bound_in_a_statement_block_is_not_seen_after_it() {
+    for (case, src) in [
+        (
+            "stmt-scope",
+            "unsafe\nfn main() -> i64 {\n    unsafe {\n        let inner = syscall(39)\n    }\n    inner\n}\n",
+        ),
+        (
+            "stmt-scope-one-line",
+            "unsafe\nfn main() -> i64 {\n    unsafe { let inner = syscall(39) }\n    inner - 1\n}\n",
+        ),
+        (
+            "stmt-scope-in-loop",
+            "unsafe\nfn main() -> i64 {\n    let mut n = 0\n    for n < 3 {\n        unsafe { let inner = syscall(39) * 0 + 1 }\n        n = n + inner\n    }\n    n\n}\n",
+        ),
+        (
+            "stmt-scope-in-branch",
+            "unsafe\nfn main() -> i64 {\n    let c = 1\n    if c == 1 {\n        unsafe {\n            let inner = syscall(39)\n            asm(\"nop\")\n        }\n        return inner\n    }\n    0\n}\n",
+        ),
+    ] {
+        let said = refused_alone(case, src);
+        assert!(said.contains("inner"), "`{case}`: a name bound inside a statement block is not seen after it:\n{said}");
+    }
+}
+
+#[test]
+fn a_name_bound_in_a_statement_block_does_not_touch_the_same_name_outside() {
+    let src = "unsafe\n\
+fn main() -> i64 {\n\
+    let a = 5\n\
+    let mut seen = 0\n\
+    unsafe {\n\
+        let a = syscall(39) * 0 + 1\n\
+        seen = a\n\
+    }\n\
+    a + seen\n\
+}\n";
+    assert_eq!(exit_code("stmt-shadow", src), 6, "the outer `a` keeps 5, the block saw its own 1");
+}
+
+#[test]
+fn a_statement_block_runs_once_in_order_and_its_effects_persist() {
+    // Assignments to outer variables, an early return and a `break`
+    // written in a block all act on the code around it, as they did before the block was a scope.
+    let src = "unsafe\n\
+fn first_over(limit: i64) -> i64 {\n\
+    let mut i = 0\n\
+    for i < 100 {\n\
+        unsafe {\n\
+            let v = syscall(39) * 0 + i\n\
+            if v > limit { return v }\n\
+        }\n\
+        i = i + 1\n\
+    }\n\
+    0\n\
+}\n\
+fn main() -> i64 {\n\
+    let mut n = 1\n\
+    let mut k = 0\n\
+    for k < 10 {\n\
+        unsafe {\n\
+            let step = syscall(39) * 0 + 1\n\
+            n = n * 2 + step - 1\n\
+            if n >= 8 { break }\n\
+        }\n\
+        k = k + 1\n\
+    }\n\
+    if n == 8 && k == 2 && first_over(4) == 5 { return 7 }\n\
+    1\n\
+}\n";
+    assert_eq!(exit_code("stmt-effects", src), 7, "the block's effects reach the code after it");
+}
+
+#[test]
+fn a_typed_name_takes_its_value_from_a_block_of_one_expression() {
+    // The way a name outlives a block: bind it to the block's value. A block of one expression
+    // binds nothing, so a slice takes it as it would take the expression itself.
+    let src = "unsafe\n\
+fn main() -> i64 {\n\
+    let s: string = \"AB\"\n\
+    let v: u8[] = unsafe { ptr_from_int(s.utf8, 2) }\n\
+    if v.len == 2 && v[0] == 65 && v[1] == 66 { return 7 }\n\
+    1\n\
+}\n";
+    assert_eq!(exit_code("value-typed", src), 7, "a slice bound to a block's value");
 }
 
 #[test]
@@ -376,7 +467,7 @@ fn unsafe_fn_is_refused_and_points_at_the_block_form() {
 fn a_lambda_written_in_a_block_may_use_raw_operations_there() {
     accepted_alone(
         "lambda-in-block",
-        "unsafe\nfn main() -> i64 {\n    unsafe {\n        let f = fn() -> i64 { syscall(39) }\n        let p = f()\n    }\n    p - p\n}\n",
+        "unsafe\nfn main() -> i64 {\n    let mut p = 1\n    unsafe {\n        let f = fn() -> i64 { syscall(39) }\n        p = f()\n    }\n    p - p\n}\n",
     );
 }
 
@@ -431,7 +522,8 @@ fn main() -> i64 {\n\
     let d = unsafe {\n\
         let x = *((s.utf8 + 1) as *u8)\n\
         let y = unsafe { *(s.utf8 as *u8) }\n\
-        unsafe { let z = *(s.utf8 as *u8) }\n\
+        let mut z = 0\n\
+        unsafe { z = *(s.utf8 as *u8) }\n\
         x - y + z - z\n\
     }\n\
     let e = if a == 65 { unsafe { *((s.utf8 + 1) as *u8) } } else { unsafe { *(s.utf8 as *u8) } }\n\

@@ -23,7 +23,7 @@ fn get_u32(p: i64) -> i64 {
 fn print_hex(p: i64, n: i64) {
     let mut i: i64 = 0
     for i < n {
-        unsafe { let byte = *((p + i) as *u8) }
+        let byte = unsafe { *((p + i) as *u8) }
         let hi = (byte >>> 4) & 0x0F
         let lo = byte & 0x0F
         print_char_hex(hi)
@@ -75,7 +75,7 @@ fn mpint_enc(p: i64, v: i64) -> i64 {
     }
 
     // Check if MSB of first data byte is set; if so, prepend 0x00
-    unsafe { let first_byte = *((p + 4) as *u8) }
+    let first_byte = unsafe { *((p + 4) as *u8) }
     if first_byte & 0x80 != 0 {
         // Shift all data right by 1 byte
         let mut j: i64 = len - 1

@@ -23,10 +23,8 @@ let FRAMES = 8
 
 // The lowest descriptor number free right now. A call that leaves a descriptor open moves it.
 fn lowest_free_fd() -> i64 {
-    unsafe {
-        let fd = syscall(SYS_socket, 1, 2, 0)          // AF_UNIX, SOCK_DGRAM
-        syscall(SYS_close, fd)
-    }
+    let fd = unsafe { syscall(SYS_socket, 1, 2, 0) } // AF_UNIX, SOCK_DGRAM
+    unsafe { syscall(SYS_close, fd) }
     fd
 }
 
@@ -81,7 +79,7 @@ fn put_word(at: i64, v: i64) {
 // An AF_XDP socket with the first `rings` of its rings sized, in the order xsk_map_rings maps
 // them (transmit, completion, receive, fill), 8 entries each. -EPERM without CAP_NET_RAW.
 fn xdp_socket_with(rings: i64) -> i64 {
-    unsafe { let fd = syscall(SYS_socket, XSK_AF, 3, 0) }
+    let fd = unsafe { syscall(SYS_socket, XSK_AF, 3, 0) }
     if fd < 0 { return fd }
     if rings > 0 { assert_eq(xsk_ring_size(fd, XSK_OPT_TX_RING, 8), 0) }
     if rings > 1 { assert_eq(xsk_ring_size(fd, XSK_OPT_COMPLETION_RING, 8), 0) }
@@ -93,7 +91,7 @@ fn xdp_socket_with(rings: i64) -> i64 {
 // A private anonymous mapping of `len` bytes, as the kernel hands out the rings.
 fn anon_map(len: i64) -> i64 {
     // PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS
-    unsafe { let a = syscall(SYS_mmap, 0, len, 3, 0x22, -1, 0) }
+    let a = unsafe { syscall(SYS_mmap, 0, len, 3, 0x22, -1, 0) }
     assert(!xsk_failed(a))
     a
 }
@@ -219,7 +217,7 @@ test "an mmap result is a failure only in the last page of the address space" {
 test "close releases the descriptor, the rings and the memory, and leaves the socket closed" {
     let x: Xsk
     let fd = lowest_free_fd()
-    unsafe { let s = syscall(SYS_socket, 1, 2, 0) }
+    let s = unsafe { syscall(SYS_socket, 1, 2, 0) }
     assert_eq(s, fd)
     let mem = anon_map(4 * XSK_FRAME)
     x.fd = s
@@ -258,7 +256,7 @@ test "close releases the descriptor, the rings and the memory, and leaves the so
 test "abort closes everything and hands back the error it was given" {
     let x: Xsk
     let fd = lowest_free_fd()
-    unsafe { let s = syscall(SYS_socket, 1, 2, 0) }
+    let s = unsafe { syscall(SYS_socket, 1, 2, 0) }
     assert_eq(s, fd)
     x.fd = s
     x.frames = 4
@@ -378,10 +376,8 @@ test "kick reports a bad descriptor and treats a busy socket as success" {
     // set to the smallest the kernel allows, so it fills within a few sends.
     let sv: i64[1]
     unsafe { assert_eq(syscall(SYS_socketpair, 1, 2, 0, sv), 0) }
-    unsafe {
-        let a = *(sv as *i32)
-        let b = *((sv + 4) as *i32)
-    }
+    let a = unsafe { *(sv as *i32) }
+    let b = unsafe { *((sv + 4) as *i32) }
     let one: i64[1]
     one[0] = 1
     unsafe { assert_eq(syscall(SYS_setsockopt, a, 1, 7, one, 4), 0) }    // SO_SNDBUF
@@ -479,11 +475,9 @@ test "the best redirect tries the driver's hook, and the generic one only for a 
 
 test "redirect close closes what is open and forgets it" {
     let r: XdpRedirect
-    unsafe {
-        let a = syscall(SYS_socket, 1, 2, 0)
-        let b = syscall(SYS_socket, 1, 2, 0)
-        let c = syscall(SYS_socket, 1, 2, 0)
-    }
+    let a = unsafe { syscall(SYS_socket, 1, 2, 0) }
+    let b = unsafe { syscall(SYS_socket, 1, 2, 0) }
+    let c = unsafe { syscall(SYS_socket, 1, 2, 0) }
     r.map = a
     r.prog = b
     r.link = c

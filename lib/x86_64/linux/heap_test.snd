@@ -176,7 +176,7 @@ test "heap_alloc_ret_addr returns the buffer and the address it lives at" {
     assert_eq(p.len, 16)
     assert(at.addr != 0)
     set8(p, 3, 77)
-    unsafe { let again: u8[] = ptr_from_int(at.addr, 16) }
+    let again: u8[] = unsafe { ptr_from_int(at.addr, 16) }
     assert_eq(get8(again, 3), 77)
 }
 

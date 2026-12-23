@@ -16,7 +16,7 @@ pub struct HashMap<K, V> { keys: K[], vals: V[], state: u8[], cap: i64, len: i64
 // A zeroed buffer of `n` elements of T (the allocator counts bytes, a slice counts elements).
 fn hm_buffer<T>(n: i64) -> T[] {
     let raw, at = heap_alloc_ret_addr(n * size_of<T>())
-    unsafe { let d: T[] = ptr_from_int(at.addr, n) }
+    let d: T[] = unsafe { ptr_from_int(at.addr, n) }
     d
 }
 

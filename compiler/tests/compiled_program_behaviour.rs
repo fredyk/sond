@@ -1202,7 +1202,7 @@ fn a_struct_pointer_returned_by_a_function_is_its_address() {
             "struct_ptr_return",
             "unsafe\nstruct Pair { a: i64, b: i64 }\n\
              fn grab(n: i64) -> u8[] {\n  unsafe { ptr_from_int(syscall(9, 0, 4096, 3, 34, 0 - 1, 0), n) }\n}\n\
-             fn mk(x: i64, y: i64) -> *Pair {\n  unsafe { let p: *Pair = grab(16) as *Pair }\n  p.a = x\n  p.b = y\n  p\n}\n\
+             fn mk(x: i64, y: i64) -> *Pair {\n  let p: *Pair = unsafe { grab(16) as *Pair }\n  p.a = x\n  p.b = y\n  p\n}\n\
              fn main() -> i64 {\n  let p = mk(3, 4)\n  p.a + p.b\n}\n",
         ),
         7
@@ -1232,7 +1232,7 @@ fn an_untyped_let_of_a_cast_slice_pointer_from_a_call_is_usable_by_a_callee() {
         compile_and_run(
             "untyped_let_cast_pointer",
             "unsafe\nstruct Map { k0: i64, count: i64, table: u8[] }\n\
-             fn grab(n: i64) -> u8[] {\n  unsafe { let taken: u8[] = ptr_from_int(syscall(9, 0, 4096, 3, 34, 0 - 1, 0), n) }\n  taken[0:n]\n}\n\
+             fn grab(n: i64) -> u8[] {\n  let taken: u8[] = unsafe { ptr_from_int(syscall(9, 0, 4096, 3, 34, 0 - 1, 0), n) }\n  taken[0:n]\n}\n\
              fn map_new() -> *Map {\n  unsafe { grab(32) as *Map }\n}\n\
              fn put(m: *Map) -> i64 {\n  m.count = 5\n  m.count\n}\n\
              fn main() -> i64 {\n  let n = map_new()\n  put(n)\n}\n",
@@ -1445,10 +1445,10 @@ const POINTER_BINDING: &str = "struct P {\n\
      fn same(q: *P) -> *P { q }\n\
      fn main() -> i64 {\n\
      \x20let raw, at = heap_alloc_ret_addr(16)\n\
-     \x20unsafe { let base: *P = ptr_from_int(at.addr) }\n\
+     \x20let base: *P = unsafe { ptr_from_int(at.addr) }\n\
      \x20base.a = 11\n\
      \x20base.b = 22\n\
-     \x20unsafe { let p: *P = INIT }\n\
+     \x20let p: *P = unsafe { INIT }\n\
      \x20p.b = 40\n\
      \x20base.b + p.a\n\
      }\n";

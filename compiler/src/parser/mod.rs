@@ -162,11 +162,27 @@ pub const ALIAS_RESULT: &str = "__result";
 /// the escape hatch stays small enough to review.
 pub const UNSAFE_BLOCK_MAX_LINES: u32 = 20;
 
-/// The condition an `unsafe { .. }` written where a value is expected carries from the parser
-/// until the lambdas are lifted (see [`finish_unsafe_values`]). No source text can name it.
+/// The condition an `unsafe { .. }` that opens a scope carries from the parser until the lambdas
+/// are lifted (see [`finish_unsafe_values`]). No source text can name it.
 const UNSAFE_VALUE: &str = "__unsafe_value";
 
-/// Completes every `unsafe { .. }` value block of `f`: `if true { block } else { block }`. The
+/// The scope an `unsafe { .. }` block opens: an `if` whose condition is a mark until the lambdas
+/// are lifted; [`finish_unsafe_values`] then makes it `if true { block } else { block }`, an
+/// expression every later pass already handles, with the arm that never runs shaped like the one
+/// that does.
+fn unsafe_scope(block: Block) -> Expr {
+    Expr::If { cond: Box::new(Expr::Var(UNSAFE_VALUE.to_string())), then_branch: Box::new(block), else_branch: None }
+}
+
+/// Whether a statement of `b` itself (not one nested in a block of its own) binds a name that
+/// would outlive `b` were its statements spliced into the enclosing block.
+fn binds_a_name(b: &Block) -> bool {
+    b.stmts.iter().any(|s| {
+        matches!(s, Stmt::Let { .. } | Stmt::ParLet { .. } | Stmt::ParReduce { .. } | Stmt::GraphLet { .. })
+    })
+}
+
+/// Completes every `unsafe { .. }` block of `f` that opens a scope: `if true { block } else { block }`. The
 /// arm that never runs is built only now, after the lambdas are lifted, so a lambda written in
 /// the block is one lifted function that both arms call, not a lambda used twice. A code
 /// generator emits that arm as unreachable code.
@@ -416,14 +432,18 @@ impl Parser {
 
     /// RFC-0025 §6: `unsafe { .. }` where a value is expected (`let x = unsafe { .. }`, an
     /// argument, an operand, `return unsafe { .. }`). The `unsafe` has been consumed and the
-    /// current token is its `{`. Unlike the statement form, the block is a scope of its own: its
-    /// value is its tail (unit without one) and the names it binds end with it. It is an `if`
-    /// whose condition is a mark until the lambdas are lifted; [`finish_unsafe_values`] then
-    /// makes it `if true { block } else { block }`, an expression every later pass already
-    /// handles, with the arm that never runs shaped like the one that does.
+    /// current token is its `{`. As in the statement form, the block is a scope of its own: its
+    /// value is its tail (unit without one) and the names it binds end with it. A block of one
+    /// expression binds nothing and is that expression, so `let v: u8[] = unsafe { .. }` takes
+    /// the value as it would take the expression; any other block is [`unsafe_scope`].
     fn parse_unsafe_value(&mut self) -> Expr {
-        let then_branch = Box::new(self.parse_unsafe_block(self.pos - 1));
-        Expr::If { cond: Box::new(Expr::Var(UNSAFE_VALUE.to_string())), then_branch, else_branch: None }
+        let block = self.parse_unsafe_block(self.pos - 1);
+        if block.stmts.is_empty()
+            && let Some(t) = block.tail.as_deref()
+        {
+            return t.clone();
+        }
+        unsafe_scope(block)
     }
 
     /// `unsafe fn` (also after `pub`/`priv`): not Sond. The refusal says what to write instead.
@@ -1905,16 +1925,30 @@ impl Parser {
                     stmts.push(Stmt::Arena { name, body });
                     self.skip_semicolons();
                 }
-                // RFC-0025 section 6: `unsafe { .. }` marks the lines where a file
-                // declared `unsafe` uses raw operations. It does not open a scope: its statements
-                // are spliced into the enclosing block (a name it binds stays visible after it), and
-                // a tail at the end of the enclosing block stays that block's value. This is the
-                // statement form, the block that starts a statement; where a value is expected the
-                // block is an expression with a scope of its own (`parse_unsafe_value`).
+                // RFC-0025 section 6: `unsafe { .. }` marks the lines where a file declared `unsafe`
+                // uses raw operations, and it is a scope of its own in every position: a name it
+                // binds ends with it. This is the statement form, the block that starts a
+                // statement; where a value is expected it is `parse_unsafe_value`. A block that
+                // binds a name is lowered as the value form is, so its names stay inside it; one
+                // that binds none has nothing to keep inside, and its statements are spliced into
+                // the enclosing block. Either way a tail at the end of the enclosing block stays
+                // that block's value.
                 Some(Token::Ident(w)) if w == "unsafe" && self.peek_at(1) == Some(&Token::LBrace) => {
                     self.advance(); // `unsafe`
                     let inner = self.parse_unsafe_block(self.pos - 1);
                     self.skip_semicolons();
+                    if binds_a_name(&inner) {
+                        let has_tail = inner.tail.is_some();
+                        let e = unsafe_scope(inner);
+                        if has_tail && self.peek() == Some(&Token::RBrace) {
+                            stmt_lines.push(stmt_line);
+                            tail = Some(Box::new(e));
+                        } else {
+                            stmts.push(Stmt::Expr(e));
+                            stmt_lines.push(stmt_line);
+                        }
+                        continue;
+                    }
                     let Block { stmts: inner_stmts, tail: inner_tail, stmt_lines: inner_lines } = inner;
                     let n = inner_stmts.len();
                     for (k, s) in inner_stmts.into_iter().enumerate() {

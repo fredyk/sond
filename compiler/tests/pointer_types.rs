@@ -373,7 +373,7 @@ fn a_pointer_local_bound_from_the_bridge_reads_its_fields() {
         run_exit(
             "ptr-local-field",
             "unsafe\ninclude \"x86_64/linux/heap.snd\"\nstruct N { x: i64 }\n\
-             fn main() -> i64 {\n  let raw, at = heap_alloc_ret_addr(8)\n  unsafe { let p: *N = ptr_from_int(at.addr) }\n  p.x = 7\n  p.x\n}\n",
+             fn main() -> i64 {\n  let raw, at = heap_alloc_ret_addr(8)\n  let p: *N = unsafe { ptr_from_int(at.addr) }\n  p.x = 7\n  p.x\n}\n",
         ),
         7
     );
@@ -387,7 +387,7 @@ fn a_pointer_struct_field_is_read_through_a_second_field() {
             "nested-field",
             "unsafe\ninclude \"x86_64/linux/heap.snd\"\nstruct N { x: i64 }\n\
              struct P { p: *N }\n\
-             fn main() -> i64 {\n  let raw, at = heap_alloc_ret_addr(8)\n  unsafe { let q = P { p: ptr_from_int(at.addr) } }\n  q.p.x = 7\n  q.p.x\n}\n",
+             fn main() -> i64 {\n  let raw, at = heap_alloc_ret_addr(8)\n  let q = unsafe { P { p: ptr_from_int(at.addr) } }\n  q.p.x = 7\n  q.p.x\n}\n",
         ),
         7
     );
@@ -399,7 +399,7 @@ fn a_slice_typed_struct_field_takes_the_bridge_with_its_length() {
         run_exit(
             "slice-field-bridge",
             "unsafe\ninclude \"x86_64/linux/heap.snd\"\nstruct W { s: u8[] }\n\
-             fn main() -> i64 {\n  let raw, at = heap_alloc_ret_addr(8)\n  unsafe { let v: u8[] = ptr_from_int(at.addr, 8) }\n  v[0] = 42\n  unsafe { let w = W { s: ptr_from_int(at.addr, 8) } }\n  let mut r = 0\n  if w.s.len > 0 { r = w.s[0] }\n  w.s.len + r\n}\n",
+             fn main() -> i64 {\n  let raw, at = heap_alloc_ret_addr(8)\n  let v: u8[] = unsafe { ptr_from_int(at.addr, 8) }\n  v[0] = 42\n  let w = unsafe { W { s: ptr_from_int(at.addr, 8) } }\n  let mut r = 0\n  if w.s.len > 0 { r = w.s[0] }\n  w.s.len + r\n}\n",
         ),
         50
     );
@@ -437,7 +437,7 @@ fn an_unproven_index_into_a_slice_field_is_refused() {
 #[test]
 fn int_from_ptr_no_longer_exists_outside_the_function_that_hands_the_address_back() {
     let dir = case_dir("int-from-ptr-gone");
-    let entry = write(&dir, "prog.snd", "unsafe\ninclude \"x86_64/linux/heap.snd\"\nstruct N { x: i64 }\nfn main() -> i64 {\n  unsafe { let n: *N = heap_alloc(8) as *N }\n  int_from_ptr(n) * 0\n}\n");
+    let entry = write(&dir, "prog.snd", "unsafe\ninclude \"x86_64/linux/heap.snd\"\nstruct N { x: i64 }\nfn main() -> i64 {\n  let n: *N = unsafe { heap_alloc(8) as *N }\n  int_from_ptr(n) * 0\n}\n");
     let (ok, said) = run_sondc(&entry);
     assert!(!ok && said.contains("E2508"), "{said}");
 }
@@ -528,7 +528,7 @@ fn a_pointer_is_not_dereferenced() {
     let said = refuse(&write(
         &dir,
         "prog.snd",
-        "unsafe\ninclude \"x86_64/linux/heap.snd\"\nfn main() -> i64 {\n  let p, at = heap_alloc_ret_addr(16)\n  unsafe { let v = *at }\n  0\n}\n",
+        "unsafe\ninclude \"x86_64/linux/heap.snd\"\nfn main() -> i64 {\n  let p, at = heap_alloc_ret_addr(16)\n  let v = unsafe { *at }\n  0\n}\n",
     ));
     assert!(
         said.contains("E2507") && said.contains("`Pointer`"),

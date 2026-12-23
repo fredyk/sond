@@ -231,7 +231,7 @@ fn a_pointer_bridge_round_trips_the_address_of_a_view() {
         run(
             "bridge",
             "unsafe\ninclude \"x86_64/linux/heap.snd\"\nfn sum(s: u8[]) -> i64 {\n  let mut i = 0\n  let mut acc = 0\n  for i < s.len { acc = acc + s[i]  i = i + 1 }\n  acc\n}\n\
-             fn main() -> i64 {\n  let raw, at = heap_alloc_ret_addr(8)\n  unsafe { let w: u8[] = ptr_from_int(at.addr, 8) }\n  w[0] = 42\n  unsafe { let v: u8[] = ptr_from_int(at.addr, 8) }\n  sum(v)\n}\n"
+             fn main() -> i64 {\n  let raw, at = heap_alloc_ret_addr(8)\n  let w: u8[] = unsafe { ptr_from_int(at.addr, 8) }\n  w[0] = 42\n  let v: u8[] = unsafe { ptr_from_int(at.addr, 8) }\n  sum(v)\n}\n"
         ),
         42
     );
@@ -300,7 +300,7 @@ fn a_slice_returned_through_a_call_keeps_its_length() {
     assert_eq!(
         run(
             "returned_slice_len",
-            "unsafe\nfn bump(n: i64) -> u8[] {\n  unsafe { let taken: u8[] = ptr_from_int(4096, 16) }\n  let out: u8[] = taken[0:n]\n  out\n}\n\
+            "unsafe\nfn bump(n: i64) -> u8[] {\n  let taken: u8[] = unsafe { ptr_from_int(4096, 16) }\n  let out: u8[] = taken[0:n]\n  out\n}\n\
              fn mk(n: i64) -> u8[] { bump(n) }\n\
              fn lenof(s: u8[]) -> i64 { s.len }\n\
              fn main() -> i64 { lenof(mk(5)) }\n",
@@ -378,7 +378,7 @@ fn a_slice_returned_by_a_return_statement_from_a_call_keeps_its_length() {
     assert_eq!(
         run(
             "returned_by_return_len",
-            "unsafe\nfn bump(n: i64) -> u8[] {\n  unsafe { let taken: u8[] = ptr_from_int(4096, 16) }\n  let out: u8[] = taken[0:n]\n  out\n}\n\
+            "unsafe\nfn bump(n: i64) -> u8[] {\n  let taken: u8[] = unsafe { ptr_from_int(4096, 16) }\n  let out: u8[] = taken[0:n]\n  out\n}\n\
              fn mk(n: i64) -> u8[] { return bump(n) }\n\
              fn lenof(s: u8[]) -> i64 { s.len }\n\
              fn main() -> i64 { lenof(mk(5)) }\n",

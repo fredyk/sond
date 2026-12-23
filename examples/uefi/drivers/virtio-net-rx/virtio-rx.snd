@@ -4,7 +4,7 @@
 // Clean-room legacy virtio-net RX/TX from the OASIS virtio spec. Original work;
 // no third-party source copied.
 //
-// M1c: Send a broadcast ARP request for 10.0.2.2 and receive the ARP reply,
+// Send a broadcast ARP request for 10.0.2.2 and receive the ARP reply,
 // printing the gateway MAC address from the serial console.
 
 unsafe
@@ -135,7 +135,7 @@ fn build_arp(buf: i64) {
 
 fn efi_main() -> i64 {
     sp(10)
-    serial_print("=== virtio-net M1c ===")
+    serial_print("=== virtio-net ARP ===")
 
     // PCI scan
     let mut found = 0
@@ -186,18 +186,17 @@ fn efi_main() -> i64 {
     // TX buffer
     tx_buf = alloc(1526)
     let mut z = 0
+    unsafe { for z < 1526 { *((tx_buf + z) as *u8) = 0; z = z + 1 } }
+    // Allocate 8 separate RX buffers and post them
+    let rxb0 = unsafe { alloc(1526) }
+    let rxb1 = unsafe { alloc(1526) }
+    let rxb2 = unsafe { alloc(1526) }
+    let rxb3 = unsafe { alloc(1526) }
+    let rxb4 = unsafe { alloc(1526) }
+    let rxb5 = unsafe { alloc(1526) }
+    let rxb6 = unsafe { alloc(1526) }
+    let rxb7 = unsafe { alloc(1526) }
     unsafe {
-        for z < 1526 { *((tx_buf + z) as *u8) = 0; z = z + 1 }
-
-        // Allocate 8 separate RX buffers and post them
-        let rxb0 = alloc(1526)
-        let rxb1 = alloc(1526)
-        let rxb2 = alloc(1526)
-        let rxb3 = alloc(1526)
-        let rxb4 = alloc(1526)
-        let rxb5 = alloc(1526)
-        let rxb6 = alloc(1526)
-        let rxb7 = alloc(1526)
         z = 0
         for z < 1526 { *((rxb0 + z) as *u8) = 0; z = z + 1 }
         z = 0
@@ -235,24 +234,22 @@ fn efi_main() -> i64 {
     // Poll RX used ring; send ARP multiple times to ensure we catch the reply
     let avail_off = 16 * QSZ
     let used_off = rx_desc + (avail_off + 4 + QSZ * 2 + PAGE - 1) / PAGE * PAGE
-    unsafe { let mut old_used = *((used_off + 2) as *u16) }
+    let mut old_used = unsafe { *((used_off + 2) as *u16) }
     let mut t = 300000000
     let mut got = 0
     let mut arp_count = 0
 
     for t > 0 {
-        unsafe { let nu = *((used_off + 2) as *u16) }
+        let nu = unsafe { *((used_off + 2) as *u16) }
         if nu != old_used {
             let ei = (nu - 1) & (QSZ - 1)
-            unsafe {
-                let desc_id = *((used_off + 4 + ei * 8) as *u16)
-                let wlen = *((used_off + 4 + ei * 8 + 4) as *u32)
-                let buf_addr = *((rx_desc + desc_id * 16) as *i64)
-                let frame = buf_addr + 10
-                let ethtype = (*((frame + 12) as *u8) << 8) | *((frame + 13) as *u8)
-            }
+            let desc_id = unsafe { *((used_off + 4 + ei * 8) as *u16) }
+            let wlen = unsafe { *((used_off + 4 + ei * 8 + 4) as *u32) }
+            let buf_addr = unsafe { *((rx_desc + desc_id * 16) as *i64) }
+            let frame = unsafe { buf_addr + 10 }
+            let ethtype = unsafe { (*((frame + 12) as *u8) << 8) | *((frame + 13) as *u8) }
             if ethtype == 0x0806 {
-                unsafe { let arp_op = (*((frame + 20) as *u8) << 8) | *((frame + 21) as *u8) }
+                let arp_op = unsafe { (*((frame + 20) as *u8) << 8) | *((frame + 21) as *u8) }
                 if arp_op == 2 {
                     serial_print("gateway MAC=")
                     sp_mac(frame + 22)

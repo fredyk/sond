@@ -80,7 +80,7 @@ pub fn chan_new(cap: i64, words: i64) -> i64 {
         return 0
     }
     // PROT_READ|PROT_WRITE = 3; MAP_PRIVATE|MAP_ANONYMOUS = 2|32 = 34; fd = -1; offset = 0.
-    unsafe { let c = syscall(SYS_mmap, 0, 64 + cap * words * 8, 3, 34, 0 - 1, 0) }
+    let c = unsafe { syscall(SYS_mmap, 0, 64 + cap * words * 8, 3, 34, 0 - 1, 0) }
     __chan_set(c + 16, cap)
     __chan_set(c + 24, words)
     c

@@ -1617,3 +1617,34 @@ fn an_unsafe_block_where_a_value_is_expected_yields_its_tail_and_its_lines_are_c
     assert_eq!(else_branch.as_deref(), Some(then_branch.as_ref()), "the arm never taken has the same shape");
     assert_eq!(f.body.stmts.len(), 1, "nothing of the block is spliced around it: {:?}", f.body.stmts);
 }
+
+#[test]
+fn an_unsafe_statement_block_keeps_the_names_it_binds_and_one_that_binds_none_is_its_statements() {
+    let src = "fn f() -> i64 {\n    let mut r = 0\n    unsafe {\n        let a = 1\n        r = a\n    }\n    unsafe { r = r + 1 }\n    let b = unsafe { r }\n    unsafe {\n        let c = b\n        c\n    }\n}\n";
+    let (toks, lines, cols) = crate::lexer::tokenize_located(src);
+    let mut p = Parser::with_positions(toks, lines, cols);
+    p.set_unsafe_lines(vec![true; src.lines().count()]);
+    let funcs = p.parse_program();
+    let f = funcs.iter().find(|f| f.name == "f").expect("f is parsed");
+    assert_eq!(f.unsafe_blocks, Some(vec![(3, 6), (7, 7), (8, 8), (9, 12)]), "every block is in the ledger");
+    let s = &f.body.stmts;
+    assert_eq!(s.len(), 4, "{s:?}");
+    let Stmt::Expr(Expr::If { cond, then_branch, else_branch }) = &s[1] else {
+        panic!("a block that binds a name is a scope: {:?}", s[1]);
+    };
+    assert_eq!(**cond, Expr::Bool(true), "the block always runs");
+    assert!(matches!(&then_branch.stmts[0], Stmt::Let { name, .. } if name == "a"), "{then_branch:?}");
+    assert_eq!(else_branch.as_deref(), Some(then_branch.as_ref()), "the arm never taken has the same shape");
+    assert!(matches!(&s[2], Stmt::Assign { .. }), "a block that binds nothing is its statements: {:?}", s[2]);
+    assert!(
+        matches!(&s[3], Stmt::Let { name, value: Expr::Var(v), .. } if name == "b" && v == "r"),
+        "a value block of one expression is that expression: {:?}",
+        s[3]
+    );
+    assert!(
+        matches!(f.body.tail.as_deref(), Some(Expr::If { cond, .. }) if **cond == Expr::Bool(true)),
+        "a block that binds a name and ends the body is its value: {:?}",
+        f.body.tail
+    );
+}
+

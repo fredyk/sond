@@ -19,7 +19,7 @@ pub fn g1(x: f64, y: f64) -> i64 { if x < y { return 1 }\n if x == y { return 2 
 pub fn g2(x: f64, y: f64) -> f64 { mix(y, 3, x) - x * SCALE }\n\
 pub fn g3(x: f64, y: f64) -> i64 { (x * 1000.0) as i64 + (y as i64) * 7 }\n\
 pub fn g4(x: f64, y: f64) -> f64 { let mut s = 0.0\n let mut i = 0\n for i < 10 { s = s + x * (i as f64)\n i = i + 1 }\n s - y }\n\
-pub fn g5(x: f64, y: f64) -> f64 { let a: f64[2]\n unsafe { let p: *f64 = ptr_of(a) }\n unsafe { *p = x }\n let w: f32[2]\n unsafe { let q: *f32 = ptr_of(w) }\n unsafe { *q = y }\n unsafe { *p * 2.0 + *q } }\n\
+pub fn g5(x: f64, y: f64) -> f64 { let a: f64[2]\n let p: *f64 = unsafe { ptr_of(a) }\n unsafe { *p = x }\n let w: f32[2]\n let q: *f32 = unsafe { ptr_of(w) }\n unsafe { *q = y }\n unsafe { *p * 2.0 + *q } }\n\
 pub fn g6(x: f64, y: f64) -> f64 { let z = -(x - y)\n if z > 0.0 { z } else { y * 0.5 } }\n\
 pub fn many(a0: f64, a1: f64, a2: f64, a3: f64, a4: f64, a5: f64, a6: f64, a7: f64, a8: f64, a9: f64) -> f64 {\n\
  a0 - a1 * 2.0 + a2 * 3.0 - a3 * 4.0 + a4 * 5.0 - a5 * 6.0 + a6 * 7.0 - a7 * 8.0 + a8 * 9.0 - a9 * 10.0 }\n\

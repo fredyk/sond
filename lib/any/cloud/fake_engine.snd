@@ -21,13 +21,13 @@ include "x86_64/linux/unix-socket.snd"
 
 // A listening unix socket at `path`, or -1.
 fn fake_listen(path: string) -> i64 {
+    unsafe { syscall(SYS_unlink, path.utf8) }
+    let sa: u8[110]
+    let salen = unsafe { unix_sockaddr_len(path) }
+    unsafe { unix_sockaddr_fill(sa, path) }
+    let lsn = unsafe { syscall(SYS_socket, 1, 1, 0) }
+    if lsn < 0 { return 0 - 1 }
     unsafe {
-        syscall(SYS_unlink, path.utf8)
-        let sa: u8[110]
-        let salen = unix_sockaddr_len(path)
-        unix_sockaddr_fill(sa, path)
-        let lsn = syscall(SYS_socket, 1, 1, 0)
-        if lsn < 0 { return 0 - 1 }
         if syscall(SYS_bind, lsn, sa, salen) < 0 { return 0 - 1 }
         if syscall(SYS_listen, lsn, 8) < 0 { return 0 - 1 }
     }

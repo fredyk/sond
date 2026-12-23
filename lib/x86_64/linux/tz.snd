@@ -69,7 +69,7 @@ fn tz_be32(p: i64) -> i64 {
 // one of the last few: a program asking about now, or about a recent log line, finds it in two
 // or three steps, while a binary search would pay the same cost for every question.
 fn tz_offset_from(path: u8[], epoch: i64) -> i64 {
-    unsafe { let tzv: u8[] = ptr_from_int(tz_buf, TZ_BUF_BYTES) }
+    let tzv: u8[] = unsafe { ptr_from_int(tz_buf, TZ_BUF_BYTES) }
     let n = read_file(path, tzv, TZ_BUF_BYTES)
     if n == 0 - 27 { return TZ_ETOOBIG }   // EFBIG: the file is larger than the buffer
     if n < 0 { return TZ_ENOFILE }
@@ -83,20 +83,19 @@ fn tz_offset_from(path: u8[], epoch: i64) -> i64 {
         // Version '2' or later. A version 1 file has only 32-bit transition times and stops meaning
         // anything in 2038; refusing it is better than answering correctly until then.
         if *((tz_buf + 4) as *u8) < 50 { return TZ_EFORMAT }
-
-        let tz_v1_size = fn(h: i64) -> i64 {
-            let isutcnt = tz_be32u(h + 20)
-            let isstdcnt = tz_be32u(h + 24)
-            let leapcnt = tz_be32u(h + 28)
-            let timecnt = tz_be32u(h + 32)
-            let typecnt = tz_be32u(h + 36)
-            let charcnt = tz_be32u(h + 40)
-            timecnt * 5 + typecnt * 6 + charcnt + leapcnt * 8 + isstdcnt + isutcnt
-        }
-        let h2 = 44 + tz_v1_size(tz_buf)
-        if h2 + 44 > n { return TZ_EFORMAT }
-        let head = tz_buf + h2
     }
+    let tz_v1_size = unsafe { fn(h: i64) -> i64 {
+        let isutcnt = tz_be32u(h + 20)
+        let isstdcnt = tz_be32u(h + 24)
+        let leapcnt = tz_be32u(h + 28)
+        let timecnt = tz_be32u(h + 32)
+        let typecnt = tz_be32u(h + 36)
+        let charcnt = tz_be32u(h + 40)
+        timecnt * 5 + typecnt * 6 + charcnt + leapcnt * 8 + isstdcnt + isutcnt
+    } }
+    let h2 = unsafe { 44 + tz_v1_size(tz_buf) }
+    unsafe { if h2 + 44 > n { return TZ_EFORMAT } }
+    let head = unsafe { tz_buf + h2 }
     let timecnt = tz_be32u(head + 32)
     let typecnt = tz_be32u(head + 36)
     if typecnt == 0 { return TZ_EFORMAT }
@@ -115,7 +114,7 @@ fn tz_offset_from(path: u8[], epoch: i64) -> i64 {
             (tz_be32u(p) << 32) | tz_be32u(p + 4)
         }
         if tz_be64(times + i * 8) <= epoch {
-            unsafe { let t = *((idxs + i) as *u8) }
+            let t = unsafe { *((idxs + i) as *u8) }
             if t >= typecnt { return TZ_EFORMAT }
             return tz_be32(types + t * 6)
         }

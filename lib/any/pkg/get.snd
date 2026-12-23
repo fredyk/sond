@@ -92,7 +92,7 @@ fn pkg_alloc(n: i64) -> i64 {
 
 // The bytes of the cstr at address `a`, copied into a buffer.
 fn pkg_bytes_of(a: i64) -> *Bytes {
-    unsafe { let v: u8[] = ptr_from_int(a, strlen(a)) }
+    let v: u8[] = unsafe { ptr_from_int(a, strlen(a)) }
     bytes_from_raw(v)
 }
 
@@ -108,7 +108,7 @@ fn pkg_addr(v: u8[]) -> i64 {
 
 // `open_file` on the cstr at address `path`.
 fn pkg_open(path: i64, flags: i64, mode: i64) -> i64 {
-    unsafe { let v: u8[] = ptr_from_int(path, strlen(path) + 1) }
+    let v: u8[] = unsafe { ptr_from_int(path, strlen(path) + 1) }
     open_file(v, flags, mode)
 }
 
@@ -207,7 +207,7 @@ fn pkg_parse_spec(spec: i64, host: i64, owner: i64, repo: i64, ref: i64, name: i
     // exactly "host/owner/repo" (3) or "owner/repo" (2, host defaults to github.com)
     // seg holds OFFSETS into the bytes buffer b; the copy helpers below want pointers, so
     // every offset is turned into a pointer via bp (the buffer's data).
-    unsafe { let bp = *(b as *i64) }
+    let bp = unsafe { *(b as *i64) }
     let mut hsrc = 0
     let mut hlen = 0
     let mut osrc = 0
@@ -420,13 +420,11 @@ fn pkg_raw_get(host:i64, port:i64, sni:i64, snilen:i64, path:i64,
     let nobody: string = ""
     // The module keeps its strings as NUL-terminated addresses; the TLS layer takes typed byte
     // views, so the views are made here, at the one place the two meet.
-    unsafe {
-        let hostv: u8[] = ptr_from_int(host, strlen(host))
-        let pathv: u8[] = ptr_from_int(path, strlen(path))
-        let sniv: u8[] = ptr_from_int(sni, snilen)
-        let nowv: u8[] = ptr_from_int(now14, 14)
-        let outv: u8[] = ptr_from_int(out, cap)
-    }
+    let hostv: u8[] = unsafe { ptr_from_int(host, strlen(host)) }
+    let pathv: u8[] = unsafe { ptr_from_int(path, strlen(path)) }
+    let sniv: u8[] = unsafe { ptr_from_int(sni, snilen) }
+    let nowv: u8[] = unsafe { ptr_from_int(now14, 14) }
+    let outv: u8[] = unsafe { ptr_from_int(out, cap) }
     let req: u8[] = heap_alloc(4096)
     let mut o = tls_req_start(req, tls_text(m), pathv, sniv)
     o = tls_req_header(req, o, tls_text(ua_name), tls_text(ua_val))
@@ -529,19 +527,17 @@ fn pkg_join2(root:i64, name:i64) -> i64 {
 
 // The HTTP status code of the raw response in `out` (length `olen`).
 fn pkg_status(out:i64, olen:i64) -> i64 {
-    unsafe { let ov: u8[] = ptr_from_int(out, olen) }
+    let ov: u8[] = unsafe { ptr_from_int(out, olen) }
     http_status(ov, olen)
 }
 
 // The body pointer and length (via `lp`) of the raw response; 0 if the headers never ended.
 fn pkg_body(out:i64, olen:i64, lp:i64) -> i64 {
-    unsafe {
-        let ov: u8[] = ptr_from_int(out, olen)
-        let mut l: i64[1]
-        let off = http_body(ov, olen, l)
-        if off == 0 { return 0 }
-        *(lp as *u32) = l[0]
-    }
+    let ov: u8[] = unsafe { ptr_from_int(out, olen) }
+    let mut l: i64[1]
+    let off = unsafe { http_body(ov, olen, l) }
+    if off == 0 { return 0 }
+    unsafe { *(lp as *u32) = l[0] }
     out + off
 }
 
@@ -572,7 +568,7 @@ fn pkg_resolve_sha(owner:i64, repo:i64, ref:i64, sha_out:i64) -> i64 {
         let lp: i64[1]
         let body = pkg_body(out, olen, lp)
         if body == 0 { return 0 - 1 }
-        unsafe { let root = json_parse(ptr_from_int(body, *(lp as *u32)), *(lp as *u32)) }
+        let root = unsafe { json_parse(ptr_from_int(body, *(lp as *u32)), *(lp as *u32)) }
         if root <= 0 { return 0 - 1 }
         if json_type(root) != JSON_OBJ { return 0 - 1 }
         let pkg_sha_lit = fn() -> i64 {
@@ -644,7 +640,7 @@ fn pkg_fetch_tree(owner:i64, repo:i64, sha:i64, paths:i64, cap:i64) -> i64 {
     let lp: i64[1]
     let body = pkg_body(out, olen, lp)
     if body == 0 { return 0 - 1 }
-    unsafe { let root = json_parse(ptr_from_int(body, *(lp as *u32)), *(lp as *u32)) }
+    let root = unsafe { json_parse(ptr_from_int(body, *(lp as *u32)), *(lp as *u32)) }
     if root <= 0 { return 0 - 1 }
     if json_type(root) != JSON_OBJ { return 0 - 1 }
     let pkg_truncated_lit = fn() -> i64 { let s: string = "truncated"; s.utf8 }
@@ -702,7 +698,7 @@ fn pkg_fetch_and_hash(owner:i64, repo:i64, sha:i64, paths:i64, n:i64, recs:i64) 
     let host = pkg_raw_host_resolve()
     let mut i = 0
     for i < n {
-        unsafe { let p = *((paths + i * 8) as *i64) }
+        let p = unsafe { *((paths + i * 8) as *i64) }
         let url = pkg_url_path(owner, repo, sha, p)
         let out = pkg_alloc(1 << 24)
         let olen = pkg_raw_get(host, pkg_raw_port, host, strlen(host), url, out, 1 << 24,
@@ -773,15 +769,13 @@ fn pkg_rmtree(path:i64) {
     let f: File = fd
     let buf = pkg_alloc(8192)
     for {
-        unsafe { let r = syscall(SYS_getdents64, f, buf, 8192) }
+        let r = unsafe { syscall(SYS_getdents64, f, buf, 8192) }
         if r <= 0 { break }
         let mut off = 0
         for off < r {
-            unsafe {
-                let reclen = *((buf + off + 16) as *u16)
-                if reclen <= 0 { break }
-                let dt = *((buf + off + 18) as *u8)
-            }
+            let reclen = unsafe { *((buf + off + 16) as *u16) }
+            unsafe { if reclen <= 0 { break } }
+            let dt = unsafe { *((buf + off + 18) as *u8) }
             let namep = buf + off + 19
             if streq(namep, pkg_dot_lit()) != 1 && streq(namep, pkg_dotdot_lit()) != 1 {
                 let child = pkg_join2(path, namep)
@@ -804,7 +798,7 @@ fn pkg_mkdir_parents(file:i64) {
         if bytes_get(b, i) == 47 {
             if i > 0 {
                 let p = pkg_bytes_cstr(bytes_slice(b, 0, i))
-                unsafe { let r = syscall(SYS_mkdir, p, PKG_DIR_MODE) }
+                let r = unsafe { syscall(SYS_mkdir, p, PKG_DIR_MODE) }
                 if r != 0 && r != 0 - 17 {
                     // a real mkdir error other than EEXIST: nothing sensible to do but continue;
                     // the file write that follows will fail and the temp dir gets cleaned up.
@@ -831,17 +825,17 @@ fn pkg_write_cache(hash:i64, recs:i64, n:i64) -> i64 {
     unsafe { syscall(SYS_mkdir, tmp, PKG_DIR_MODE) }
     let mut i = 0
     for i < n {
+        let r = unsafe { *((recs + i * 8) as *i64) }
+        let rel = unsafe { *(r as *i64) }
+        let data = unsafe { *((r + 8) as *i64) }
+        let clen = unsafe { *((r + 16) as *i64) }
+        let f = unsafe { pkg_join2(tmp, rel) }
+        unsafe { pkg_mkdir_parents(f) }
+        let fd = unsafe { pkg_open(f, O_WRONLY | O_CREAT | O_TRUNC, PKG_FILE_MODE) }
+        unsafe { if fd < 0 { pkg_rmtree(tmp); return 0 } }
+        // The error is behind us: the file is owned from here and settled in this turn.
+        let out: File = fd
         unsafe {
-            let r = *((recs + i * 8) as *i64)
-            let rel = *(r as *i64)
-            let data = *((r + 8) as *i64)
-            let clen = *((r + 16) as *i64)
-            let f = pkg_join2(tmp, rel)
-            pkg_mkdir_parents(f)
-            let fd = pkg_open(f, O_WRONLY | O_CREAT | O_TRUNC, PKG_FILE_MODE)
-            if fd < 0 { pkg_rmtree(tmp); return 0 }
-            // The error is behind us: the file is owned from here and settled in this turn.
-            let out: File = fd
             if write_buf(out, ptr_from_int(data, clen), clen) < 0 {
                 close_fd(out)
                 pkg_rmtree(tmp)
@@ -851,7 +845,7 @@ fn pkg_write_cache(hash:i64, recs:i64, n:i64) -> i64 {
         close_fd(out)
         i = i + 1
     }
-    unsafe { let rr = syscall(SYS_rename, tmp, fin) }
+    let rr = unsafe { syscall(SYS_rename, tmp, fin) }
     if rr != 0 { pkg_rmtree(tmp); return 0 }
     1
 }
@@ -1166,10 +1160,10 @@ fn pkg_deps_rewrite(old: Bytes, src:i64, nb: *Bytes) {
 fn pkg_deps_write(src:i64, sha:i64, hash:i64, contract:i64, name:i64) -> i64 {
     let dp = pkg_deps_path_resolve()
     let old = pkg_alloc(1 << 20)
-    unsafe { let olen = read_file(ptr_from_int(dp, 4096), ptr_from_int(old, 1 << 20), 1 << 20) }
+    let olen = unsafe { read_file(ptr_from_int(dp, 4096), ptr_from_int(old, 1 << 20), 1 << 20) }
     let nb = bytes_new()
     if olen > 0 {
-        unsafe { let ob = bytes_from_raw(ptr_from_int(old, olen)) }
+        let ob = unsafe { bytes_from_raw(ptr_from_int(old, olen)) }
         pkg_deps_rewrite(ob, src, nb)
     } else {
         if olen == 0 - EFBIG {
@@ -1245,15 +1239,13 @@ fn pkg_walk(dir:i64, base:i64, recs:i64, cap:i64, idx:i64) {
     let d: File = fd
     let buf = pkg_alloc(8192)
     for {
-        unsafe { let rcount = syscall(SYS_getdents64, d, buf, 8192) }
+        let rcount = unsafe { syscall(SYS_getdents64, d, buf, 8192) }
         if rcount <= 0 { break }
         let mut off = 0
         for off < rcount {
-            unsafe {
-                let reclen = *((buf + off + 16) as *u16)
-                if reclen <= 0 { break }
-                let dt = *((buf + off + 18) as *u8)
-            }
+            let reclen = unsafe { *((buf + off + 16) as *u16) }
+            unsafe { if reclen <= 0 { break } }
+            let dt = unsafe { *((buf + off + 18) as *u8) }
             let namep = buf + off + 19
             if streq(namep, pkg_dot_lit()) != 1 && streq(namep, pkg_dotdot_lit()) != 1 {
                 if dt == 4 {
@@ -1263,7 +1255,7 @@ fn pkg_walk(dir:i64, base:i64, recs:i64, cap:i64, idx:i64) {
                 } else {
                     let nl = strlen(namep)
                     if pkg_snd_suffix(namep, nl) == 1 {
-                        unsafe { let ci = *(idx as *i64) }
+                        let ci = unsafe { *(idx as *i64) }
                         if ci < cap {
                             let fpath = pkg_join2(dir, namep)
                             let rel = pkg_reljoin(base, namep)
@@ -1330,21 +1322,21 @@ fn pkg_get(spec:i64) -> i64 {
     let src = pkg_cat3(hz, pkg_slash_lit(), repob)
     let dp = pkg_deps_path_resolve()
     let old = pkg_alloc(1 << 20)
+    let olen = unsafe { read_file(ptr_from_int(dp, 4096), ptr_from_int(old, 1 << 20), 1 << 20) }
     unsafe {
-        let olen = read_file(ptr_from_int(dp, 4096), ptr_from_int(old, 1 << 20), 1 << 20)
         if olen == 0 - EFBIG {
             let m: string = "sond get: deps.snd is too big to read\n"
             pkg_puts(m.utf8)
             return 0 - 7
         }
-        let rsha = pkg_alloc(64)
-        let rhash = pkg_alloc(128)
-        let rcon = pkg_alloc(8)
-        *(rcon as *i64) = 0
     }
+    let rsha = unsafe { pkg_alloc(64) }
+    let rhash = unsafe { pkg_alloc(128) }
+    let rcon = unsafe { pkg_alloc(8) }
+    unsafe { *(rcon as *i64) = 0 }
     let mut hit = 0
     if olen > 0 {
-        unsafe { let ob = bytes_from_raw(ptr_from_int(old, olen)) }
+        let ob = unsafe { bytes_from_raw(ptr_from_int(old, olen)) }
         if pkg_deps_find(ob, src, rsha, rhash, rcon) == 1 { hit = 1 }
     }
     let sha: i64[64]
@@ -1369,7 +1361,7 @@ fn pkg_get(spec:i64) -> i64 {
             }
         }
     }
-    unsafe { let expect_hash = if hit == 1 { if streq(sha, *(rsha as *i64)) == 1 { *(rhash as *i64) } else { 0 } } else { 0 } }
+    let expect_hash = unsafe { if hit == 1 { if streq(sha, *(rsha as *i64)) == 1 { *(rhash as *i64) } else { 0 } } else { 0 } }
     let paths = pkg_alloc(8 * 65536)
     let n = pkg_fetch_tree(ownerb, repob, sha, paths, 65536)
     if n < 0 { return n }
@@ -1404,7 +1396,7 @@ fn pkg_get(spec:i64) -> i64 {
     }
     // The contract the replaced block pinned stays pinned: re-pointing the content is what a get
     // does, re-pointing the contract is a decision a get does not take.
-    unsafe { let carried = if hit == 1 { *(rcon as *i64) } else { 0 } }
+    let carried = unsafe { if hit == 1 { *(rcon as *i64) } else { 0 } }
     if pkg_deps_write(src, sha, hashp, carried, nameb) != 1 { return 0 - 7 }
     let m: string = "sond get: "
     pkg_puts(m.utf8)
@@ -1428,15 +1420,15 @@ fn pkg_get(spec:i64) -> i64 {
 fn pkg_verify() -> i64 {
     let dp = pkg_deps_path_resolve()
     let old = pkg_alloc(1 << 20)
+    let olen = unsafe { read_file(ptr_from_int(dp, 4096), ptr_from_int(old, 1 << 20), 1 << 20) }
     unsafe {
-        let olen = read_file(ptr_from_int(dp, 4096), ptr_from_int(old, 1 << 20), 1 << 20)
         if olen <= 0 {
             let m: string = "sond verify: no deps.snd; nothing to verify\n"
             pkg_puts(m.utf8)
             return 0
         }
-        let bob = bytes_from_raw(ptr_from_int(old, olen))
     }
+    let bob = unsafe { bytes_from_raw(ptr_from_int(old, olen)) }
     let mut fails = 0
     let n = bytes_len(bob)
     let mut start = 0

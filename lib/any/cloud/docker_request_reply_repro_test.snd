@@ -34,13 +34,13 @@ fn probe_read_request(afd: i64) -> *Bytes {
 test "probe: a child that reads the request then replies: the parent reads the whole reply" {
     let path: string = "/tmp/sond-probe-req.sock"
     let probe_listen = fn(path: string) -> i64 {
+        unsafe { syscall(SYS_unlink, path.utf8) }
+        let sa: u8[110]
+        let salen = unsafe { unix_sockaddr_len(path) }
+        unsafe { unix_sockaddr_fill(sa, path) }
+        let lsn = unsafe { syscall(SYS_socket, 1, 1, 0) }
+        if lsn < 0 { return 0 - 1 }
         unsafe {
-            syscall(SYS_unlink, path.utf8)
-            let sa: u8[110]
-            let salen = unix_sockaddr_len(path)
-            unix_sockaddr_fill(sa, path)
-            let lsn = syscall(SYS_socket, 1, 1, 0)
-            if lsn < 0 { return 0 - 1 }
             if syscall(SYS_bind, lsn, sa, salen) < 0 { return 0 - 1 }
             if syscall(SYS_listen, lsn, 8) < 0 { return 0 - 1 }
         }
@@ -48,30 +48,28 @@ test "probe: a child that reads the request then replies: the parent reads the w
     }
     let lsn = probe_listen(path)
     assert(lsn > 0)
-    unsafe { let pid = syscall(SYS_fork) }
+    let pid = unsafe { syscall(SYS_fork) }
     let probe_serve = fn(lsn: i64) -> i64 {
-        unsafe {
-            let afd = syscall(SYS_accept, lsn, 0, 0)
-            if afd < 0 { return 1 }
-            let req = probe_read_request(afd)
-            if bytes_len(req) < 1 { return 3 }
-            let msg = bytes_from_str("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
-            let w = unix_send_all(fd_from_int(afd), bytes_data(msg), bytes_len(msg))
-            syscall(SYS_close, afd)
-        }
+        let afd = unsafe { syscall(SYS_accept, lsn, 0, 0) }
+        if afd < 0 { return 1 }
+        let req = unsafe { probe_read_request(afd) }
+        unsafe { if bytes_len(req) < 1 { return 3 } }
+        let msg = unsafe { bytes_from_str("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK") }
+        let w = unsafe { unix_send_all(fd_from_int(afd), bytes_data(msg), bytes_len(msg)) }
+        unsafe { syscall(SYS_close, afd) }
         if w < 0 { return 2 }
         0
     }
+    unsafe { if pid == 0 { syscall(SYS_exit, probe_serve(lsn)) } }
+    let f = unsafe { unix_connect(path) }
+    unsafe { assert(fd_is_valid(f)) }
+    let req = unsafe { bytes_from_str("GET /_ping HTTP/1.1\r\nHost: x\r\n\r\n") }
+    let sent = unsafe { unix_send_all(f, bytes_data(req), bytes_len(req)) }
+    unsafe { assert_eq(sent, 0) }
+    let raw = unsafe { bytes_new() }
+    let buf: u8[4096]
+    let mut got = unsafe { unix_recv(f, buf, 4096) }
     unsafe {
-        if pid == 0 { syscall(SYS_exit, probe_serve(lsn)) }
-        let f = unix_connect(path)
-        assert(fd_is_valid(f))
-        let req = bytes_from_str("GET /_ping HTTP/1.1\r\nHost: x\r\n\r\n")
-        let sent = unix_send_all(f, bytes_data(req), bytes_len(req))
-        assert_eq(sent, 0)
-        let raw = bytes_new()
-        let buf: u8[4096]
-        let mut got = unix_recv(f, buf, 4096)
         for got > 0 {
             for i in 0..4096 {
                 if i < got { bytes_push(raw, buf[i]) }
@@ -79,7 +77,9 @@ test "probe: a child that reads the request then replies: the parent reads the w
             got = unix_recv(f, buf, 4096)
         }
         unix_close(f)
-        let st: i64[1]
+    }
+    let st: i64[1]
+    unsafe {
         syscall(SYS_wait4, pid, st, 0, 0)
         assert_eq(*(st as *u32) >>> 8, 0)
     }

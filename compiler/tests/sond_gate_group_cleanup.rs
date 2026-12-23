@@ -43,7 +43,7 @@ fn tree_with_forking_test(name: &str) -> Scratch {
         base.join("src/leaves_test.snd"),
         "unsafe\ninclude \"x86_64/linux/testing.snd\"\n\
          fn leave_a_sleeper() -> i64 {\n\
-         unsafe { let pid = syscall(SYS_fork) }\n\
+         let pid = unsafe { syscall(SYS_fork) }\n\
          if pid == 0 {\n let slp: i64[2]\n slp[0] = 600\n slp[1] = 0\n unsafe { syscall(SYS_nanosleep, slp, 0) }\n unsafe { syscall(SYS_exit, 0) }\n }\n\
          pid\n}\n\
          test \"leaves a sleeper\" { assert_eq(leave_a_sleeper() > 0, 1) }\n",

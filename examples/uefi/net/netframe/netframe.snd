@@ -17,10 +17,8 @@ fn put_be16(buf: i64, off: i64, v: i64) {
 
 // Load a 16-bit value from buf[offset] in big-endian
 fn get_be16(buf: i64, off: i64) -> i64 {
-    unsafe {
-        let hi = *((buf + off) as *u8)
-        let lo = *((buf + off + 1) as *u8)
-    }
+    let hi = unsafe { *((buf + off) as *u8) }
+    let lo = unsafe { *((buf + off + 1) as *u8) }
     hi << 8 | lo
 }
 

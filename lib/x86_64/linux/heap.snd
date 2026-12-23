@@ -96,7 +96,7 @@ pub fn arena_block() -> *ArenaBlock {
 // demand, so it never returns an empty slice for a reasonable request.
 pub fn heap_alloc(n: i64) -> u8[] {
     let at = heap_take(n)
-    unsafe { let taken: u8[] = ptr_from_int(at, n) }
+    let taken: u8[] = unsafe { ptr_from_int(at, n) }
     taken
 }
 
@@ -138,7 +138,7 @@ fn heap_take(n: i64) -> i64 {
                 let block = if b.total == 0 { 4194304 } else { 16777216 }
                 let size = if need > block { need } else { block }
                 // PROT_READ|PROT_WRITE = 3; MAP_PRIVATE|MAP_ANONYMOUS = 2|32 = 34; fd = -1; offset = 0.
-                unsafe { let base = syscall(SYS_mmap, 0, size, 3, 34, 0 - 1, 0) }
+                let base = unsafe { syscall(SYS_mmap, 0, size, 3, 34, 0 - 1, 0) }
                 b.next = base
                 b.end = base + size
             }
@@ -186,7 +186,7 @@ pub fn heap_release(m: HeapMark) {
     let b: *ArenaBlock = arena_block()
     if b.end == m.end && b.next > m.next {
         let used = b.next - m.next
-        unsafe { let region: u8[] = ptr_from_int(m.next, used) }
+        let region: u8[] = unsafe { ptr_from_int(m.next, used) }
         let mut i = 0
         for i < used {
             if i < region.len { region[i] = 0 }
@@ -208,7 +208,7 @@ pub fn heap_release(m: HeapMark) {
 // a pointer has: it is handed out with the memory, never taken from a pointer.
 pub fn heap_alloc_ret_addr(n: i64) -> (u8[], Pointer) {
     let at = heap_take(n)
-    unsafe { let p: u8[] = ptr_from_int(at, n) }
+    let p: u8[] = unsafe { ptr_from_int(at, n) }
     let address = Pointer { addr: at }
     return p, address
 }

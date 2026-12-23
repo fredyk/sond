@@ -131,12 +131,12 @@ fn a_store_through_a_pointer_after_an_if_on_the_same_line_is_written_inside_unsa
     // Machine-written code puts a guard, the store and the result on one line.
     let src = "unsafe\n\
 fn set_x(out: *i64, cap: i64, v: i64) -> i64 { if cap < 16 { return 1 } unsafe { *(out + 1) = v } 0 }\n\
-fn main() -> i64 {\n    let buf: i64[4]\n    unsafe { let p: *i64 = ptr_of(buf) }\n    let r = set_x(p, 20, 42)\n    buf[1] + r\n}\n";
+fn main() -> i64 {\n    let buf: i64[4]\n    let p: *i64 = unsafe { ptr_of(buf) }\n    let r = set_x(p, 20, 42)\n    buf[1] + r\n}\n";
     assert_eq!(exit_of("oneline-unsafe", src), 42);
     // The guard inside the block, the store right after its `}` on the same line.
     let src = "unsafe\n\
 fn set_x(out: *i64, cap: i64, v: i64) -> i64 { unsafe { if cap < 16 { return 1 } *(out + 1) = v } 0 }\n\
-fn main() -> i64 {\n    let buf: i64[4]\n    unsafe { let p: *i64 = ptr_of(buf) }\n    let r = set_x(p, 20, 42)\n    buf[1] + r\n}\n";
+fn main() -> i64 {\n    let buf: i64[4]\n    let p: *i64 = unsafe { ptr_of(buf) }\n    let r = set_x(p, 20, 42)\n    buf[1] + r\n}\n";
     assert_eq!(exit_of("oneline-in-unsafe", src), 42);
 }
 

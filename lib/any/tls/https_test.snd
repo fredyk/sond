@@ -44,7 +44,7 @@ test "tls https: a full verified GET against a minimal Sond TLS server returns t
     assert(sfd >= 0)
     let port = sfd_port[0]
 
-    unsafe { let pid = syscall(SYS_fork) }
+    let pid = unsafe { syscall(SYS_fork) }
     if pid == 0 {
         let afd = accept_within(sfd, 10000)
         unsafe {
@@ -77,7 +77,7 @@ test "tls https: an untrusted server (certificate names another host) is rejecte
     assert(sfd >= 0)
     let port = sfd_port[0]
 
-    unsafe { let pid = syscall(SYS_fork) }
+    let pid = unsafe { syscall(SYS_fork) }
     if pid == 0 {
         let afd = accept_within(sfd, 10000)
         unsafe {
@@ -115,7 +115,7 @@ test "tls https: a server that hangs up before ServerHello returns a failure" {
     let sfd = listen_loopback(0, 4, sfd_port)
     assert(sfd >= 0)
     let port = sfd_port[0]
-    unsafe { let pid = syscall(SYS_fork) }
+    let pid = unsafe { syscall(SYS_fork) }
     if pid == 0 {
         let a = accept_within(sfd, 10000)
         close_fd(a)
@@ -135,7 +135,7 @@ test "tls https: a non-handshake first record returns a failure" {
     let sfd = listen_loopback(0, 4, sfd_port)
     assert(sfd >= 0)
     let port = sfd_port[0]
-    unsafe { let pid = syscall(SYS_fork) }
+    let pid = unsafe { syscall(SYS_fork) }
     if pid == 0 {
         let a = accept_within(sfd, 10000)
         let mut cr: u8[2100]
@@ -182,7 +182,7 @@ test "tls https: a non-application record in the flight returns a failure" {
     let sfd = listen_loopback(0, 4, sfd_port)
     assert(sfd >= 0)
     let port = sfd_port[0]
-    unsafe { let pid = syscall(SYS_fork) }
+    let pid = unsafe { syscall(SYS_fork) }
     if pid == 0 {
         let a = accept_within(sfd, 10000)
         let mut cr: u8[2100]
@@ -275,7 +275,7 @@ test "tls https: a close_notify is distinguishable from a bare end of data" {
     assert(sfd >= 0)
     let port = sfd_port[0]
 
-    unsafe { let pid = syscall(SYS_fork) }
+    let pid = unsafe { syscall(SYS_fork) }
     if pid == 0 {
         let afd = accept_within(sfd, 10000)
         unsafe {
@@ -791,7 +791,7 @@ test "tls https: a request with its own headers goes out and its BODY comes back
     assert(sfd >= 0)
     let port = sfd_port[0]
 
-    unsafe { let pid = syscall(SYS_fork) }
+    let pid = unsafe { syscall(SYS_fork) }
     if pid == 0 {
         let afd = accept_within(sfd, 10000)
         unsafe {

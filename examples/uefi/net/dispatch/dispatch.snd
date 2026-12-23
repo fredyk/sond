@@ -79,39 +79,34 @@ fn efi_main() -> i64 {
     // Byte 0: type = 8 (echo request)
     unsafe {
         *((buf + 34) as *u8) = 8
-
         // Byte 1: code = 0
         *((buf + 35) as *u8) = 0
-
         // Bytes 2-3: checksum = 0
         *((buf + 36) as *u8) = 0x00
         *((buf + 37) as *u8) = 0x00
-
         // Bytes 4-7: identifier + sequence (not needed for this example)
         *((buf + 38) as *u8) = 0x00
         *((buf + 39) as *u8) = 0x00
         *((buf + 40) as *u8) = 0x00
         *((buf + 41) as *u8) = 0x00
-
-        // --- Dispatch: walk the layers ---
-
-        // Read ethertype at offset 12 (big-endian 16-bit)
-        let eth_hi = *((buf + 12) as *u8)
-        let eth_lo = *((buf + 13) as *u8)
     }
+    // --- Dispatch: walk the layers ---
+    // Read ethertype at offset 12 (big-endian 16-bit)
+    let eth_hi = unsafe { *((buf + 12) as *u8) }
+    let eth_lo = unsafe { *((buf + 13) as *u8) }
     let ethertype = eth_hi << 8 | eth_lo
 
     if ethertype == 0x0800 {
         serial_print("ipv4")
 
         // Read IP protocol at byte 9 of IP header (offset 23 from buf)
-        unsafe { let ip_proto = *((buf + 23) as *u8) }
+        let ip_proto = unsafe { *((buf + 23) as *u8) }
 
         if ip_proto == 1 {
             serial_print("icmp")
 
             // Read ICMP type at byte 0 of ICMP header (offset 34 from buf)
-            unsafe { let icmp_type = *((buf + 34) as *u8) }
+            let icmp_type = unsafe { *((buf + 34) as *u8) }
 
             if icmp_type == 8 {
                 serial_print("echo-request")
@@ -120,12 +115,10 @@ fn efi_main() -> i64 {
     }
 
     // serial_int the source IP (be32 at IP header offset 12 = buf+26)
-    unsafe {
-        let ip0 = *((buf + 26) as *u8)
-        let ip1 = *((buf + 27) as *u8)
-        let ip2 = *((buf + 28) as *u8)
-        let ip3 = *((buf + 29) as *u8)
-    }
+    let ip0 = unsafe { *((buf + 26) as *u8) }
+    let ip1 = unsafe { *((buf + 27) as *u8) }
+    let ip2 = unsafe { *((buf + 28) as *u8) }
+    let ip3 = unsafe { *((buf + 29) as *u8) }
     let src_ip = ip0 << 24 | ip1 << 16 | ip2 << 8 | ip3
     serial_int(src_ip)
 

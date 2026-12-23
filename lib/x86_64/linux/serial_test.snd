@@ -23,13 +23,13 @@ let mut rxbuf: i64[2]
 
 // Write the decimal form of n into buf, NUL-terminated; return the digit count.
 fn utoa(buf: i64, n: i64) -> i64 {
+    unsafe { if n == 0 { *(buf as *u8) = 0x30; *((buf + 1) as *u8) = 0; return 1 } }
+    let mut d = 0
+    let mut tmp = n
+    unsafe { for tmp > 0 { d = d + 1; tmp = tmp / 10 } }
+    let mut i = d
+    let mut v = n
     unsafe {
-        if n == 0 { *(buf as *u8) = 0x30; *((buf + 1) as *u8) = 0; return 1 }
-        let mut d = 0
-        let mut tmp = n
-        for tmp > 0 { d = d + 1; tmp = tmp / 10 }
-        let mut i = d
-        let mut v = n
         for i > 0 { i = i - 1; *((buf + i) as *u8) = 0x30 + (v % 10); v = v / 10 }
         *((buf + d) as *u8) = 0
     }
@@ -98,18 +98,18 @@ test "serial: open+config+write+read round-trip over a pty" {
     unsafe {
         *(lock as *u32) = 0
         assert_eq(syscall(SYS_ioctl, master, TIOCSPTLCK, lock), 0)  // unlock slave
-
-        let np: i64[1]
+    }
+    let np: i64[1]
+    unsafe {
         *(np as *u32) = 0
         assert_eq(syscall(SYS_ioctl, master, TIOCGPTN, np), 0)
-        let n = *(np as *u32)
-
-        // Build "/dev/pts/<n>"
-        let mut i = 0
-        let dev_text: string = "/dev/pts/"
-        let dev = dev_text.utf8
-        for i < 9 { *((ptspath + i) as *u8) = dev[i]; i = i + 1 }
     }
+    let n = unsafe { *(np as *u32) }
+    // Build "/dev/pts/<n>"
+    let mut i = 0
+    let dev_text: string = "/dev/pts/"
+    let dev = unsafe { dev_text.utf8 }
+    unsafe { for i < 9 { *((ptspath + i) as *u8) = dev[i]; i = i + 1 } }
     unsafe { utoa(ptspath + 9, n) }
 
     let slave = serial_open(ptspath)

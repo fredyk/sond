@@ -207,9 +207,10 @@ test "a query and its answer travel over a socket, end to end" {
     unsafe {
         *(salen as *u32) = 16
         assert(syscall(SYS_getsockname, srv, sa, salen) >= 0)
-        let srv_port = sockaddr_in_port(sa)
-
-        let cli = udp_socket()
+    }
+    let srv_port = unsafe { sockaddr_in_port(sa) }
+    let cli = unsafe { udp_socket() }
+    unsafe {
         assert(cli >= 0)
         sockaddr_in_build(sa, 0x7f000001, 0)
         assert(bind_sock(cli, sa, 16) >= 0)

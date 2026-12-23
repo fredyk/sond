@@ -34,23 +34,24 @@ test "unix_connect to a path nobody listens on returns the errno as an invalid f
 
 test "bytes sent through a unix socket reach the peer and its reply comes back" {
     let path: string = "/tmp/sond-uds-test-echo.sock"
+    unsafe { syscall(SYS_unlink, path.utf8) }
+    let sa: u8[110]
+    let salen = unsafe { unix_sockaddr_len(path) }
+    unsafe { unix_sockaddr_fill(sa, path) }
+    let lsn = unsafe { syscall(SYS_socket, 1, 1, 0) }
     unsafe {
-        syscall(SYS_unlink, path.utf8)
-        let sa: u8[110]
-        let salen = unix_sockaddr_len(path)
-        unix_sockaddr_fill(sa, path)
-        let lsn = syscall(SYS_socket, 1, 1, 0)
         assert(lsn >= 0)
         assert(syscall(SYS_bind, lsn, sa, salen) >= 0)
         assert(syscall(SYS_listen, lsn, 4) >= 0)
-
-        let ping: u8[4]
+    }
+    let ping: u8[4]
+    unsafe {
         ping[0] = 'p'
         ping[1] = 'i'
         ping[2] = 'n'
         ping[3] = 'g'
-        let pid = syscall(SYS_fork)
     }
+    let pid = unsafe { syscall(SYS_fork) }
     if pid == 0 {
         let c = unix_connect(path)
         unsafe {
@@ -87,21 +88,22 @@ test "bytes sent through a unix socket reach the peer and its reply comes back" 
 }
 
 test "tcp_connect_ipv4 reaches a loopback listener on the port it was given" {
+    let lsn = unsafe { syscall(SYS_socket, 2, 1, 0) }
+    unsafe { assert(lsn >= 0) }
+    let sa: u8[16]
     unsafe {
-        let lsn = syscall(SYS_socket, 2, 1, 0)
-        assert(lsn >= 0)
-        let sa: u8[16]
         sa[0] = 2
         assert(syscall(SYS_bind, lsn, sa, 16) >= 0)
         assert(syscall(SYS_listen, lsn, 4) >= 0)
-        let bound: u8[16]
-        let blen: i64[1]
+    }
+    let bound: u8[16]
+    let blen: i64[1]
+    unsafe {
         *(blen as *u32) = 16
         assert(syscall(SYS_getsockname, lsn, bound, blen) >= 0)
-        let port = bound[2] * 256 + bound[3]
-
-        let pid = syscall(SYS_fork)
     }
+    let port = unsafe { bound[2] * 256 + bound[3] }
+    let pid = unsafe { syscall(SYS_fork) }
     if pid == 0 {
         let c = tcp_connect_ipv4(0x7f000001, port)
         unsafe {

@@ -114,18 +114,17 @@ fn arp_reply(buf) {
         if *((buf + 41) as *u8) != 0x0F { return }
     }
 
+    let cm0 = unsafe { *((buf + 6) as *u8) }
+    let cm1 = unsafe { *((buf + 7) as *u8) }
+    let cm2 = unsafe { *((buf + 8) as *u8) }
+    let cm3 = unsafe { *((buf + 9) as *u8) }
+    let cm4 = unsafe { *((buf + 10) as *u8) }
+    let cm5 = unsafe { *((buf + 11) as *u8) }
+    let ci0 = unsafe { *((buf + 28) as *u8) }
+    let ci1 = unsafe { *((buf + 29) as *u8) }
+    let ci2 = unsafe { *((buf + 30) as *u8) }
+    let ci3 = unsafe { *((buf + 31) as *u8) }
     unsafe {
-        let cm0 = *((buf + 6) as *u8)
-        let cm1 = *((buf + 7) as *u8)
-        let cm2 = *((buf + 8) as *u8)
-        let cm3 = *((buf + 9) as *u8)
-        let cm4 = *((buf + 10) as *u8)
-        let cm5 = *((buf + 11) as *u8)
-        let ci0 = *((buf + 28) as *u8)
-        let ci1 = *((buf + 29) as *u8)
-        let ci2 = *((buf + 30) as *u8)
-        let ci3 = *((buf + 31) as *u8)
-
         *(buf as *u8) = cm0
         *((buf + 1) as *u8) = cm1
         *((buf + 2) as *u8) = cm2
@@ -171,24 +170,22 @@ fn arp_reply(buf) {
 }
 
 fn send_synack(txbuf, rxbuf) {
-    unsafe {
-        let cm0 = *((rxbuf + 6) as *u8)
-        let cm1 = *((rxbuf + 7) as *u8)
-        let cm2 = *((rxbuf + 8) as *u8)
-        let cm3 = *((rxbuf + 9) as *u8)
-        let cm4 = *((rxbuf + 10) as *u8)
-        let cm5 = *((rxbuf + 11) as *u8)
-        let ci0 = *((rxbuf + 26) as *u8)
-        let ci1 = *((rxbuf + 27) as *u8)
-        let ci2 = *((rxbuf + 28) as *u8)
-        let ci3 = *((rxbuf + 29) as *u8)
-        let cp0 = *((rxbuf + 34) as *u8)
-        let cp1 = *((rxbuf + 35) as *u8)
-        let cs0 = *((rxbuf + 38) as *u8)
-        let cs1 = *((rxbuf + 39) as *u8)
-        let cs2 = *((rxbuf + 40) as *u8)
-        let cs3 = *((rxbuf + 41) as *u8)
-    }
+    let cm0 = unsafe { *((rxbuf + 6) as *u8) }
+    let cm1 = unsafe { *((rxbuf + 7) as *u8) }
+    let cm2 = unsafe { *((rxbuf + 8) as *u8) }
+    let cm3 = unsafe { *((rxbuf + 9) as *u8) }
+    let cm4 = unsafe { *((rxbuf + 10) as *u8) }
+    let cm5 = unsafe { *((rxbuf + 11) as *u8) }
+    let ci0 = unsafe { *((rxbuf + 26) as *u8) }
+    let ci1 = unsafe { *((rxbuf + 27) as *u8) }
+    let ci2 = unsafe { *((rxbuf + 28) as *u8) }
+    let ci3 = unsafe { *((rxbuf + 29) as *u8) }
+    let cp0 = unsafe { *((rxbuf + 34) as *u8) }
+    let cp1 = unsafe { *((rxbuf + 35) as *u8) }
+    let cs0 = unsafe { *((rxbuf + 38) as *u8) }
+    let cs1 = unsafe { *((rxbuf + 39) as *u8) }
+    let cs2 = unsafe { *((rxbuf + 40) as *u8) }
+    let cs3 = unsafe { *((rxbuf + 41) as *u8) }
 
     let client_seq = (cs0 << 24) | (cs1 << 16) | (cs2 << 8) | cs3
     let ack = client_seq + 1
@@ -209,9 +206,10 @@ fn send_synack(txbuf, rxbuf) {
         *((txbuf + 11) as *u8) = 0x56
         *((txbuf + 12) as *u8) = 0x08
         *((txbuf + 13) as *u8) = 0x00
-
-        // IPv4 header
-        let ip = txbuf + 14
+    }
+    // IPv4 header
+    let ip = unsafe { txbuf + 14 }
+    unsafe {
         *(ip as *u8) = 0x45
         *((ip + 1) as *u8) = 0
     }
@@ -230,9 +228,10 @@ fn send_synack(txbuf, rxbuf) {
         *((ip + 17) as *u8) = ci1
         *((ip + 18) as *u8) = ci2
         *((ip + 19) as *u8) = ci3
-
-        // TCP header
-        let tcp = txbuf + 34
+    }
+    // TCP header
+    let tcp = unsafe { txbuf + 34 }
+    unsafe {
         *(tcp as *u8) = 0x00
         *((tcp + 1) as *u8) = 22
         *((tcp + 2) as *u8) = cp0
@@ -290,24 +289,20 @@ fn efi_main() -> i64 {
     for {
         let n = rx_poll(rxbuf)
         if n > 0 {
-            unsafe {
-                let et0 = *((rxbuf + 12) as *u8)
-                let et1 = *((rxbuf + 13) as *u8)
-            }
+            let et0 = unsafe { *((rxbuf + 12) as *u8) }
+            let et1 = unsafe { *((rxbuf + 13) as *u8) }
 
             if et0 == 0x08 && et1 == 0x06 {
                 arp_reply(rxbuf)
             }
 
             if et0 == 0x08 && et1 == 0x00 {
-                unsafe { let ip_proto = *((rxbuf + 23) as *u8) }
+                let ip_proto = unsafe { *((rxbuf + 23) as *u8) }
                 if ip_proto == 6 {
-                    unsafe {
-                        let dphi = *((rxbuf + 36) as *u8)
-                        let dplo = *((rxbuf + 37) as *u8)
-                    }
+                    let dphi = unsafe { *((rxbuf + 36) as *u8) }
+                    let dplo = unsafe { *((rxbuf + 37) as *u8) }
                     if dphi == 0x00 && dplo == 22 {
-                        unsafe { let flags = *((rxbuf + 47) as *u8) }
+                        let flags = unsafe { *((rxbuf + 47) as *u8) }
                         if flags & 0x02 == 0x02 {
                             serial_print("SYN received\n")
                             send_synack(txbuf, rxbuf)

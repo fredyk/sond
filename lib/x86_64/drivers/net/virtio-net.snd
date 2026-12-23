@@ -118,19 +118,17 @@ fn tx_send_legacy(buf: i64, len: i64) {
 fn rx_poll_legacy(out_buf: i64) -> i64 {
     let avail_off = 16 * QSZ
     let used_off = rx_desc + (avail_off + 4 + QSZ * 2 + PAGE - 1) / PAGE * PAGE
-    unsafe { let cur = *((used_off + 2) as *u16) }
+    let cur = unsafe { *((used_off + 2) as *u16) }
     if cur == rx_used_seen {
         0
     } else {
         let ei = (cur - 1) & (QSZ - 1)
-        unsafe {
-            let desc_id = *((used_off + 4 + ei * 8) as *u16)
-            let used_len = *((used_off + 4 + ei * 8 + 4) as *u32)
-            let buf_addr = *((rx_desc + desc_id * 16) as *i64)
-            let flen = used_len - 10
-            let mut i = 0
-            for i < flen { *((out_buf + i) as *u8) = *((buf_addr + 10 + i) as *u8); i = i + 1 }
-        }
+        let desc_id = unsafe { *((used_off + 4 + ei * 8) as *u16) }
+        let used_len = unsafe { *((used_off + 4 + ei * 8 + 4) as *u32) }
+        let buf_addr = unsafe { *((rx_desc + desc_id * 16) as *i64) }
+        let flen = unsafe { used_len - 10 }
+        let mut i = 0
+        unsafe { for i < flen { *((out_buf + i) as *u8) = *((buf_addr + 10 + i) as *u8); i = i + 1 } }
         rx_used_seen = cur
         post_rx_legacy(buf_addr)
         flen
@@ -168,7 +166,7 @@ fn tx_send_modern(buf: i64, len: i64) {
     }
 }
 fn rx_poll_modern(out_buf: i64) -> i64 {
-    unsafe { let cur = *((rx_used + 2) as *u16) }
+    let cur = unsafe { *((rx_used + 2) as *u16) }
     if cur == rx_used_seen {
         // VirtualBox's transitional virtio device only pulls from the RX queue when
         // notified: the single notify at init is not enough to deliver UNSOLICITED
@@ -182,14 +180,12 @@ fn rx_poll_modern(out_buf: i64) -> i64 {
         0
     } else {
         let ei = (cur - 1) & (QSZ - 1)
-        unsafe {
-            let desc_id = *((rx_used + 4 + ei * 8) as *u32)
-            let used_len = *((rx_used + 4 + ei * 8 + 4) as *u32)
-            let buf_addr = *((rx_desc + desc_id * 16) as *i64)
-            let flen = used_len - 12
-            let mut i = 0
-            for i < flen { *((out_buf + i) as *u8) = *((buf_addr + 12 + i) as *u8); i = i + 1 }
-        }
+        let desc_id = unsafe { *((rx_used + 4 + ei * 8) as *u32) }
+        let used_len = unsafe { *((rx_used + 4 + ei * 8 + 4) as *u32) }
+        let buf_addr = unsafe { *((rx_desc + desc_id * 16) as *i64) }
+        let flen = unsafe { used_len - 12 }
+        let mut i = 0
+        unsafe { for i < flen { *((out_buf + i) as *u8) = *((buf_addr + 12 + i) as *u8); i = i + 1 } }
         rx_used_seen = cur
         post_rx_modern(buf_addr)
         flen
@@ -227,11 +223,13 @@ fn setup_q_modern(qi: i64) {
     unsafe {
         *((common + 22) as *u16) = qi
         QSZ = *((common + 24) as *u16)
-        let d = alloc_zero(16 * QSZ)
-        let av = alloc_zero(6 + 2 * QSZ)
-        let us = alloc_zero(6 + 8 * QSZ)
-        wr64(common + 32, d) wr64(common + 40, av) wr64(common + 48, us)
-        let qn = *((common + 30) as *u16)
+    }
+    let d = unsafe { alloc_zero(16 * QSZ) }
+    let av = unsafe { alloc_zero(6 + 2 * QSZ) }
+    let us = unsafe { alloc_zero(6 + 8 * QSZ) }
+    unsafe { wr64(common + 32, d) wr64(common + 40, av) wr64(common + 48, us) }
+    let qn = unsafe { *((common + 30) as *u16) }
+    unsafe {
         *((common + 28) as *u16) = 1 // queue_enable
     }
     if qi == 0 { rx_desc = d rx_avail = av rx_used = us rx_qnotify = qn }

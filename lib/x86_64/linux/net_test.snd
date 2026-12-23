@@ -66,10 +66,9 @@ test "bytes sent over TCP loopback arrive unchanged" {
     unsafe {
         *(salen as *u32) = 16
         assert(syscall(SYS_getsockname, s, sa, salen) >= 0)
-        let port = sockaddr_in_port(sa)
-
-        let pid = syscall(SYS_fork)
     }
+    let port = unsafe { sockaddr_in_port(sa) }
+    let pid = unsafe { syscall(SYS_fork) }
     if pid == 0 {
         let cfd = sock(AF_INET, SOCK_STREAM, 0)
         let ca: i64[2]
@@ -149,18 +148,18 @@ test "a datagram sent to a bound socket comes back with its sender" {
     unsafe {
         *(salen as *u32) = 16
         assert(syscall(SYS_getsockname, srv, sa, salen) >= 0)
-        let port = sockaddr_in_port(sa)
-
-        let cfd = sock(AF_INET, SOCK_DGRAM, 0)
-        assert(cfd >= 0)
-        let cli: Sock = cfd
+    }
+    let port = unsafe { sockaddr_in_port(sa) }
+    let cfd = unsafe { sock(AF_INET, SOCK_DGRAM, 0) }
+    unsafe { assert(cfd >= 0) }
+    let cli: Sock = cfd
+    unsafe {
         sockaddr_in_build(sa, 0x7f000001, port)
         assert_eq(sendto_sock(cli, PAYLOAD.utf8, 22, 0, sa, 16), 22)
-
-        // The sender's address is written back into `sa`, which is what a server needs to reply.
-        let from: i64[2]
-        *(salen as *u32) = 16
     }
+    // The sender's address is written back into `sa`, which is what a server needs to reply.
+    let from: i64[2]
+    unsafe { *(salen as *u32) = 16 }
     assert_eq(recvfrom_sock(srv, buf, 64, 0, from, salen), 22)
     assert_eq(bytes_eq(buf, PAYLOAD.utf8, 22), 1)
     assert_eq(sockaddr_in_ip(from), 0x7f000001)

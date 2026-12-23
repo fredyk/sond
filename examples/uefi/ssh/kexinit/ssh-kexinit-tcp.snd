@@ -15,21 +15,33 @@ fn efi_main() -> i64 {
     // Build the SSH banner: "SSH-2.0-Sond_0.1\r\n" (18 bytes)
     let banner = alloc(18)
     unsafe {
-        *(banner as *u8) = 'S'; *((banner + 1) as *u8) = 'S'; *((banner + 2) as *u8) = 'H'
-        *((banner + 3) as *u8) = '-'; *((banner + 4) as *u8) = '2'; *((banner + 5) as *u8) = '.'
-        *((banner + 6) as *u8) = '0'; *((banner + 7) as *u8) = '-'; *((banner + 8) as *u8) = 'S'
-        *((banner + 9) as *u8) = 'o'; *((banner + 10) as *u8) = 'n'; *((banner + 11) as *u8) = 'd'
-        *((banner + 12) as *u8) = '_'; *((banner + 13) as *u8) = '0'; *((banner + 14) as *u8) = '.'
-        *((banner + 15) as *u8) = '1'; *((banner + 16) as *u8) = 0x0D; *((banner + 17) as *u8) = 0x0A
-
-        // Build the KEXINIT SSH binary packet (192 bytes)
-        // SSH binary packet header: uint32 packet_length, byte padding_length
-        // packet_length = 1 + payload_len(182) + padding_len(5) = 188
-        // (4 + 188) = 192, multiple of 8, >= 16. padding_len = 5 >= 4.
-        let pk = alloc(256)
+        *(banner as *u8) = 'S'
+        *((banner + 1) as *u8) = 'S'
+        *((banner + 2) as *u8) = 'H'
+        *((banner + 3) as *u8) = '-'
+        *((banner + 4) as *u8) = '2'
+        *((banner + 5) as *u8) = '.'
+        *((banner + 6) as *u8) = '0'
+        *((banner + 7) as *u8) = '-'
+        *((banner + 8) as *u8) = 'S'
+        *((banner + 9) as *u8) = 'o'
+        *((banner + 10) as *u8) = 'n'
+        *((banner + 11) as *u8) = 'd'
+        *((banner + 12) as *u8) = '_'
+        *((banner + 13) as *u8) = '0'
+        *((banner + 14) as *u8) = '.'
+        *((banner + 15) as *u8) = '1'
+        *((banner + 16) as *u8) = 0x0D
+        *((banner + 17) as *u8) = 0x0A
+    }
+    // Build the KEXINIT SSH binary packet (192 bytes)
+    // SSH binary packet header: uint32 packet_length, byte padding_length
+    // packet_length = 1 + payload_len(182) + padding_len(5) = 188
+    // (4 + 188) = 192, multiple of 8, >= 16. padding_len = 5 >= 4.
+    let pk = unsafe { alloc(256) }
+    unsafe {
         tb32(pk, 188)
         *((pk + 4) as *u8) = 5
-
         // Payload starts at pk+5
         // SSH_MSG_KEXINIT = 20
         *((pk + 5) as *u8) = 20

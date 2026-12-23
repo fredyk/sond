@@ -257,7 +257,7 @@ test "pkg: get fetches the module, caches it under the frozen hash, and skips th
     assert_eq(h_fexists(f3), 0)
     // año.snd content is the served body, byte for byte
     let fbuf = heap_alloc(4096)
-    unsafe { let flen = read_file(ptr_from_int(f1, 4096), fbuf, 4096) }
+    let flen = unsafe { read_file(ptr_from_int(f1, 4096), fbuf, 4096) }
     assert(flen > 0)
     let want: string = "fn añadir() -> i64 { 42 }\n"
     assert_eq(bytes_eq(bytes_from_raw(fbuf[0:flen]), pkg_bytes_of(want.utf8)), 1)
@@ -311,7 +311,9 @@ test "pkg: a module half written never appears under the hash name" {
         *((r1 + 8) as *i64) = d1.utf8
         *((r1 + 16) as *i64) = 3
         recs[0] = r1
-        let r2 = pkg_alloc(24)
+    }
+    let r2 = unsafe { pkg_alloc(24) }
+    unsafe {
         *(r2 as *i64) = p2.utf8
         *((r2 + 8) as *i64) = d2.utf8
         *((r2 + 16) as *i64) = 3

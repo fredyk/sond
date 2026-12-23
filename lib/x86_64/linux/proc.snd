@@ -13,8 +13,8 @@ unsafe
 include "syscall-nums.snd"
 
 fn run(path: i64, argv: i64) -> i64 {
-    unsafe {
-        let child = fork(path, argv) {
+    let child = unsafe {
+        fork(path, argv) {
             unsafe {
                 syscall(SYS_execve, path, argv, 0)
                 syscall(SYS_exit, 127)

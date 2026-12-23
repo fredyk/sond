@@ -43,21 +43,24 @@ test "net6: an IPv6 loopback round trip over ::1" {
     unsafe {
         for i < 16 { *((n6_addr + i) as *u8) = 0; i = i + 1 }
         *((n6_addr + 15) as *u8) = 1                       // ::1
-        // Port 0: the kernel picks a free one, read back with getsockname. A fixed port that some
-        // other process owns would make bind fail and the client talk to that process instead.
-        let sfd = sock(AF_INET6, SOCK_STREAM, 0)
+    }
+    // Port 0: the kernel picks a free one, read back with getsockname. A fixed port that some
+    // other process owns would make bind fail and the client talk to that process instead.
+    let sfd = unsafe { sock(AF_INET6, SOCK_STREAM, 0) }
+    unsafe {
         assert(sfd >= 0)
         set_reuseaddr(sfd)
         sockaddr_in6_build(n6_sa, n6_addr, 0)
         assert_eq(bind_sock(sfd, n6_sa, 28), 0)
         assert_eq(listen_sock(sfd, 4), 0)
-        let alen: i64[1]
+    }
+    let alen: i64[1]
+    unsafe {
         *(alen as *u32) = 28
         assert(syscall(SYS_getsockname, sfd, n6_sa, alen) >= 0)
-        let port = sockaddr_in6_port(n6_sa)
-
-        let pid = syscall(SYS_fork)
     }
+    let port = unsafe { sockaddr_in6_port(n6_sa) }
+    let pid = unsafe { syscall(SYS_fork) }
     if pid == 0 {
         let cfd = sock(AF_INET6, SOCK_STREAM, 0)
         let ca: i64[4]

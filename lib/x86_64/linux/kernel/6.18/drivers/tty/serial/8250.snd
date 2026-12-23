@@ -106,7 +106,7 @@ pub fn serial8250_putc(c: i64) {
 pub fn serial8250_puts(s: i64) {
     let mut i = 0
     for {
-        unsafe { let ch = *((s + i) as *u8) }
+        let ch = unsafe { *((s + i) as *u8) }
         if ch == 0 {
             break
         }

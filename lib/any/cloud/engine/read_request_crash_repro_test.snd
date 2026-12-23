@@ -7,7 +7,7 @@
 //   read(4, "GET /_ping HTTP/1.1\r\nHost: docker\r\nUser-Agent: curl/8.14.1\r\nAccept: */*\r\n\r\n", 4096) = 75
 //   --- SIGSEGV {si_signo=SIGSEGV, si_code=SI_KERNEL, si_addr=NULL} ---
 // Variants 1 to 4 (a helper returning *Bytes that reads into a u8[4096] stack buffer and loops on
-// a completion check) pass on a Linux x86_64 host: the read loop alone is not the trigger. Variants 5 to 9 call
+// a completion check) pass on a Linux x86_64 host: the read loop alone is not the trigger. Variants 5 to 10 call
 // the real functions of lib/any/cloud/engine/server.snd one step further each, over a socketpair
 // (no fork, no listener), so the first variant that dies names the step. The same shape is behind
 // the bug of lib/any/cloud/docker_request_reply_repro_test.snd. Each test runs in its own child,
@@ -25,18 +25,18 @@ let RR_REQ: string = "GET /_ping HTTP/1.1\r\nHost: docker\r\nUser-Agent: curl/8.
 fn rr_loaded() -> fd {
     let sv: u8[8]
     for i in 0..8 { sv[i] = 0 }
+    unsafe { if syscall(SYS_socketpair, 1, 1, 0, sv) < 0 { return fd_from_int(0 - 1) } }
+    let a = unsafe { sv[0] | (sv[1] << 8) }
+    let b = unsafe { sv[4] | (sv[5] << 8) }
+    let req = unsafe { bytes_from_str(RR_REQ) }
     unsafe {
-        if syscall(SYS_socketpair, 1, 1, 0, sv) < 0 { return fd_from_int(0 - 1) }
-        let a = sv[0] | (sv[1] << 8)
-        let b = sv[4] | (sv[5] << 8)
-        let req = bytes_from_str(RR_REQ)
         unix_send_all(fd_from_int(b), bytes_data(req), bytes_len(req))
         syscall(SYS_close, b)
     }
     fd_from_int(a)
 }
 
-// Variant 1: one read, no loop.
+// Variant 1, one read and no loop, is the function written inside its test below.
 
 // Variant 2: loop until the stream ends; the condition is a plain flag.
 fn rr_read_to_end(f: fd) -> *Bytes {
@@ -193,7 +193,7 @@ fn rr_answer_ifexpr(e: Engine, f: fd) -> *Bytes {
     resp
 }
 
-// The same with an `if` statement assigning a mutable local.
+// Variant 13, the same with an `if` statement assigning a mutable local, is written inside its test.
 
 test "variant 11: the if-expression body, Engine bound to a local first" {
     let e = engine_new()
@@ -231,23 +231,21 @@ test "variant 13: the if-statement body, engine_new() passed straight as the arg
 fn rr_loaded_open_peer() -> fd {
     let sv: u8[8]
     for i in 0..8 { sv[i] = 0 }
+    unsafe { if syscall(SYS_socketpair, 1, 1, 0, sv) < 0 { return fd_from_int(0 - 1) } }
+    let a = unsafe { sv[0] | (sv[1] << 8) }
+    let b = unsafe { sv[4] | (sv[5] << 8) }
+    let req = unsafe { bytes_from_str(RR_REQ) }
     unsafe {
-        if syscall(SYS_socketpair, 1, 1, 0, sv) < 0 { return fd_from_int(0 - 1) }
-        let a = sv[0] | (sv[1] << 8)
-        let b = sv[4] | (sv[5] << 8)
-        let req = bytes_from_str(RR_REQ)
         unix_send_all(fd_from_int(b), bytes_data(req), bytes_len(req))
         syscall(SYS_shutdown, b, 1)
     }
     fd_from_int(a)
 }
 
-// engine_serve_one's tail as written: the if-expression result, then
-// unix_send_all(f, bytes_data(resp), bytes_len(resp)) with the calls straight in the arguments.
-
-// The same, with the slice and the length bound to locals before the call.
-
-// The whole engine_serve_one body inline: the if-expression in the same function as the send.
+// Variants 14 to 16 write the reply as engine_serve_one does, each with its function written
+// inside its test: 14 passes bytes_data(resp) and bytes_len(resp) straight to unix_send_all, 15
+// binds the slice and the length to locals first, and 16 is the whole engine_serve_one body
+// inline, the if-expression in the same function as the send.
 
 test "variant 14: the reply sent with bytes_data(resp) straight in the arguments" {
     let e = engine_new()

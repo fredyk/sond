@@ -35,17 +35,21 @@ fn setup_q(qi: i64) {
     unsafe {
         *((common + 22) as *u16) = qi
         QSZ = *((common + 24) as *u16)
-        let d = alloc(16 * QSZ) let av = alloc(6 + 2 * QSZ) let us = alloc(6 + 8 * QSZ)
-        let mut z = 0
+    }
+    let d = unsafe { alloc(16 * QSZ) }
+    let av = unsafe { alloc(6 + 2 * QSZ) }
+    let us = unsafe { alloc(6 + 8 * QSZ) }
+    let mut z = 0
+    unsafe {
         for z < 16 * QSZ { *((d + z) as *u8) = 0;  z = z + 1 }
         z = 0
         for z < 6 + 2 * QSZ { *((av + z) as *u8) = 0;  z = z + 1 }
         z = 0
         for z < 6 + 8 * QSZ { *((us + z) as *u8) = 0;  z = z + 1 }
         wr64(common + 32, d) wr64(common + 40, av) wr64(common + 48, us)
-        let qn = *((common + 30) as *u16)
-        *((common + 28) as *u16) = 1
     }
+    let qn = unsafe { *((common + 30) as *u16) }
+    unsafe { *((common + 28) as *u16) = 1 }
     if qi == 0 { rxd = d rxa = av rxu = us rxn = qn } else { txd = d txa = av txu = us txn = qn }
 }
 
@@ -94,26 +98,35 @@ fn efi_main() -> i64 {
 
     // Modern init: reset/ACK/DRIVER, accept VIRTIO_F_VERSION_1, FEATURES_OK.
     unsafe {
-        *((common + 20) as *u8) = 0; *((common + 20) as *u8) = 1; *((common + 20) as *u8) = 3
-        *((common + 8) as *u32) = 1; *((common + 12) as *u32) = 1; *((common + 8) as *u32) = 0; *((common + 12) as *u32) = 0
+        *((common + 20) as *u8) = 0
+        *((common + 20) as *u8) = 1
+        *((common + 20) as *u8) = 3
+        *((common + 8) as *u32) = 1
+        *((common + 12) as *u32) = 1
+        *((common + 8) as *u32) = 0
+        *((common + 12) as *u32) = 0
         *((common + 20) as *u8) = 11
         setup_q(0) setup_q(1)
         *((common + 20) as *u8) = 15 // DRIVER_OK
-
-        // Post 4 RX buffers and hand them to the device.
-        let mut k = 0
+    }
+    // Post 4 RX buffers and hand them to the device.
+    let mut k = 0
+    unsafe {
         for k < 4 { post_rx(alloc(2048), k)  k = k + 1 }
         asm("mfence")
         *((rxa + 2) as *u16) = 4
         *((notify_base + rxn * notify_mult) as *u16) = 0
-
-        // Build an ARP request (42 bytes) after a 12-byte modern virtio_net_hdr.
-        let tb = alloc(1600)
-        let mut z = 0
-        for z < 12 { *((tb + z) as *u8) = 0;  z = z + 1 }
-        let p = tb + 12
+    }
+    // Build an ARP request (42 bytes) after a 12-byte modern virtio_net_hdr.
+    let tb = unsafe { alloc(1600) }
+    let mut z = 0
+    unsafe { for z < 12 { *((tb + z) as *u8) = 0;  z = z + 1 } }
+    let p = unsafe { tb + 12 }
+    unsafe {
         for z < 6 { *((p + z) as *u8) = 0xff;  z = z + 1 } // dst = broadcast
-        *((p + 6) as *u8) = 0x52; *((p + 7) as *u8) = 0x54; *((p + 8) as *u8) = 0x00
+        *((p + 6) as *u8) = 0x52
+        *((p + 7) as *u8) = 0x54
+        *((p + 8) as *u8) = 0x00
     }
     unsafe {
         *((p + 9) as *u8) = 0x12; *((p + 10) as *u8) = 0x34; *((p + 11) as *u8) = 0x56 // src MAC
@@ -149,10 +162,8 @@ fn efi_main() -> i64 {
         }
     }
     if got == 1 {
-        unsafe {
-            let bi = *((rxd + 0) as *i64)
-            let et = (*((bi + 12 + 12) as *u8) << 8) | *((bi + 12 + 13) as *u8)
-        }
+        let bi = unsafe { *((rxd + 0) as *i64) }
+        let et = unsafe { (*((bi + 12 + 12) as *u8) << 8) | *((bi + 12 + 13) as *u8) }
         print("received a frame, ethertype=") print_int(et) print("\r\n")
         if et == 2054 { print("PASS: got the ARP reply (0x0806); RX+TX both work\r\n") }
         else { print("FAIL: unexpected ethertype\r\n") }

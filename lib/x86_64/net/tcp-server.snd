@@ -198,19 +198,26 @@ pub fn tcp_poll(out: i64) -> i64 {
         if *((r + 23) as *u8) != 6 { return 0 }
         if *((r + 30) as *u8) != T_B0 || *((r + 31) as *u8) != T_B1 || *((r + 32) as *u8) != T_B2 || *((r + 33) as *u8) != T_B3 { return 0 }
         if tg16(r + 36) != 22 { return 0 }
-        let fl = *((r + 47) as *u8)
     }
+    let fl = unsafe { *((r + 47) as *u8) }
     let tg32 = fn(a: i64) -> i64 {
         unsafe { (*(a as *u8) << 24) | (*((a + 1) as *u8) << 16) | (*((a + 2) as *u8) << 8) | *((a + 3) as *u8) }
     }
     let ts = tg32(r + 38)
+    let thl = unsafe { (*((r + 46) as *u8) >> 4) * 4 }
+    let dlen = unsafe { (tg16(r + 16) - 20) - thl }
     unsafe {
-        let thl = (*((r + 46) as *u8) >> 4) * 4
-        let dlen = (tg16(r + 16) - 20) - thl
         // Record the peer from this segment.
-        t_pm0 = *((r + 6) as *u8); t_pm1 = *((r + 7) as *u8); t_pm2 = *((r + 8) as *u8)
-        t_pm3 = *((r + 9) as *u8); t_pm4 = *((r + 10) as *u8); t_pm5 = *((r + 11) as *u8)
-        t_pi0 = *((r + 26) as *u8); t_pi1 = *((r + 27) as *u8); t_pi2 = *((r + 28) as *u8); t_pi3 = *((r + 29) as *u8)
+        t_pm0 = *((r + 6) as *u8)
+        t_pm1 = *((r + 7) as *u8)
+        t_pm2 = *((r + 8) as *u8)
+        t_pm3 = *((r + 9) as *u8)
+        t_pm4 = *((r + 10) as *u8)
+        t_pm5 = *((r + 11) as *u8)
+        t_pi0 = *((r + 26) as *u8)
+        t_pi1 = *((r + 27) as *u8)
+        t_pi2 = *((r + 28) as *u8)
+        t_pi3 = *((r + 29) as *u8)
     }
     t_pport = tg16(r + 34)
     if (fl & 2) == 2 && (fl & 16) == 0 {

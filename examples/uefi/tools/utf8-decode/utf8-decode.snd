@@ -11,7 +11,7 @@
 unsafe
 
 fn utf8_next(buf: i64, pos: i64, out_bytes: i64) -> i64 {
-    unsafe { let mut b0 = *((buf + pos) as *u8) }
+    let mut b0 = unsafe { *((buf + pos) as *u8) }
     let mut codepoint = 0
     let mut nbytes = 1
 
@@ -20,24 +20,20 @@ fn utf8_next(buf: i64, pos: i64, out_bytes: i64) -> i64 {
         nbytes = 1
     } else {
         if b0 & 0xE0 == 0xC0 {
-            unsafe { let mut b1 = *((buf + pos + 1) as *u8) }
+            let mut b1 = unsafe { *((buf + pos + 1) as *u8) }
             codepoint = (b0 & 0x1F) << 5 | b1 & 0x3F
             nbytes = 2
         } else {
             if b0 & 0xF0 == 0xE0 {
-                unsafe {
-                    let mut b1 = *((buf + pos + 1) as *u8)
-                    let mut b2 = *((buf + pos + 2) as *u8)
-                }
+                let mut b1 = unsafe { *((buf + pos + 1) as *u8) }
+                let mut b2 = unsafe { *((buf + pos + 2) as *u8) }
                 codepoint = (b0 & 0x0F) << 10 | (b1 & 0x3F) << 4 | b2 & 0x3F
                 nbytes = 3
             } else {
                 if b0 & 0xF8 == 0xF0 {
-                    unsafe {
-                        let mut b1 = *((buf + pos + 1) as *u8)
-                        let mut b2 = *((buf + pos + 2) as *u8)
-                        let mut b3 = *((buf + pos + 3) as *u8)
-                    }
+                    let mut b1 = unsafe { *((buf + pos + 1) as *u8) }
+                    let mut b2 = unsafe { *((buf + pos + 2) as *u8) }
+                    let mut b3 = unsafe { *((buf + pos + 3) as *u8) }
                     codepoint = (b0 & 0x07) << 15 | (b1 & 0x3F) << 10 | (b2 & 0x3F) << 4 | b3 & 0x3F
                     nbytes = 4
                 }

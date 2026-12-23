@@ -39,17 +39,15 @@ fn efi_main() -> i64 {
     unsafe {
         *((pkt + 12) as *u8) = 8
         *((pkt + 13) as *u8) = 0
-
         // Hardcode IP src 0xC0A80101 at offset 26 (be32)
         *((pkt + 26) as *u8) = 192
         *((pkt + 27) as *u8) = 168
         *((pkt + 28) as *u8) = 1
         *((pkt + 29) as *u8) = 1
-
-        // Read ethertype back: reconstruct be16 from two bytes
-        let mut hi = *((pkt + 12) as *u8)
-        let mut lo = *((pkt + 13) as *u8)
     }
+    // Read ethertype back: reconstruct be16 from two bytes
+    let mut hi = unsafe { *((pkt + 12) as *u8) }
+    let mut lo = unsafe { *((pkt + 13) as *u8) }
     let mut ethertype = hi << 8 | lo
 
     // Check if ethertype is 0x0800
@@ -58,12 +56,10 @@ fn efi_main() -> i64 {
     }
 
     // Read IP src back: reconstruct be32 from four bytes
-    unsafe {
-        let mut b0 = *((pkt + 26) as *u8)
-        let mut b1 = *((pkt + 27) as *u8)
-        let mut b2 = *((pkt + 28) as *u8)
-        let mut b3 = *((pkt + 29) as *u8)
-    }
+    let mut b0 = unsafe { *((pkt + 26) as *u8) }
+    let mut b1 = unsafe { *((pkt + 27) as *u8) }
+    let mut b2 = unsafe { *((pkt + 28) as *u8) }
+    let mut b3 = unsafe { *((pkt + 29) as *u8) }
     let mut ip_src = b0 << 24 | b1 << 16 | b2 << 8 | b3
 
     serial_int(ip_src)

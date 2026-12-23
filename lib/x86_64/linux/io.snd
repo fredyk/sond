@@ -163,7 +163,7 @@ fn splice_pump(fd_in: i64, fd_out: i64, pipefd: i32[2], n: i64) -> i64 {
         // POLLOUT poll before the call is not enough: splice can still try to write
         // more than the free space and block. So on EAGAIN, wait, bounded, for the
         // output to become writable and retry.
-        unsafe { let w = syscall(SYS_splice, rd, 0, fd_out, 0, moved - out, 7) }
+        let w = unsafe { syscall(SYS_splice, rd, 0, fd_out, 0, moved - out, 7) }
         if w == 0 - 11 {
             let pfd: i64[1]
             pollfd_set(pfd, 0, fd_from_int(fd_out), POLLOUT)

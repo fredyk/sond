@@ -70,7 +70,7 @@ fn build_dns_query(buf: i64, hostname: i64, query_id: i64) -> i64 {
     // Parse hostname into labels separated by dots and encode each
     // hostname is like "example.com" (null-terminated)
     let mut start = hostname
-    unsafe { let mut dot = *(hostname as *u8) }
+    let mut dot = unsafe { *(hostname as *u8) }
     let mut first = 1
 
     for {
