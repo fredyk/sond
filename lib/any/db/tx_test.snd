@@ -15,6 +15,7 @@ let mut slept = 0
 let mut savepoints = 0
 let mut locked = 0
 let mut statements = 0
+let mut keys_seen = 0
 
 impl Tx for host {
     fn tx_begin(conn: i64, isolation: i64) -> i64 {
@@ -47,7 +48,21 @@ impl Tx for host {
     }
     fn tx_lock_row(tx: i64, sql: string, key: i64, mode: i64) -> i64 {
         locked = locked + 1
+        keys_seen = keys_seen * 100 + (key + 50)
+        if key < 0 { return 0 - 1 }
         key * 10 + mode
+    }
+    fn tx_rows_ordered(tx: i64, sql: string, keys: i64[], mode: i64, out: i64[]) -> i64 {
+        let mut locked = 0
+        let mut at = tx_key_after(keys, 0, true)
+        for at >= 0 && at < keys.len {
+            let k = keys[at]
+            let got = tx_lock_row(tx, sql, k, mode)
+            if got != 0 - 1 { locked = locked + 1 }
+            tx_spread(keys, k, got, out)
+            at = tx_key_after(keys, k, false)
+        }
+        locked
     }
     fn tx_exec(tx: i64, sql: string, args: i64[]) -> i64 {
         statements = statements + 1
@@ -139,4 +154,39 @@ test "tx: a lost race is retried after a wait, and the driver sees locks, statem
     assert_eq(savepoints, 33)
     assert_eq(tag_of(stock(5, 1)), 0)
     assert_eq(savepoints, 144)
+}
+
+test "tx: tx_rows_ordered locks each key once, smallest first, and answers how many it locked" {
+    locked = 0
+    keys_seen = 0
+    let keys: i64[4]
+    keys[0] = 5
+    keys[1] = 3
+    keys[2] = 5
+    keys[3] = 0 - 2
+    let out: i64[4]
+    assert_eq(tx_rows_ordered(7, "select qty from stock where id = $1", keys, 1, out), 2)
+    assert_eq(locked, 3)
+    assert_eq(keys_seen, 485355)
+    assert_eq(out[0], 51)
+    assert_eq(out[1], 31)
+    assert_eq(out[2], 51)
+    assert_eq(out[3], 0 - 1)
+}
+
+test "tx: tx_key_after walks the keys upward, and tx_spread fills every slot of a key" {
+    let keys: i64[4]
+    keys[0] = 5
+    keys[1] = 3
+    keys[2] = 5
+    keys[3] = 0 - 2
+    assert_eq(tx_key_after(keys, 0, true), 3)
+    assert_eq(tx_key_after(keys, 0 - 2, false), 1)
+    assert_eq(tx_key_after(keys, 3, false), 0)
+    assert_eq(tx_key_after(keys, 5, false), 0 - 1)
+    let out: i64[3]
+    tx_spread(keys, 5, 9, out)
+    assert_eq(out[0], 9)
+    assert_eq(out[1], 0)
+    assert_eq(out[2], 9)
 }

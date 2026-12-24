@@ -1344,6 +1344,7 @@ impl Lifter {
                 is_unsafe: false,
                 unsafe_blocks: None,
                 target_features: vec![],
+                attrs: vec![],
                 body: chain,
                 origin: Origin::default(),
             });
@@ -1606,6 +1607,7 @@ impl Lifter {
             is_unsafe: self.host.0,
             unsafe_blocks: self.host_blocks.clone(),
             target_features: vec![],
+            attrs: vec![],
             body: def.body,
             origin: Origin::default(),
         };

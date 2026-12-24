@@ -19,6 +19,11 @@ pub port TxLog {
     fn tx_log_record(tx: i64, id: i64, tape: i64[], n: i64) -> i64
     // On the connection `conn`, outside any transaction: when `id` committed, copies its words into
     // `tape` and returns how many. Otherwise records, atomically, that `id` never committed, so a
-    // commit of it still in flight fails on that record, and returns -1.
+    // commit of it still in flight fails on that record, and returns -1. When the database gives
+    // no answer, TX_LOG_UNANSWERED: nothing is known, and the runtime asks again.
     fn tx_log_resolve(conn: i64, id: i64, tape: i64[]) -> i64
 }
+
+// What `tx_log_resolve` returns when the database did not say what became of the id. Never -1,
+// which would let the attempt run again although it may have committed.
+let TX_LOG_UNANSWERED = 0 - 2

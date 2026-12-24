@@ -172,6 +172,9 @@ pub struct Global {
     /// Written in a file that declares itself `unsafe` (RFC-0025): its initializer may use
     /// `ptr_from_int` and the other raw forms.
     pub is_unsafe: bool,
+    /// RFC-0022 §7.3: `#[lock_rank(N)]` on a query constant. Rows of a lower rank are locked
+    /// first; the lock-order check (E2229) refuses a transaction that takes them the other way.
+    pub lock_rank: Option<i64>,
 }
 
 /// Which writes a reactive block fires on (RFC-0019 section 2).
@@ -252,6 +255,10 @@ pub struct Function {
     /// target's baseline. Such a function may use the 256-bit vector types and is called only
     /// where the feature is known to be present (`crate::vector`).
     pub target_features: Vec<String>,
+    /// RFC-0022 §7.1: `#[effect(reversible)]` and `#[idempotent]`, spelled `effect(reversible)`
+    /// and `idempotent`. Either one says calling the function inside a transaction is safe though
+    /// it acts outside the program, so the irreversible-effect check (E2225) stops at it.
+    pub attrs: Vec<String>,
     /// The function body.
     pub body: Block,
     /// Where it was written (RFC-0031).

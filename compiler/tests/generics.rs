@@ -171,3 +171,96 @@ fn a_struct_value_argument_infers_the_type_of_a_pointer_parameter() {
     let src = "struct Box<T> { v: T }\nfn set<T>(b: *Box<T>, x: T) {\n    b.v = x\n}\nfn main() -> i64 {\n    let b: Box<i64>\n    set(b, 4)\n    b.v\n}\n";
     assert_eq!(exit_of("value-arg-ptr-param", src), 4);
 }
+
+// ── E2903: the body may use only what the constraints of its type parameters grant ──────────────
+
+#[test]
+fn an_operator_the_constraint_does_not_grant_is_refused_at_the_definition() {
+    // No call instantiates `bigger`: the body is checked against `Equatable` all the same.
+    let said = refused_alone(
+        "e2903-compare",
+        "fn bigger<T>(a: T, b: T) -> T where T: Equatable {\n    if a > b { a } else { b }\n}\nfn main() -> i64 {\n    0\n}\n",
+    );
+    assert!(said.contains("E2903"), "{said}");
+    assert!(said.contains("Equatable") && said.contains('>'), "the error names the constraint and the operation: {said}");
+    assert!(said.contains("Ordered"), "the error names the constraint that would grant it: {said}");
+}
+
+#[test]
+fn a_bare_type_parameter_may_only_be_moved() {
+    let said = refused_alone(
+        "e2903-bare",
+        "fn sum2<T>(a: T, b: T) -> T {\n    a + b\n}\nfn main() -> i64 {\n    sum2(40, 2)\n}\n",
+    );
+    assert!(said.contains("E2903"), "{said}");
+    assert!(said.contains("`T`"), "{said}");
+}
+
+#[test]
+fn what_the_constraint_grants_compiles_and_runs() {
+    let src = "fn big<T: Ordered>(a: T, b: T) -> T {\n    if a > b { a } else { b }\n}\n\
+        fn add<T>(a: T, b: T) -> T where T: Number {\n    let s = a + b\n    s * 1\n}\n\
+        fn low<T: Integer>(a: T) -> i64 {\n    (a & 255) as i64\n}\n\
+        fn main() -> i64 {\n    big(3, 40) + add(1, 0) + low(257)\n}\n";
+    assert_eq!(exit_of("e2903-granted", src), 42);
+}
+
+#[test]
+fn bitwise_operators_need_integer_and_not_number() {
+    let said = refused_alone(
+        "e2903-bitwise",
+        "fn mask<T: Number>(a: T) -> T {\n    a & 255\n}\nfn main() -> i64 {\n    0\n}\n",
+    );
+    assert!(said.contains("E2903") && said.contains("Integer"), "{said}");
+}
+
+#[test]
+fn calling_a_generic_that_needs_more_than_the_caller_has_is_refused() {
+    let said = refused_alone(
+        "e2903-callee",
+        "fn big<T: Ordered>(a: T, b: T) -> T {\n    if a > b { a } else { b }\n}\n\
+         fn twice<T: Equatable>(a: T) -> T {\n    big(a, a)\n}\nfn main() -> i64 {\n    0\n}\n",
+    );
+    assert!(said.contains("E2903") && said.contains("big") && said.contains("Ordered"), "{said}");
+}
+
+#[test]
+fn a_field_of_a_type_parameter_is_refused() {
+    let said = refused_alone(
+        "e2903-field",
+        "fn get_x<T>(p: T) -> i64 {\n    p.x\n}\nfn main() -> i64 {\n    0\n}\n",
+    );
+    assert!(said.contains("E2903") && said.contains("`x`"), "{said}");
+}
+
+#[test]
+fn a_type_parameter_passed_where_a_concrete_number_goes_is_refused() {
+    let said = refused_alone(
+        "e2903-concrete-param",
+        "fn twice(n: i64) -> i64 {\n    n * 2\n}\nfn apply<T>(a: T) -> i64 {\n    twice(a)\n}\nfn main() -> i64 {\n    0\n}\n",
+    );
+    assert!(said.contains("E2903") && said.contains("i64"), "{said}");
+}
+
+#[test]
+fn a_generic_impl_uses_the_constraints_of_its_own_parameters() {
+    let src = "struct Cell<T> { value: T }\n\
+        impl<T: Number> Cell<T> {\n    fn bumped(self: Cell<T>) -> T {\n        self.value + 1\n    }\n}\n\
+        fn main() -> i64 {\n    let a: Cell<i64> = Cell { value: 41 }\n    a.bumped()\n}\n";
+    assert_eq!(exit_of("e2903-impl-granted", src), 42);
+    let said = refused_alone(
+        "e2903-impl-bare",
+        "struct Cell<T> { value: T }\nimpl<T> Cell<T> {\n    fn bumped(self: Cell<T>) -> T {\n        self.value + 1\n    }\n}\nfn main() -> i64 {\n    0\n}\n",
+    );
+    assert!(said.contains("E2903"), "{said}");
+}
+
+#[test]
+fn an_element_read_from_a_generic_container_keeps_its_constraint() {
+    // `ks[i]` is a `K` read through the struct's field: `==` needs `Equatable`.
+    let said = refused_alone(
+        "e2903-element",
+        "struct Bag<K> { ks: K[] }\nfn has<K>(b: Bag<K>, k: K) -> i64 {\n    let ks = b.ks\n    if ks.len > 0 && ks[0] == k { 1 } else { 0 }\n}\nfn main() -> i64 {\n    0\n}\n",
+    );
+    assert!(said.contains("E2903") && said.contains("=="), "{said}");
+}

@@ -182,11 +182,14 @@ log gives the same values in the same order.
   attempt from `TXEND` without the database. A leader that finds a `TXBEGIN` with no `TXEND` asks
   the database (`tx_log_resolve`): a committed id gives its record back and is not run again; an id
   that never committed is recorded as such, so a late commit of it fails, and the attempt runs
-  again under a new id. A program with `use Tx` and without `use TxLog` is refused. Tested by
+  again under a new id; a database that gives no answer is asked again. A program with `use Tx`
+  and without `use TxLog` is refused. Tested by
   `a_transaction_runs_once_on_the_leader_and_replays_on_the_followers`,
-  `killing_the_leader_between_commit_and_log_append_resolves_the_outcome` and
-  `killing_the_leader_before_its_commit_runs_the_transaction_again`, with a database driver kept in
-  one file by the test.
+  `killing_the_leader_between_commit_and_log_append_resolves_the_outcome`,
+  `killing_the_leader_before_its_commit_runs_the_transaction_again` and
+  `a_database_that_gives_no_answer_is_asked_again`, with a database driver kept in one file by the
+  test. The PostgreSQL provider of `TxLog` is `lib/any/db/postgres/tx_log.snd` **[implemented]**,
+  tested against a server by `lib/any/db/postgres/tx_log_pg_test.snd`.
 - Appends are batched by size: an APPEND frame carries entries while their bytes fit the
   receiver's buffer, so a file read of 64 KiB never breaks the stream. **[implemented]**
 
@@ -201,7 +204,8 @@ log gives the same values in the same order.
   exception: they happen exactly once (section 7). **[implemented]**
 - **The database connection is the program's.** The `conn` of `transaction tx in conn` is a value
   the program gives; opening a connection to a real server is the driver's business and is not
-  intercepted yet. **[not yet]**
+  intercepted yet (`pgx_connect` of the PostgreSQL driver is refused as a raw syscall), so a
+  replicated program cannot reach PostgreSQL yet. **[not yet]**
 - **Threads need lock-order replication.** Single-threaded programs only in the MVP. **[future]**
 - **Binary upgrades need a state handover.** A new binary cannot read the old log's state without a
   migration. **[future]**

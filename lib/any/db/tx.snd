@@ -14,6 +14,10 @@
 //   tx_begin      the transaction's handle, >= 0, or a negative error (the outcome is Failed(-e))
 //   tx_commit     0, or the SQLSTATE packed into a number (its 5 bytes, the first one highest),
 //                 or another positive error
+//   tx_lock_row   the first column of the locked row as an integer, or -1 when no row was locked
+//   tx_query      the number of rows, their columns written row after row into `out` as far as it
+//                 reaches, or 0 - the error
+//   tx_rows_ordered  the number of distinct keys whose row was locked
 //   the others    0 on success
 // `isolation` is 0 for the server's default level, 1 read committed, 2 repeatable read,
 // 3 serializable; a driver that lacks the level asked for refuses it in `tx_begin`. `mode` of
@@ -37,6 +41,12 @@ pub port Tx {
     fn tx_lock_row(tx: i64, sql: string, key: i64, mode: i64) -> i64
     fn tx_exec(tx: i64, sql: string, args: i64[]) -> i64
     fn tx_query(tx: i64, sql: string, args: i64[], out: i64[]) -> i64
+    // Locks the rows of `keys` in ascending key order, whatever order `keys` lists them in, so
+    // two transactions that lock the same rows never wait on each other in a cycle (RFC-0022
+    // §7.3: the form E2229 points to when the order of a set of locks is not known). `out[i]`
+    // gets what `tx_lock_row` answered for `keys[i]`; a key listed twice is locked once. A driver
+    // walks the keys with `tx_key_after` and fills `out` with `tx_spread`.
+    fn tx_rows_ordered(tx: i64, sql: string, keys: i64[], mode: i64, out: i64[]) -> i64
     // Waits `ms` milliseconds between two attempts of a retried transaction.
     fn tx_sleep_ms(ms: i64) -> i64
 }
@@ -76,5 +86,27 @@ pub fn tx_outcome(tag: i64, code: i64) -> TxOutcome {
         Exhausted
     } else {
         Failed(code)
+    }
+}
+
+// The index in `keys` of the smallest key above `last`, or of the smallest key at all when
+// `from_start` is true; -1 when there is none. A driver's `tx_rows_ordered` locks `keys[at]`, then
+// asks again with that key as `last`.
+pub fn tx_key_after(keys: i64[], last: i64, from_start: bool) -> i64 {
+    let mut at = 0 - 1
+    let mut best = 0
+    for i in 0..keys.len {
+        if (from_start || keys[i] > last) && (at < 0 || keys[i] < best) {
+            best = keys[i]
+            at = i
+        }
+    }
+    at
+}
+
+// Writes `got` into `out[i]` for every `i` where `keys[i]` is `key`, as far as `out` reaches.
+pub fn tx_spread(keys: i64[], key: i64, got: i64, out: i64[]) {
+    for i in 0..keys.len {
+        if keys[i] == key && i < out.len { out[i] = got }
     }
 }

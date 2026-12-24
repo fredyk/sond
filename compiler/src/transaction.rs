@@ -43,12 +43,21 @@
 //! (E2223); an assignment in the body to a name declared outside it (E2224); `spawn`, `par`,
 //! `graph` or `fork` in the body (E2226); a query literal that already locks (E2228). `retry`
 //! without a literal bound (E2231) is refused by the parser.
+//!
+//! The checks of RFC-0022 §7.1 and §7.3: a call in the body that reaches an effect no rollback
+//! undoes (E2225, `crate::transaction_effects`); a row lock that escapes its transaction, through
+//! an `after commit` block, the code of a `rollback`, or a variable declared outside the nested
+//! transaction that took it (E2227); and two locks taken in an order known to be wrong (E2229):
+//! on one query, a literal key after a larger one or `k + a` after `k + b` with `a < b`; across
+//! queries, a query constant of a lower `#[lock_rank(N)]` after one of a higher rank. Locks whose
+//! order cannot be read compile, and a deadlock between them is left to the retry.
 
 use crate::ast::{
-    Arg, BinOp, Block, EnumDef, Expr, Function, Isolation, LockMode, Stmt, Transaction, TxExpr,
-    TxStmt, UnOp,
+    Arg, BinOp, Block, EnumDef, Expr, Function, Global, Isolation, LockMode, Stmt, Transaction,
+    TxExpr, TxStmt, UnOp,
 };
-use std::collections::HashSet;
+use crate::transaction_effects::Effects;
+use std::collections::{HashMap, HashSet};
 
 /// What a pass that runs after this one says if it ever meets a node of part B.
 pub const LOWERED: &str = "RFC-0022 part B is rewritten by `transaction::lower` before this pass";
@@ -68,11 +77,20 @@ const FAILED: i64 = 3;
 
 /// Checks and rewrites every transaction, savepoint, rollback, `after commit` and `for update`
 /// of the program. A function with none is left exactly as it is.
-pub fn lower(funcs: &mut [Function], enums: &[EnumDef]) -> Result<(), String> {
-    let mut lw = Lowerer { has_outcome: enums.iter().any(|e| e.name == OUTCOME), ..Lowerer::default() };
+pub fn lower(funcs: &mut [Function], enums: &[EnumDef], globals: &[Global]) -> Result<(), String> {
+    if !funcs.iter().any(|f| block_has_part_b(&f.body)) {
+        return Ok(());
+    }
+    let mut lw = Lowerer {
+        has_outcome: enums.iter().any(|e| e.name == OUTCOME),
+        effects: Some(Effects::of(funcs, globals)),
+        ranks: globals.iter().filter_map(|g| g.lock_rank.map(|r| (g.name.clone(), r))).collect(),
+        ..Lowerer::default()
+    };
     let mut errors = Vec::new();
     for f in funcs.iter_mut().filter(|f| block_has_part_b(&f.body)) {
         lw.func = f.name.clone();
+        lw.pairs.clear();
         let mut cx = Cx::default();
         if let Err(e) = lw.block(&mut f.body, &mut cx, 0) {
             errors.push(e);
@@ -92,6 +110,57 @@ struct Frame {
     savepoints: Vec<(String, String)>,
     /// The `after commit` blocks, rewritten, with the flag each one raises.
     hooks: Vec<(String, Block)>,
+    /// The names bound to a row this transaction locked (E2227).
+    locks: HashSet<String>,
+    /// How many sets of `Cx::locals` enclose the body: the sets from here on are its own.
+    locals_from: usize,
+    /// The row locks taken so far, in the order written (E2229). Only the outermost frame keeps
+    /// them: a nested transaction's locks are held by the same connection.
+    taken: Vec<Taken>,
+}
+
+/// A row lock already taken in the transaction, as the lock-order check reads it.
+struct Taken {
+    /// The query: its text, or the name of the constant that holds it.
+    query: String,
+    /// `#[lock_rank(N)]` of that constant.
+    rank: Option<i64>,
+    key: Key,
+}
+
+/// A lock's key, as far as its order can be read.
+#[derive(Clone, PartialEq)]
+enum Key {
+    Literal(i64),
+    /// `name + offset` (`name` alone is offset 0).
+    Offset(String, i64),
+    Unknown,
+}
+
+fn key_of(e: &Expr) -> Key {
+    match e {
+        Expr::Int(n) => Key::Literal(*n),
+        Expr::Var(n) => Key::Offset(n.clone(), 0),
+        Expr::Binary(BinOp::Add, l, r) => match (l.as_ref(), r.as_ref()) {
+            (Expr::Var(n), Expr::Int(k)) | (Expr::Int(k), Expr::Var(n)) => Key::Offset(n.clone(), *k),
+            _ => Key::Unknown,
+        },
+        Expr::Binary(BinOp::Sub, l, r) => match (l.as_ref(), r.as_ref()) {
+            (Expr::Var(n), Expr::Int(k)) => Key::Offset(n.clone(), -*k),
+            _ => Key::Unknown,
+        },
+        _ => Key::Unknown,
+    }
+}
+
+fn key_text(k: &Key) -> String {
+    match k {
+        Key::Literal(n) => n.to_string(),
+        Key::Offset(n, 0) => n.clone(),
+        Key::Offset(n, d) if *d > 0 => format!("{n} + {d}"),
+        Key::Offset(n, d) => format!("{n} - {}", -d),
+        Key::Unknown => "?".to_string(),
+    }
 }
 
 /// What encloses the statement being rewritten.
@@ -127,6 +196,17 @@ impl Cx {
         self.locals.iter().any(|s| s.contains(name))
     }
 
+    /// A name bound to a row a transaction that encloses this place locked.
+    fn lock_in(&self, stmts: &[Stmt], tail: Option<&Expr>) -> Option<String> {
+        let mut names: Vec<&String> = self.frames.iter().flat_map(|f| f.locks.iter()).collect();
+        names.sort();
+        names.into_iter().find(|n| mentions(stmts, tail, n)).cloned()
+    }
+
+    fn is_lock(&self, name: &str) -> bool {
+        self.frames.iter().any(|f| f.locks.contains(name))
+    }
+
     fn raise(&mut self, flag: &str) {
         if !self.raised.iter().any(|f| f == flag) {
             self.raised.push(flag.to_string());
@@ -140,6 +220,13 @@ struct Lowerer {
     next: usize,
     /// The program declares `TxOutcome`.
     has_outcome: bool,
+    /// The irreversible effect each function reaches (E2225).
+    effects: Option<Effects>,
+    /// The `#[lock_rank(N)]` of each query constant (E2229).
+    ranks: HashMap<String, i64>,
+    /// In the function being rewritten, the pairs of variables whose rows were locked through one
+    /// query, in the order they were taken: (query, first, second) (E2229).
+    pairs: Vec<(String, String, String)>,
 }
 
 // ── builders ─────────────────────────────────────────────────────────────────────────────────
@@ -335,7 +422,12 @@ impl Lowerer {
                     pre = p;
                     value = outcome;
                 } else {
+                    let locks = matches!(&value, Expr::Tx(x) if matches!(x.as_ref(), TxExpr::ForUpdate { .. }))
+                        || matches!(&value, Expr::Var(v) if cx.is_lock(v));
                     self.expr(&mut value, cx, at)?;
+                    if locks && let Some(f) = cx.frames.last_mut() {
+                        f.locks.insert(name.clone());
+                    }
                 }
                 cx.declare(&name);
                 pre.push(Stmt::Let { mutable, name, ty, value, array_len, refinement });
@@ -402,6 +494,23 @@ impl Lowerer {
                             "the transaction body assigns `{root}`, which is declared outside it: \
                              a retried attempt must start from the same state, so values leave a \
                              transaction through its outcome or an `after commit` block [E2224]"
+                        ),
+                    ));
+                }
+                if let Some(f) = cx.frames.last()
+                    && f.nested
+                    && let Some(root) = written_root(&target)
+                    && !cx.locals[f.locals_from.min(cx.locals.len())..].iter().any(|s| s.contains(root))
+                    && let Some(lock) =
+                        f.locks.iter().find(|n| mentions(&[], Some(&value), n)).cloned()
+                {
+                    return Err(self.refuse(
+                        at,
+                        format!(
+                            "`{root}` is declared outside the nested transaction, and the value \
+                             stored in it holds `{lock}`, a row this nested transaction locked: \
+                             the lock ends with the transaction that took it, so its value does \
+                             not leave it [E2227]"
                         ),
                     ));
                 }
@@ -484,7 +593,19 @@ impl Lowerer {
         let tx = frame.name.clone();
         let id = frame.id.clone();
         match t {
-            TxStmt::Rollback(code, _) => {
+            TxStmt::Rollback(code, line) => {
+                if let Some(c) = &code
+                    && let Some(lock) = cx.lock_in(&[], Some(c))
+                {
+                    return Err(self.refuse(
+                        line.max(at),
+                        format!(
+                            "the code of this `rollback` holds `{lock}`, a row locked by `for \
+                             update`: the code leaves the transaction in its outcome, and the \
+                             lock does not outlive the transaction [E2227]"
+                        ),
+                    ));
+                }
                 let code = match code {
                     Some(mut c) => {
                         self.expr(&mut c, cx, at)?;
@@ -561,6 +682,17 @@ impl Lowerer {
                             .to_string(),
                     ));
                 }
+                if let Some(lock) = cx.lock_in(&body.stmts, body.tail.as_deref()) {
+                    return Err(self.refuse(
+                        line,
+                        format!(
+                            "the `after commit` block reads `{lock}`, a row locked by `for update`: \
+                             the block runs after the commit, when the lock is gone, so it may \
+                             not capture it; copy what it needs into a value that is not the \
+                             lock's [E2227]"
+                        ),
+                    ));
+                }
                 // The block runs after the commit: no transaction encloses it any more, and only
                 // here may it write outward.
                 let mut inner = Cx {
@@ -625,6 +757,7 @@ impl Lowerer {
                             ));
                         }
                     }
+                    self.lock_order(cx, &args[1].value, &args[2].value, line)?;
                     let mut a: Vec<Expr> = args.iter().map(|a| a.value.clone()).collect();
                     for x in a.iter_mut() {
                         self.expr(x, cx, line)?;
@@ -672,6 +805,15 @@ impl Lowerer {
                 self.block(body, &mut inner, at)
             }
             Expr::Call(callee, args) => {
+                if cx.in_tx()
+                    && let Expr::Var(name) = callee.as_ref()
+                    && let Some(fx) = &self.effects
+                {
+                    let values: Vec<Expr> = args.iter().map(|a| a.value.clone()).collect();
+                    if let Some(path) = fx.of_call(name, &values) {
+                        return Err(self.refuse(at, irreversible(&path)));
+                    }
+                }
                 self.expr(callee, cx, at)?;
                 for a in args.iter_mut() {
                     self.expr(&mut a.value, cx, at)?;
@@ -697,6 +839,66 @@ impl Lowerer {
             Expr::StructLit(_, fields) => fields.iter_mut().try_for_each(|(_, x)| self.expr(x, cx, at)),
             Expr::Int(_) | Expr::Decimal(_) | Expr::Str(_) | Expr::Bool(_) | Expr::Var(_) => Ok(()),
         }
+    }
+
+    /// E2229: refuses the lock of `key` through `query` when a lock already taken in this
+    /// transaction makes the order known to be wrong, and records it.
+    fn lock_order(&mut self, cx: &mut Cx, query: &Expr, key: &Expr, line: u32) -> Result<(), String> {
+        let (query, rank) = match query {
+            Expr::Str(q) => (q.clone(), None),
+            Expr::Var(n) => (n.clone(), self.ranks.get(n).copied()),
+            _ => return Ok(()),
+        };
+        let key = key_of(key);
+        let Some(outer) = cx.frames.first_mut() else { return Ok(()) };
+        for t in &outer.taken {
+            if let (Some(before), Some(now)) = (t.rank, rank)
+                && before > now
+            {
+                let why = format!(
+                    "`{query}` has lock rank {now}, and a row of `{}`, of rank {before}, is \
+                     already locked: rows are locked in increasing rank, so that two \
+                     transactions never wait on each other in a cycle [E2229]",
+                    t.query
+                );
+                return Err(format!("`{}` at line {line}: {why}", self.func));
+            }
+            if t.query != query {
+                continue;
+            }
+            if let (Key::Offset(x, 0), Key::Offset(y, 0)) = (&t.key, &key)
+                && x != y
+            {
+                if self.pairs.iter().any(|(q, a, b)| *q == query && a == y && b == x) {
+                    let why = format!(
+                        "the row of `{y}` is locked after the row of `{x}` through `{query}`, and \
+                         this function also locks them the other way round: two transactions \
+                         that take the same rows in opposite orders wait on each other; lock \
+                         them in one order everywhere, or with `tx_rows_ordered` [E2229]"
+                    );
+                    return Err(format!("`{}` at line {line}: {why}", self.func));
+                }
+                self.pairs.push((query.clone(), x.clone(), y.clone()));
+            }
+            let backwards = match (&t.key, &key) {
+                (Key::Literal(a), Key::Literal(b)) => a > b,
+                (Key::Offset(x, a), Key::Offset(y, b)) => x == y && a > b,
+                _ => false,
+            };
+            if backwards {
+                let why = format!(
+                    "the row of key {} is locked after the row of key {} through the same query: \
+                     rows of one query are locked in ascending key order, so that two \
+                     transactions never wait on each other in a cycle; swap the two locks, or \
+                     lock a set of keys with `tx_rows_ordered` [E2229]",
+                    key_text(&key),
+                    key_text(&t.key)
+                );
+                return Err(format!("`{}` at line {line}: {why}", self.func));
+            }
+        }
+        outer.taken.push(Taken { query, rank, key });
+        Ok(())
     }
 
     /// Rewrites a transaction into the statements that run it and the expression of its outcome.
@@ -755,6 +957,9 @@ impl Lowerer {
             nested: nested_in.is_some(),
             savepoints: Vec::new(),
             hooks: Vec::new(),
+            locks: HashSet::new(),
+            locals_from: cx.locals.len(),
+            taken: Vec::new(),
         });
         let (loops, boundary, nesting) = (cx.loops, cx.boundary, cx.nesting);
         let saved = std::mem::take(&mut cx.raised);
@@ -912,6 +1117,20 @@ impl Lowerer {
         }
         Ok((pre, call("tx_outcome", vec![var(&tag), var(&code)])))
     }
+}
+
+/// The refusal of a call that reaches an irreversible effect, naming the way to it.
+fn irreversible(path: &[String]) -> String {
+    let mut way = format!("the transaction body calls {}", path[0]);
+    for step in &path[1..] {
+        way.push_str(&format!(", which calls {step}"));
+    }
+    format!(
+        "{way}: an effect outside the database that a rollback or a retry cannot undo. Move it \
+         into an `after commit` block, or mark the function that does it `#[idempotent]` when \
+         running it again is harmless, or `#[effect(reversible)]` when it acts through the \
+         transaction's own connection [E2225]"
+    )
 }
 
 /// A body's tail becomes its last statement: the value of a transaction or savepoint body is not

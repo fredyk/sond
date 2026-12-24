@@ -729,6 +729,8 @@ fn main() -> i64 {
 /// id that never committed, its words). A transaction works on a copy of the file and its commit
 /// replaces the file (a temporary file, fsync, rename). The commit dies on purpose, once, when the
 /// file `crash-before-commit` or `crash-after-commit` exists: the leader is lost at that point.
+/// `tx_log_resolve` gives no answer (TX_LOG_UNANSWERED), once, when the file `resolve-unanswered`
+/// exists.
 const FAKEDB: &str = r#"
 unsafe
 
@@ -748,6 +750,7 @@ fn fdb_path() -> string { "@DIR@/db" }
 fn fdb_tmp() -> string { "@DIR@/db.tmp" }
 fn fdb_before() -> string { "@DIR@/crash-before-commit" }
 fn fdb_after() -> string { "@DIR@/crash-after-commit" }
+fn fdb_unanswered() -> string { "@DIR@/resolve-unanswered" }
 
 fn fdb_load() {
     for i in 0..4096 {
@@ -787,6 +790,18 @@ fn fdb_crash_if(marker: string) {
     }
 }
 
+// 1 once when the marker file exists: the marker is removed.
+fn fdb_take(marker: string) -> i64 {
+    unsafe {
+        let fd = syscall(2, marker.utf8, 0, 0)
+        if fd >= 0 {
+            syscall(3, fd)
+            syscall(87, marker.utf8)
+        }
+        if fd >= 0 { 1 } else { 0 }
+    }
+}
+
 impl Tx for host {
     fn tx_begin(conn: i64, isolation: i64) -> i64 {
         fdb_load()
@@ -803,6 +818,18 @@ impl Tx for host {
     fn tx_release(tx: i64, name: string) -> i64 { 0 }
     fn tx_rollback_to(tx: i64, name: string) -> i64 { 0 }
     fn tx_lock_row(tx: i64, sql: string, key: i64, mode: i64) -> i64 { key }
+    fn tx_rows_ordered(tx: i64, sql: string, keys: i64[], mode: i64, out: i64[]) -> i64 {
+        let mut locked = 0
+        let mut at = tx_key_after(keys, 0, true)
+        for at >= 0 && at < keys.len {
+            let k = keys[at]
+            let got = tx_lock_row(tx, sql, k, mode)
+            if got != 0 - 1 { locked = locked + 1 }
+            tx_spread(keys, k, got, out)
+            at = tx_key_after(keys, k, false)
+        }
+        locked
+    }
     fn tx_exec(tx: i64, sql: string, args: i64[]) -> i64 {
         FDB[0] = wget(args, 0)
         0
@@ -829,6 +856,8 @@ impl TxLog for host {
         0
     }
     fn tx_log_resolve(conn: i64, id: i64, tape: i64[]) -> i64 {
+        // The database gives no answer, once, when the marker exists.
+        if fdb_take(fdb_unanswered()) == 1 { return 0 - 2 }
         fdb_load()
         let w: i64[] = FDB[0:4096]
         for r in 0..FDB[1] {
@@ -933,4 +962,22 @@ fn killing_the_leader_before_its_commit_runs_the_transaction_again() {
     let rows = db_log_rows(&root);
     assert!(rows.iter().any(|&(_, len)| len == -1), "the lost id must be recorded as never committed: {rows:?}");
     assert_eq!(rows.iter().filter(|&&(_, len)| len >= 0).count(), 2, "two commits, two records: {rows:?}");
+}
+
+#[test]
+fn a_database_that_gives_no_answer_is_asked_again() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut cluster, root) =
+        start_source_cluster("ledger-unanswered", &[("ledger.snd", LEDGER), ("fakedb.snd", FAKEDB)], &[7461, 7462, 7463]);
+    expect_ledger(&mut cluster, &root, "add 5", 5, Duration::from_secs(40));
+    // The commit reaches the database and the leader dies before the outcome reaches the log. The
+    // new leader's first question gets no answer: taking that for "never committed" would run the
+    // committed transaction again.
+    std::fs::write(root.join("resolve-unanswered"), "").unwrap();
+    add_and_lose_the_leader(&mut cluster, &root, "crash-after-commit", "add 7");
+    expect_ledger(&mut cluster, &root, "get", 12, Duration::from_secs(40));
+    assert!(!root.join("resolve-unanswered").exists(), "the new leader must have asked the database");
+    assert_eq!(db_balance(&root), 12, "an unanswered question must not run the committed transaction again");
+    let rows = db_log_rows(&root);
+    assert!(rows.iter().all(|&(_, len)| len >= 0), "no id may be recorded as never committed: {rows:?}");
 }

@@ -496,7 +496,7 @@ fn main() -> ExitCode {
     mark("parse");
     // RFC-0022 part B: every later pass, the debug symbol table included, sees a transaction as the
     // loop and driver calls it becomes.
-    if let Err(msg) = sondc::transaction::lower(&mut funcs, &enums) {
+    if let Err(msg) = sondc::transaction::lower(&mut funcs, &enums, &globals) {
         let (msg, named) = spans.fix_message_lines(&msg);
         if named {
             eprintln!("sondc: {msg}");

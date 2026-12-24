@@ -5,7 +5,8 @@
 // scalar type. Open addressing with linear probing over three parallel buffers (keys, values, one
 // state byte per slot: 0 empty, 1 in use, 2 deleted). The table is kept under half full, so a
 // lookup probes about 1.5 slots on average. Every access is checked against its buffer.
-// The map with text keys and insertion order is `map.snd`; this one is for numeric keys.
+// The map with text keys and insertion order is `map.snd`; this one is for numeric keys, so every
+// function that hashes or compares a key says `K: Integer` (RFC-0029 E2903).
 
 unsafe
 
@@ -21,7 +22,7 @@ fn hm_buffer<T>(n: i64) -> T[] {
 }
 
 // The first slot a key probes: a bounded mix of its low and high halves, masked to the table.
-fn hm_slot<K>(k: K, cap: i64) -> i64 {
+fn hm_slot<K: Integer>(k: K, cap: i64) -> i64 {
     let x = k as i64
     let lo = x & 268435455
     let hi = (x >> 28) & 268435455
@@ -51,7 +52,7 @@ pub fn hashmap_len<K, V>(m: HashMap<K, V>) -> i64 {
 }
 
 // The slot holding `k`, or -1 when it is not in the map.
-fn hm_find<K, V>(m: HashMap<K, V>, k: K) -> i64 {
+fn hm_find<K: Integer, V>(m: HashMap<K, V>, k: K) -> i64 {
     let ks = m.keys
     let st = m.state
     let cap = m.cap
@@ -67,12 +68,12 @@ fn hm_find<K, V>(m: HashMap<K, V>, k: K) -> i64 {
     0 - 1
 }
 
-pub fn hashmap_has<K, V>(m: HashMap<K, V>, k: K) -> i64 {
+pub fn hashmap_has<K: Integer, V>(m: HashMap<K, V>, k: K) -> i64 {
     if hm_find(m, k) >= 0 { 1 } else { 0 }
 }
 
 // The value stored under `k`, or a zero value when there is none (`hashmap_has` tells them apart).
-pub fn hashmap_get<K, V>(m: HashMap<K, V>, k: K) -> V {
+pub fn hashmap_get<K: Integer, V>(m: HashMap<K, V>, k: K) -> V {
     let vs = m.vals
     let at = hm_find(m, k)
     if at >= 0 && at < vs.len { return vs[at] }
@@ -81,7 +82,7 @@ pub fn hashmap_get<K, V>(m: HashMap<K, V>, k: K) -> V {
 }
 
 // Stores every live entry of `m` in a table twice as big and makes that table `m`'s.
-fn hm_grow<K, V>(m: *HashMap<K, V>) {
+fn hm_grow<K: Integer, V>(m: *HashMap<K, V>) {
     let ncap = m.cap * 2
     let fresh: *HashMap<K, V> = hm_make<K, V>(ncap)
     let ks = m.keys
@@ -99,7 +100,7 @@ fn hm_grow<K, V>(m: *HashMap<K, V>) {
 }
 
 // Inserts into a table known to have room and not to hold `k`.
-fn hm_insert<K, V>(m: *HashMap<K, V>, k: K, v: V) {
+fn hm_insert<K: Integer, V>(m: *HashMap<K, V>, k: K, v: V) {
     let ks = m.keys
     let vs = m.vals
     let st = m.state
@@ -121,7 +122,7 @@ fn hm_insert<K, V>(m: *HashMap<K, V>, k: K, v: V) {
 }
 
 // Stores `v` under `k`, replacing the value it had.
-pub fn hashmap_put<K, V>(m: *HashMap<K, V>, k: K, v: V) {
+pub fn hashmap_put<K: Integer, V>(m: *HashMap<K, V>, k: K, v: V) {
     let vs = m.vals
     let at = hm_find(m, k)
     if at >= 0 && at < vs.len {
@@ -133,7 +134,7 @@ pub fn hashmap_put<K, V>(m: *HashMap<K, V>, k: K, v: V) {
 }
 
 // Removes `k`; 1 when it was there, 0 when it was not.
-pub fn hashmap_remove<K, V>(m: *HashMap<K, V>, k: K) -> i64 {
+pub fn hashmap_remove<K: Integer, V>(m: *HashMap<K, V>, k: K) -> i64 {
     let st = m.state
     let at = hm_find(m, k)
     if at < 0 || at >= st.len { return 0 }

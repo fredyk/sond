@@ -1,0 +1,290 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// lib/any/db/postgres/tx_driver.snd: the PostgreSQL driver of the `Tx` port (RFC-0022 §7.6), the
+// one a `transaction` block runs on. A program includes this file and says `use Tx`:
+//
+//   let db = pgtx_handle(pgx_connect("127.0.0.1", 5432, user, pass, name))
+//   let o = transaction tx in db isolation serializable retry 3 { .. }
+//
+// Handles. `pgtx_handle` registers an authenticated `*PgConn` and answers a small number, the
+// connection handle `tx_begin` takes; a transaction's handle is its connection's, since a
+// connection runs one transaction at a time.
+//
+// Errors. A statement that fails inside a transaction aborts it on the server. The driver keeps
+// the first error of the transaction and does not send the statements that follow (the server
+// would refuse each one with 25P02); `tx_commit` then rolls back and answers that first error, so
+// a deadlock (40P01) or a serialization failure (40001) met by any statement reaches the retry of
+// the block. `ROLLBACK TO SAVEPOINT` that succeeds forgets the error: the savepoint undid it.
+//
+// Codes. A SQLSTATE is packed into a number with its 5 characters as bytes, the first one
+// highest, as `TX_SERIALIZATION_FAILURE` and `TX_DEADLOCK` are. A lost connection is 08006.
+//
+// Results. `tx_lock_row` answers the first column of the locked row read as an integer, or -1
+// when no row was locked (none matched, `skip locked` skipped it, or the statement failed). The
+// query of `tx_lock_row` has no locking clause: the driver appends it. `tx_query` writes the rows'
+// columns, row after row, as integers into `out` as far as it reaches, and answers the number of
+// rows, or 0 - the error. An integer cell is its decimal digits; `t`/`f` are 1/0; NULL is 0.
+
+unsafe
+
+include "any/db/tx.snd"
+include "any/db/postgres/client.snd"
+include "x86_64/linux/sys.snd"
+
+// The registered connections and the first error of each one's open transaction.
+struct PgTxTable {
+    conns: *Vec<*PgConn>,
+    errs: *Vec<i64>
+}
+
+let mut PGTX: *PgTxTable = ptr_from_int(0)
+let mut PGTX_READY = 0
+
+// SQLSTATE 08006, connection failure, packed: what a statement answers when no reply came.
+let PGTX_CONNECTION_FAILURE = 207101112374
+// SQLSTATE 25P02, in failed SQL transaction, packed.
+let PGTX_IN_FAILED_TRANSACTION = 215642812466
+
+fn pgtx_init() {
+    if PGTX_READY == 0 {
+        let t: *PgTxTable = heap_alloc(16) as *PgTxTable
+        t.conns = vec_new<*PgConn>()
+        t.errs = vec_new<i64>()
+        PGTX = t
+        PGTX_READY = 1
+    }
+}
+
+fn pgtx_table() -> *PgTxTable {
+    pgtx_init()
+    PGTX
+}
+
+fn pgtx_conns_of(t: PgTxTable) -> *Vec<*PgConn> { t.conns }
+fn pgtx_errs_of(t: PgTxTable) -> *Vec<i64> { t.errs }
+
+fn pgtx_conns() -> *Vec<*PgConn> { pgtx_conns_of(pgtx_table()) }
+fn pgtx_errs() -> *Vec<i64> { pgtx_errs_of(pgtx_table()) }
+
+// Registers an authenticated connection with the driver: its handle, >= 0, or -1 when `conn` is
+// not authenticated.
+pub fn pgtx_handle(conn: *PgConn) -> i64 {
+    pgtx_init()
+    if pgx_ok(conn) != 1 { return 0 - 1 }
+    vec_push<*PgConn>(pgtx_conns(), conn)
+    vec_push<i64>(pgtx_errs(), 0)
+    vec_len<*PgConn>(pgtx_conns()) - 1
+}
+
+// 1 when `h` is a handle `pgtx_handle` gave.
+fn pgtx_valid(h: i64) -> i64 {
+    if PGTX_READY == 0 { return 0 }
+    if h < 0 || h >= vec_len<*PgConn>(pgtx_conns()) { return 0 }
+    1
+}
+
+// The connection behind a valid handle.
+pub fn pgtx_conn(h: i64) -> *PgConn {
+    vec_get<*PgConn>(pgtx_conns(), h)
+}
+
+fn pgtx_err(h: i64) -> i64 { vec_get<i64>(pgtx_errs(), h) }
+
+fn pgtx_set_err(h: i64, code: i64) { vec_set<i64>(pgtx_errs(), h, code) }
+
+// Keeps `code` as the transaction's error when it is the first one.
+fn pgtx_note(h: i64, code: i64) -> i64 {
+    if code != 0 && pgtx_err(h) == 0 { pgtx_set_err(h, code) }
+    code
+}
+
+// A SQLSTATE of 5 characters packed into a number.
+pub fn pgtx_pack(state: Bytes) -> i64 {
+    let mut v = 0
+    let mut i = 0
+    for i < 5 {
+        let c = if i < bytes_len(state) { bytes_get(state, i) } else { 48 }
+        v = v * 256 + c
+        i = i + 1
+    }
+    v
+}
+
+// 0 for a statement that completed, its packed SQLSTATE when the server refused it, 08006 when
+// no reply came.
+fn pgtx_state(r: PgResult) -> i64 {
+    if pgx_res_ok(r) == 0 { return pgtx_pack(pgx_res_sqlstate(r)) }
+    if bytes_len(pgx_res_cmd(r)) == 0 { return PGTX_CONNECTION_FAILURE }
+    0
+}
+
+// A cell read as an integer: optional `-`, then digits; `t` is 1; anything else stops the digits.
+pub fn pgtx_int(cell: Bytes) -> i64 {
+    let n = bytes_len(cell)
+    if n == 0 { return 0 }
+    if bytes_get(cell, 0) == 116 { return 1 }          // 't'
+    let mut neg = 0
+    let mut i = 0
+    if bytes_get(cell, 0) == 45 {                       // '-'
+        neg = 1
+        i = 1
+    }
+    let mut v = 0
+    for i < n {
+        let c = bytes_get(cell, i)
+        if c < 48 || c > 57 { break }
+        v = v * 10 + (c - 48)
+        i = i + 1
+    }
+    if neg == 1 { 0 - v } else { v }
+}
+
+// Runs `sql` with the simple query protocol.
+fn pgtx_simple(c: *PgConn, sql: Bytes) -> *PgResult {
+    let body = bytes_new()
+    bytes_append(body, sql)
+    bytes_push(body, 0)
+    pg_send(c, pg_frame(81, body))                      // 'Q'
+    pg_collect(c)
+}
+
+// Runs `sql` with `$1..$n` bound to the integers of `args`, as one extended-protocol batch.
+fn pgtx_extended(c: *PgConn, sql: Bytes, args: i64[], describe: i64) -> *PgResult {
+    let params = vec_new<*PgParam>()
+    for i in 0..args.len {
+        let v = bytes_new()
+        if i >= 0 && i < args.len { bytes_append_int(v, args[i]) }
+        vec_push<*PgParam>(params, pgp_text(v))
+    }
+    let body = bytes_new()
+    bytes_push(body, 0)                                 // unnamed statement
+    bytes_append(body, sql)
+    bytes_push(body, 0)
+    pg_put_u16be(body, 0)                               // the server infers the parameter types
+    let batch = pg_frame(80, body)                      // 'P' Parse
+    bytes_append(batch, pgp_bind(params))
+    if describe != 0 { bytes_append(batch, pgp_describe()) }
+    bytes_append(batch, pgp_execute())
+    bytes_append(batch, pgp_sync())
+    pg_send(c, batch)
+    pg_collect(c)
+}
+
+// A savepoint statement: `head` and the name, quoted as an identifier.
+fn pgtx_savepoint_sql(head: string, name: string) -> *Bytes {
+    let sql = bytes_from_str(head)
+    bytes_push(sql, 34)                                 // `"`
+    bytes_append_str(sql, name)
+    bytes_push(sql, 34)
+    sql
+}
+
+// Runs a statement of the transaction `tx` that answers no rows, keeping its error.
+fn pgtx_control(tx: i64, sql: Bytes) -> i64 {
+    pgtx_note(tx, pgtx_state(pgtx_simple(pgtx_conn(tx), sql)))
+}
+
+impl Tx for host {
+    fn tx_begin(conn: i64, isolation: i64) -> i64 {
+        if pgtx_valid(conn) == 0 { return 0 - PGTX_CONNECTION_FAILURE }
+        pgtx_set_err(conn, 0)
+        let sql = bytes_from_str("BEGIN")
+        if isolation == 1 { bytes_append_str(sql, " ISOLATION LEVEL READ COMMITTED") }
+        if isolation == 2 { bytes_append_str(sql, " ISOLATION LEVEL REPEATABLE READ") }
+        if isolation == 3 { bytes_append_str(sql, " ISOLATION LEVEL SERIALIZABLE") }
+        let code = pgtx_state(pgtx_simple(pgtx_conn(conn), sql))
+        if code != 0 { return 0 - code }
+        conn
+    }
+    fn tx_commit(tx: i64) -> i64 {
+        if pgtx_valid(tx) == 0 { return PGTX_CONNECTION_FAILURE }
+        let first = pgtx_err(tx)
+        if first != 0 {
+            pgtx_simple(pgtx_conn(tx), bytes_from_str("ROLLBACK"))
+            pgtx_set_err(tx, 0)
+            return first
+        }
+        let r = pgtx_simple(pgtx_conn(tx), bytes_from_str("COMMIT"))
+        let code = pgtx_state(r)
+        if code != 0 { return code }
+        // A transaction the server had already aborted answers COMMIT with the tag ROLLBACK.
+        if bytes_eq(pgx_res_cmd(r), bytes_from_str("ROLLBACK")) == 1 { return PGTX_IN_FAILED_TRANSACTION }
+        0
+    }
+    fn tx_rollback(tx: i64) -> i64 {
+        if pgtx_valid(tx) == 0 { return PGTX_CONNECTION_FAILURE }
+        pgtx_set_err(tx, 0)
+        pgtx_state(pgtx_simple(pgtx_conn(tx), bytes_from_str("ROLLBACK")))
+    }
+    fn tx_savepoint(tx: i64, name: string) -> i64 {
+        if pgtx_valid(tx) == 0 { return PGTX_CONNECTION_FAILURE }
+        if pgtx_err(tx) != 0 { return pgtx_err(tx) }
+        pgtx_control(tx, pgtx_savepoint_sql("SAVEPOINT ", name))
+    }
+    fn tx_release(tx: i64, name: string) -> i64 {
+        if pgtx_valid(tx) == 0 { return PGTX_CONNECTION_FAILURE }
+        if pgtx_err(tx) != 0 { return pgtx_err(tx) }
+        pgtx_control(tx, pgtx_savepoint_sql("RELEASE SAVEPOINT ", name))
+    }
+    fn tx_rollback_to(tx: i64, name: string) -> i64 {
+        if pgtx_valid(tx) == 0 { return PGTX_CONNECTION_FAILURE }
+        let code = pgtx_state(pgtx_simple(pgtx_conn(tx), pgtx_savepoint_sql("ROLLBACK TO SAVEPOINT ", name)))
+        // Rolled back to the savepoint, the transaction is usable again: what failed after the
+        // savepoint was undone with it.
+        if code == 0 { pgtx_set_err(tx, 0) }
+        pgtx_note(tx, code)
+    }
+    fn tx_lock_row(tx: i64, sql: string, key: i64, mode: i64) -> i64 {
+        if pgtx_valid(tx) == 0 { return 0 - 1 }
+        if pgtx_err(tx) != 0 { return 0 - 1 }
+        let q = bytes_from_str(sql)
+        bytes_append_str(q, " FOR UPDATE")
+        if mode == 1 { bytes_append_str(q, " NOWAIT") }
+        if mode == 2 { bytes_append_str(q, " SKIP LOCKED") }
+        let args: i64[1]
+        args[0] = key
+        let r = pgtx_extended(pgtx_conn(tx), q, args, 1)
+        if pgtx_note(tx, pgtx_state(r)) != 0 { return 0 - 1 }
+        if pgx_nrows(r) == 0 { return 0 - 1 }
+        pgtx_int(pgx_val(r, 0, 0))
+    }
+    fn tx_exec(tx: i64, sql: string, args: i64[]) -> i64 {
+        if pgtx_valid(tx) == 0 { return PGTX_CONNECTION_FAILURE }
+        if pgtx_err(tx) != 0 { return pgtx_err(tx) }
+        pgtx_note(tx, pgtx_state(pgtx_extended(pgtx_conn(tx), bytes_from_str(sql), args, 0)))
+    }
+    fn tx_query(tx: i64, sql: string, args: i64[], out: i64[]) -> i64 {
+        if pgtx_valid(tx) == 0 { return 0 - PGTX_CONNECTION_FAILURE }
+        if pgtx_err(tx) != 0 { return 0 - pgtx_err(tx) }
+        let r = pgtx_extended(pgtx_conn(tx), bytes_from_str(sql), args, 1)
+        let code = pgtx_note(tx, pgtx_state(r))
+        if code != 0 { return 0 - code }
+        let rows = pgx_nrows(r)
+        let cols = pgx_ncols(r)
+        let mut k = 0
+        for row in 0..rows {
+            for col in 0..cols {
+                if k >= 0 && k < out.len { out[k] = pgtx_int(pgx_val(r, row, col)) }
+                k = k + 1
+            }
+        }
+        rows
+    }
+    fn tx_rows_ordered(tx: i64, sql: string, keys: i64[], mode: i64, out: i64[]) -> i64 {
+        let mut locked = 0
+        let mut at = tx_key_after(keys, 0, true)
+        for at >= 0 && at < keys.len {
+            let k = keys[at]
+            let got = tx_lock_row(tx, sql, k, mode)
+            if got != 0 - 1 { locked = locked + 1 }
+            tx_spread(keys, k, got, out)
+            at = tx_key_after(keys, k, false)
+        }
+        locked
+    }
+    fn tx_sleep_ms(ms: i64) -> i64 {
+        sys_sleep_ms(ms)
+        0
+    }
+}

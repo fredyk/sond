@@ -17,6 +17,7 @@ pub mod deref;
 pub mod fixed;
 pub mod effects;
 pub mod explain;
+pub mod generic_bounds;
 pub mod generics;
 pub mod grants;
 pub mod spill;
@@ -50,6 +51,7 @@ pub mod scratch;
 pub mod testing;
 pub mod token;
 pub mod transaction;
+pub mod transaction_effects;
 pub mod typeck;
 pub mod vector;
 pub mod verify;
@@ -198,7 +200,7 @@ pub fn lower_program(
     // RFC-0022 part B: transactions become loops and driver calls before anything else reads the
     // program. The driver runs this right after parsing; a provider method spliced since then is
     // lowered here, and a program with no transaction is left untouched.
-    transaction::lower(funcs, enums)?;
+    transaction::lower(funcs, enums, globals)?;
     // RFC-0028 section 7: `Pointer`, the address `heap_alloc_ret_addr` hands back, is a struct
     // every pass sees from here on, the pointer pass first.
     desugar::inject_pointer_struct(funcs, structs);

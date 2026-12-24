@@ -93,6 +93,7 @@ pub fn build_symtab_globals(funcs: &[Function]) -> Vec<Global> {
         ty: None,
         init: Expr::List(words.into_iter().map(Expr::Int).collect()),
         is_unsafe: false,
+        lock_rank: None,
     };
 
     vec![
@@ -104,6 +105,7 @@ pub fn build_symtab_globals(funcs: &[Function]) -> Vec<Global> {
             ty: None,
             init: Expr::Int(entries.len() as i64),
             is_unsafe: false,
+            lock_rank: None,
         },
         int_array("__dbg_fn", fn_words),
         int_array("__dbg_loc", loc_words),
@@ -115,6 +117,7 @@ pub fn build_symtab_globals(funcs: &[Function]) -> Vec<Global> {
             ty: None,
             init: Expr::Str(names),
             is_unsafe: false,
+            lock_rank: None,
         },
     ]
 }

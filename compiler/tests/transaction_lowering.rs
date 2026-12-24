@@ -24,6 +24,7 @@ let mut EV = 0
 let mut COMMIT_FAILS = 0
 let mut FAIL_CODE = 224146763825
 let mut LOCKS = 0
+let mut KEYS = 0
 let mut NOTIFIED = 0
 
 fn ev(d: i64) -> i64 {
@@ -56,7 +57,20 @@ impl Tx for host {
     fn tx_lock_row(tx: i64, sql: string, key: i64, mode: i64) -> i64 {
         ev(7)
         LOCKS = LOCKS * 10 + mode
+        KEYS = KEYS * 100 + key % 100
         key
+    }
+    fn tx_rows_ordered(tx: i64, sql: string, keys: i64[], mode: i64, out: i64[]) -> i64 {
+        let mut locked = 0
+        let mut at = tx_key_after(keys, 0, true)
+        for at >= 0 && at < keys.len {
+            let k = keys[at]
+            let got = tx_lock_row(tx, sql, k, mode)
+            if got != 0 - 1 { locked = locked + 1 }
+            tx_spread(keys, k, got, out)
+            at = tx_key_after(keys, k, false)
+        }
+        locked
     }
     fn tx_exec(tx: i64, sql: string, args: i64[]) -> i64 { ev(8) }
     fn tx_query(tx: i64, sql: string, args: i64[], out: i64[]) -> i64 { 0 }
@@ -382,5 +396,197 @@ fn a_transaction_without_the_library_names_it() {
         "fn run() -> TxOutcome {\n    transaction tx in 7 {\n        tx_exec(tx)\n    }\n}\nfn main() -> i64 { 0 }\n",
         "TxOutcome",
         &["any/db/tx.snd"],
+    );
+}
+
+// ── B3: effects that cannot be undone (E2225), locks that escape (E2227), lock order (E2229) ────
+
+/// `rest` in an `unsafe` file, after the library and the driver: the raw `syscall`s of these
+/// programs are allowed there (RFC-0025), so what refuses them is the transaction alone.
+fn unsafe_program(rest: &str) -> String {
+    format!("unsafe\n{}", program(&format!("let SYS_write = 1\nlet SYS_getpid = 39\n{rest}")))
+}
+
+#[test]
+fn an_irreversible_effect_reached_from_the_body_is_refused_with_its_path() {
+    refused(
+        "e2225-print",
+        "fn log_line(n: i64) -> i64 {\n    print_int(n)\n    0\n}\nfn audit(n: i64) -> i64 { log_line(n) }\n\
+         fn main() -> i64 {\n    let o = transaction tx in 7 {\n        audit(5)\n    }\n    kind(o)\n}",
+        "E2225",
+        &["audit", "log_line", "print_int", "after commit"],
+    );
+    refused_as_is(
+        "e2225-write",
+        &unsafe_program(
+            "fn say(b: u8[]) -> i64 {\n    unsafe { syscall(SYS_write, 1, b, b.len) }\n}\n\
+             fn main() -> i64 {\n    let msg: u8[2]\n    let o = transaction tx in 7 {\n        say(msg)\n    }\n    kind(o)\n}",
+        ),
+        "E2225",
+        &["say", "SYS_write"],
+    );
+    refused_as_is(
+        "e2225-raw-number",
+        &unsafe_program(
+            "fn raw() -> i64 {\n    unsafe { syscall(62, 1, 9) }\n}\n\
+             fn main() -> i64 {\n    let o = transaction tx in 7 {\n        raw()\n    }\n    kind(o)\n}",
+        ),
+        "E2225",
+        &["raw", "syscall"],
+    );
+    refused(
+        "e2225-spawn",
+        "fn side() -> i64 { 1 }\nfn background() -> i64 {\n    spawn side()\n    0\n}\n\
+         fn main() -> i64 {\n    let o = transaction tx in 7 {\n        background()\n    }\n    kind(o)\n}",
+        "E2225",
+        &["background", "spawn"],
+    );
+}
+
+#[test]
+fn what_stays_inside_the_process_is_allowed_in_the_body() {
+    // `getpid` changes nothing outside: a helper that makes it is no effect on the world.
+    let src = unsafe_program(
+        "fn me() -> i64 {\n    unsafe { syscall(SYS_getpid) }\n}\n\
+         fn main() -> i64 {\n    let o = transaction tx in 7 {\n        if me() <= 0 { rollback 1 }\n        work(tx)\n    }\n    \
+         if kind(o) != 1 { return 1 }\n    0\n}",
+    );
+    let dir = case_dir("e2225-local");
+    let entry = dir.join("prog.snd");
+    std::fs::write(&entry, &src).expect("the test source must be writable");
+    let bin = dir.join("prog.bin");
+    let (ok, said) = run_sondc(&entry, &bin);
+    assert!(ok, "a syscall with no effect outside the process must be allowed:\n{said}");
+    let code = Command::new(&bin).status().expect("the program must run").code();
+    assert_eq!(code, Some(0));
+}
+
+#[test]
+fn an_irreversible_effect_is_allowed_after_commit_and_through_the_two_attributes() {
+    runs_clean(
+        "e2225-allowed",
+        "fn log_line(n: i64) -> i64 {\n    print_int(n)\n    0\n}\n\
+         #[idempotent]\nfn upsert_log(n: i64) -> i64 { log_line(n) }\n\
+         #[effect(reversible)]\nfn through_tx(n: i64) -> i64 { log_line(n) }\n\
+         fn main() -> i64 {\n    let o = transaction tx in 7 {\n        upsert_log(1)\n        through_tx(2)\n        \
+         after commit {\n            log_line(3)\n            NOTIFIED = 1\n        }\n    }\n    \
+         if kind(o) != 1 { return 1 }\n    if NOTIFIED != 1 { return 2 }\n    0\n}",
+    );
+}
+
+#[test]
+fn a_lock_may_not_escape_its_transaction() {
+    let q = "\"select n from stock where id = $1\"";
+    refused(
+        "e2227-after-commit",
+        &format!(
+            "fn main() -> i64 {{\n    let o = transaction tx in 7 {{\n        let a = for update tx_row(tx, {q}, 1)\n        \
+             let b = a\n        after commit {{\n            NOTIFIED = b\n        }}\n    }}\n    kind(o)\n}}"
+        ),
+        "E2227",
+        &["`b`"],
+    );
+    refused(
+        "e2227-rollback-code",
+        &format!(
+            "fn main() -> i64 {{\n    let o = transaction tx in 7 {{\n        let a = for update tx_row(tx, {q}, 1)\n        \
+             if a > 0 {{ rollback a }}\n    }}\n    kind(o)\n}}"
+        ),
+        "E2227",
+        &["`a`"],
+    );
+    refused(
+        "e2227-nested",
+        &format!(
+            "fn main() -> i64 {{\n    let o = transaction tx in 7 {{\n        let mut keep = 0\n        \
+             let i = transaction t2 in tx {{\n            let a = for update tx_row(t2, {q}, 1)\n            keep = a\n        }}\n        \
+             if kind(i) != 1 {{ rollback 1 }}\n        if keep < 0 {{ rollback 2 }}\n    }}\n    kind(o)\n}}"
+        ),
+        "E2227",
+        &["`keep`"],
+    );
+}
+
+#[test]
+fn locks_taken_in_an_order_known_to_be_wrong_are_refused() {
+    let q = "\"select n from stock where id = $1\"";
+    refused(
+        "e2229-literals",
+        &format!(
+            "fn main() -> i64 {{\n    let o = transaction tx in 7 {{\n        let a = for update tx_row(tx, {q}, 43)\n        \
+             let b = for update tx_row(tx, {q}, 42)\n        if a + b == 0 {{ rollback 1 }}\n    }}\n    kind(o)\n}}"
+        ),
+        "E2229",
+        &["43", "42", "tx_rows_ordered"],
+    );
+    refused(
+        "e2229-offsets",
+        &format!(
+            "fn run(k: i64) -> TxOutcome {{\n    transaction tx in 7 {{\n        let a = for update tx_row(tx, {q}, k + 1)\n        \
+             let b = for update tx_row(tx, {q}, k)\n        if a + b == 0 {{ rollback 1 }}\n    }}\n}}\nfn main() -> i64 {{ kind(run(3)) }}"
+        ),
+        "E2229",
+        &[],
+    );
+    refused(
+        "e2229-reversed",
+        &format!(
+            "fn pay(x: i64, y: i64) -> TxOutcome {{\n    transaction tx in 7 {{\n        let a = for update tx_row(tx, {q}, x)\n        \
+             let b = for update tx_row(tx, {q}, y)\n        if a + b == 0 {{ rollback 1 }}\n    }}\n}}\n\
+             fn both(x: i64, y: i64) -> i64 {{\n    let o = transaction tx in 7 {{\n        let a = for update tx_row(tx, {q}, x)\n        \
+             let b = for update tx_row(tx, {q}, y)\n        if a + b == 0 {{ rollback 1 }}\n    }}\n    \
+             let p = transaction tx in 7 {{\n        let c = for update tx_row(tx, {q}, y)\n        \
+             let d = for update tx_row(tx, {q}, x)\n        if c + d == 0 {{ rollback 1 }}\n    }}\n    kind(o) + kind(p)\n}}\n\
+             fn main() -> i64 {{ both(1, 2) + kind(pay(1, 2)) }}"
+        ),
+        "E2229",
+        &["`x`", "`y`", "other way"],
+    );
+    refused(
+        "e2229-ranks",
+        "#[lock_rank(1)]\nlet ACCOUNTS: string = \"select balance from accounts where id = $1\"\n\
+         #[lock_rank(2)]\nlet ORDERS: string = \"select total from orders where id = $1\"\n\
+         fn main() -> i64 {\n    let o = transaction tx in 7 {\n        let a = for update tx_row(tx, ORDERS, 1)\n        \
+         let b = for update tx_row(tx, ACCOUNTS, 2)\n        if a + b == 0 { rollback 1 }\n    }\n    kind(o)\n}",
+        "E2229",
+        &["ORDERS", "ACCOUNTS", "rank"],
+    );
+}
+
+#[test]
+fn locks_in_ascending_or_undecidable_order_run() {
+    runs_clean(
+        "e2229-fine",
+        "#[lock_rank(1)]\nlet ACCOUNTS: string = \"select balance from accounts where id = $1\"\n\
+         #[lock_rank(2)]\nlet ORDERS: string = \"select total from orders where id = $1\"\n\
+         fn transfer(from: i64, to: i64) -> TxOutcome {\n    transaction tx in 7 {\n        \
+         let lo = if from < to { from } else { to }\n        let hi = if from < to { to } else { from }\n        \
+         let a = for update tx_row(tx, ACCOUNTS, lo)\n        let b = for update tx_row(tx, ACCOUNTS, hi)\n        \
+         let c = for update tx_row(tx, ORDERS, 9)\n        if a + b + c == 0 { rollback 1 }\n    }\n}\n\
+         fn main() -> i64 {\n    if kind(transfer(5, 3)) != 1 { return 1 }\n    if KEYS != 30509 { return 2 }\n    0\n}",
+    );
+}
+
+#[test]
+fn tx_rows_ordered_locks_its_keys_in_ascending_order() {
+    runs_clean(
+        "rows-ordered",
+        "fn main() -> i64 {\n    let o = transaction tx in 7 {\n        let mut keys: i64[3]\n        keys[0] = 25\n        keys[1] = 23\n        keys[2] = 24\n        \
+         let mut got: i64[3]\n        let r = tx_rows_ordered(tx, \"select n from stock where id = $1\", keys, 1, got)\n        \
+         if r != 3 { rollback 1 }\n        if got[0] != 25 || got[1] != 23 || got[2] != 24 { rollback 2 }\n    }\n    \
+         if kind(o) != 1 { return 1 }\n    if KEYS != 232425 { return 2 }\n    if LOCKS != 111 { return 3 }\n    0\n}",
+    );
+}
+
+#[test]
+fn a_deadlock_at_commit_is_resolved_by_the_retry() {
+    // The second transaction of a deadlock pair is the one the server chooses to abort: its commit
+    // reports 40P01, and the retry runs it again after the other one has finished.
+    runs_clean(
+        "deadlock-retry",
+        "fn main() -> i64 {\n    COMMIT_FAILS = 1\n    FAIL_CODE = TX_DEADLOCK\n    let o = transaction tx in 7 retry 2 {\n        \
+         let a = for update tx_row(tx, \"select n from stock where id = $1\", 1)\n        \
+         let b = for update tx_row(tx, \"select n from stock where id = $1\", 2)\n        if a + b == 0 { rollback 1 }\n        work(tx)\n    }\n    \
+         if kind(o) != 1 { return 1 }\n    if EV != 17782917782 { return 2 }\n    0\n}",
     );
 }

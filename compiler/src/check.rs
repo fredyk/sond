@@ -10830,6 +10830,7 @@ mod coverage_harness_globals {
             ty: None,
             init: Expr::Int(0),
             is_unsafe: false,
+            lock_rank: None,
         };
         let funcs = parse_fns("fn f() -> i64 { 0 }");
         let err = check_undeclared_variables(&funcs, &[g], &[]).unwrap_err();
@@ -10884,6 +10885,7 @@ mod coverage_harness_globals {
                 ty: None,
                 init: Expr::Int(0),
                 is_unsafe: false,
+                lock_rank: None,
             })
             .collect();
         assert_eq!(

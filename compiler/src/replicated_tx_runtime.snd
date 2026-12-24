@@ -22,7 +22,8 @@
 // database (tx_log_resolve): when the id committed, the record is the tape up to COMMIT, and the
 // new leader appends it with a successful COMMIT; when it did not, the database records that the id
 // never committed, and the new leader appends a TXEND of -1 and opens the attempt again under a new
-// id. Database effects are exactly once; `after commit` effects stay at least once.
+// id. A database that gives no answer is asked again: the attempt stays open until it answers.
+// Database effects are exactly once; `after commit` effects stay at least once.
 //
 // Exit codes (see rep_fatal): 71 the program and the log disagree, 74 the leader lost its
 // leadership inside an attempt (it rolls the attempt back and restarts to replay), 83 a driver call
@@ -227,8 +228,12 @@ fn rep_tx_open(conn: i64, isolation: i64, idx: i64) -> i64 {
                 REP_TX_POS = n
                 rep_tx_put0(REP_TX_OP_COMMIT, 0)
                 rep_append(REP_E_TXEND, rep_get(REP_F_TERM), 0, REP_TX_POS * 8, REP_TAPE)
-            } else {
+            } else if n == 0 - 1 {
                 rep_append(REP_E_TXEND, rep_get(REP_F_TERM), REP_TX_VOID, 0, 0)
+            } else {
+                // The database gave no answer (TX_LOG_UNANSWERED): nothing is known, so nothing is
+                // appended, and the leader asks again.
+                rep_pump(10)
             }
         } else {
             rep_pump(10)

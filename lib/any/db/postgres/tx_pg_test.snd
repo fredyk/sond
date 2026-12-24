@@ -1,0 +1,403 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// The examples of RFC-0022 §8 run against a REAL PostgreSQL server through tx_driver.snd, and a
+// deadlock between two transactions resolved by the retry.
+//
+// The server: 127.0.0.1, the port in SOND_PG_PORT (5432 when it is not set), role `sond` with
+// password `sond`, database `sond_tx`. ci/tx-pg-tests.sh starts one so. Each test makes the
+// tables it needs from scratch. When no server answers, the first test says what it needs and fails.
+//
+// No assertion sits inside a transaction body: an assertion that fails prints, and printing is
+// an effect a retry cannot undo (E2225). The bodies leave what they saw in their outcome or, after
+// the commit, in a global.
+
+include "any/db/postgres/tx_driver.snd"
+include "any/money.snd"
+include "x86_64/linux/env.snd"
+include "x86_64/linux/testing.snd"
+
+use Tx
+
+let PG_HOST: string = "127.0.0.1"
+let PG_USER: string = "sond"
+let PG_PASS: string = "sond"
+let PG_DB: string = "sond_tx"
+
+#[lock_rank(1)]
+let ACCOUNTS: string = "select balance from accounts where id = $1"
+#[lock_rank(2)]
+let STOCK: string = "select qty from stock where sku = $1"
+
+// The server's port: SOND_PG_PORT, or 5432.
+fn pg_port() -> i64 {
+    let v = env_value("SOND_PG_PORT")
+    if v.len == 0 { return 5432 }
+    let mut n = 0
+    for i in 0..v.len {
+        if v[i] >= 48 && v[i] <= 57 { n = n * 10 + (v[i] - 48) }
+    }
+    n
+}
+
+// A new connection registered with the driver, or -1 with the reason printed.
+fn connect() -> i64 {
+    let h = pgtx_handle(pgx_connect(PG_HOST, pg_port(), PG_USER, PG_PASS, PG_DB))
+    if h < 0 {
+        print("  no PostgreSQL server: tx_pg_test needs one on 127.0.0.1 at SOND_PG_PORT (default 5432), role sond with password sond, database sond_tx\n")
+    }
+    h
+}
+
+// Runs `sql` (one or more statements) outside any transaction; 1 when the server accepted it.
+fn run(h: i64, sql: string) -> i64 {
+    pgx_res_ok(pgx_query(pgtx_conn(h), sql))
+}
+
+// The integer in the first column of the first row of `sql`, run outside any transaction.
+fn number(h: i64, sql: string) -> i64 {
+    pgtx_int(pgx_val(pgx_query(pgtx_conn(h), sql), 0, 0))
+}
+
+fn tag_of(o: TxOutcome) -> i64 {
+    match o {
+        Committed => 0,
+        RolledBack(c) => 100 + c,
+        Exhausted => 2,
+        Failed(c) => 300,
+    }
+}
+
+let mut DB = 0 - 1
+let mut RIVAL = 0 - 1
+let mut NOTIFIED = 0
+let mut ATTEMPTS = 0
+let mut RIVAL_DONE = 0
+
+fn db() -> i64 {
+    if DB < 0 { DB = connect() }
+    DB
+}
+
+fn rival() -> i64 {
+    if RIVAL < 0 { RIVAL = connect() }
+    RIVAL
+}
+
+// ── 8.1 Transfer between accounts, with retry ───────────────────────────────────────────────
+
+fn tx_balance_of(tx: i64, id: i64) -> i64 {
+    let args: i64[1]
+    args[0] = id
+    let out: i64[1]
+    tx_query(tx, "select balance from accounts where id = $1", args, out)
+    out[0]
+}
+
+fn tx_add(tx: i64, id: i64, delta: i64) -> i64 {
+    let args: i64[2]
+    args[0] = id
+    args[1] = delta
+    tx_exec(tx, "update accounts set balance = balance + $2 where id = $1", args)
+}
+
+// The money in all accounts is what it was: 105.00 EUR.
+fn balanced(tx: i64) -> bool {
+    let out: i64[1]
+    tx_query(tx, "select sum(balance)::bigint from accounts", out[0:0], out)
+    out[0] == 10500
+}
+
+fn transfer(db: i64, from: i64, to: i64, amount: money<EUR>) -> TxOutcome {
+    transaction tx in db isolation serializable retry 3 ensures { balanced(tx) } {
+        let lo = if from < to { from } else { to }
+        let hi = if from < to { to } else { from }
+        let a = for update tx_row(tx, ACCOUNTS, lo)
+        let b = for update tx_row(tx, ACCOUNTS, hi)
+        let src = if from < to { a } else { b }
+        if src < money_minor(amount) { rollback 1 }
+        tx_add(tx, from, 0 - money_minor(amount))
+        tx_add(tx, to, money_minor(amount))
+        after commit {
+            NOTIFIED = NOTIFIED + 1
+        }
+    }
+}
+
+test "tx pg: a transfer commits, and one the balance cannot cover rolls back" {
+    let h = db()
+    assert(h >= 0)
+    assert(run(h, "drop table if exists accounts; create table accounts (id int primary key, balance bigint not null); insert into accounts values (1, 10000), (2, 500)") == 1)
+    assert_eq(tag_of(transfer(h, 1, 2, 30.00 EUR)), 0)
+    assert_eq(NOTIFIED, 1)
+    assert_eq(number(h, "select balance from accounts where id = 1"), 7000)
+    assert_eq(number(h, "select balance from accounts where id = 2"), 3500)
+    assert_eq(tag_of(transfer(h, 2, 1, 99.00 EUR)), 101)
+    assert_eq(NOTIFIED, 1)
+    assert_eq(number(h, "select balance from accounts where id = 2"), 3500)
+}
+
+// ── 8.2 Order with stock decrement under `for update` ──────────────────────────────────────
+
+fn tx_set_stock(tx: i64, sku: i64, qty: i64) -> i64 {
+    let args: i64[2]
+    args[0] = sku
+    args[1] = qty
+    tx_exec(tx, "update stock set qty = $2 where sku = $1", args)
+}
+
+// Gives the customer points; the server refuses a customer who already has a row.
+fn tx_add_points(tx: i64, customer: i64, points: i64) -> i64 {
+    let args: i64[2]
+    args[0] = customer
+    args[1] = points
+    tx_exec(tx, "insert into points (customer, pts) values ($1, $2)", args)
+}
+
+fn tx_insert_order(tx: i64, sku: i64, qty: i64, total: money<EUR>) -> i64 {
+    let args: i64[3]
+    args[0] = sku
+    args[1] = qty
+    args[2] = money_minor(total)
+    tx_exec(tx, "insert into orders (sku, qty, total) values ($1, $2, $3)", args)
+}
+
+fn place_order(db: i64, sku: i64, qty: i64, price: money<EUR>, customer: i64) -> TxOutcome {
+    transaction tx in db {
+        let stock = for update tx_row(tx, STOCK, sku) nowait
+        if stock < qty { rollback 2 }
+        tx_set_stock(tx, sku, stock - qty)
+        savepoint loyalty {
+            // Points are optional: a failure here must not lose the order.
+            if tx_add_points(tx, customer, qty) != 0 { rollback to loyalty }
+        }
+        tx_insert_order(tx, sku, qty, price * qty)
+    }
+}
+
+test "tx pg: an order survives a failed savepoint, and a held row with nowait rolls back" {
+    let h = db()
+    assert(h >= 0)
+    assert(run(h, "drop table if exists stock, orders, points; create table stock (sku int primary key, qty bigint not null); create table orders (id serial primary key, sku int, qty bigint, total bigint); create table points (customer int primary key, pts bigint); insert into stock values (7, 10); insert into points values (9, 1)") == 1)
+    // Customer 9 has points already: the savepoint fails on the server and is rolled back to.
+    assert_eq(tag_of(place_order(h, 7, 3, 2.50 EUR, 9)), 0)
+    assert_eq(number(h, "select qty from stock where sku = 7"), 7)
+    assert_eq(number(h, "select total from orders where sku = 7"), 750)
+    assert_eq(number(h, "select count(*) from points"), 1)
+    // Another connection holds the row: `nowait` gives no row, and the order rolls back.
+    let r = rival()
+    assert(r >= 0)
+    assert(run(r, "begin; select qty from stock where sku = 7 for update") == 1)
+    assert_eq(tag_of(place_order(h, 7, 1, 2.50 EUR, 10)), 102)
+    assert(run(r, "rollback") == 1)
+    assert_eq(number(h, "select qty from stock where sku = 7"), 7)
+    assert_eq(number(h, "select count(*) from orders"), 1)
+}
+
+// ── 8.3 Invoice with tax spread over its lines ─────────────────────────────────────────────
+
+// Writes an invoice of `net` minor units over lines in the ratios `weights`, with 21 % tax spread
+// over the same lines, numbered from the sequence inside the transaction.
+fn invoice(db: i64, net: money<EUR>, weights: i64[], fail_at_end: i64) -> TxOutcome {
+    transaction tx in db {
+        let no: i64[1]
+        tx_query(tx, "select nextval('invoice_no')::bigint", no[0:0], no)
+        let tax = money_tax(money_minor(net), 21, 100, RoundHalfEven)
+        if tax.err != 0 { rollback 3 }
+        let nets: i64[3]
+        let taxes: i64[3]
+        if money_allocate(money_minor(net), weights, nets) != 0 { rollback 4 }
+        if money_allocate(tax.value, weights, taxes) != 0 { rollback 4 }
+        for i in 0..weights.len {
+            let args: i64[4]
+            args[0] = no[0]
+            args[1] = i
+            if i < nets.len { args[2] = nets[i] }
+            if i < taxes.len { args[3] = taxes[i] }
+            tx_exec(tx, "insert into invoice_lines (invoice, line, net, tax) values ($1, $2, $3, $4)", args)
+        }
+        if fail_at_end > 0 { rollback 5 }
+    }
+}
+
+test "tx pg: an invoice's tax shares add up to its tax, and a rolled-back invoice leaves no line" {
+    let h = db()
+    assert(h >= 0)
+    assert(run(h, "drop table if exists invoice_lines; drop sequence if exists invoice_no; create sequence invoice_no; create table invoice_lines (invoice bigint, line bigint, net bigint, tax bigint)") == 1)
+    let w: i64[3]
+    w[0] = 1
+    w[1] = 1
+    w[2] = 1
+    assert_eq(tag_of(invoice(h, 100.00 EUR, w, 0)), 0)
+    assert_eq(number(h, "select sum(net)::bigint from invoice_lines"), 10000)
+    assert_eq(number(h, "select sum(tax)::bigint from invoice_lines"), 2100)
+    assert_eq(number(h, "select count(*) from invoice_lines"), 3)
+    assert_eq(tag_of(invoice(h, 10.00 EUR, w, 1)), 105)
+    assert_eq(number(h, "select count(*) from invoice_lines"), 3)
+}
+
+// ── 8.4 Retry on serialization failure ─────────────────────────────────────────────────────
+
+fn seat_taken(tx: i64, seat: i64) -> bool {
+    let args: i64[1]
+    args[0] = seat
+    let out: i64[1]
+    tx_query(tx, "select taken::int from seats where seat = $1", args, out)
+    out[0] == 1
+}
+
+fn tx_take_seat(tx: i64, seat: i64) -> i64 {
+    let args: i64[1]
+    args[0] = seat
+    tx_exec(tx, "update seats set taken = true where seat = $1", args)
+}
+
+// On the first attempt only, another client changes the seat's row and commits, between the
+// attempt's read and its write: the write then loses the race with 40001. Counting attempts and
+// a change that is made once are harmless to repeat.
+#[idempotent]
+fn rival_touches_seat(seat: i64) -> i64 {
+    ATTEMPTS = ATTEMPTS + 1
+    if ATTEMPTS == 1 {
+        run(rival(), "update seats set version = version + 1")
+    }
+    0
+}
+
+fn book_seat(db: i64, seat: i64) -> i64 {
+    let o = transaction tx in db isolation serializable retry 5 {
+        if seat_taken(tx, seat) { rollback 1 }
+        rival_touches_seat(seat)
+        tx_take_seat(tx, seat)
+    }
+    match o {
+        Committed => 0,
+        RolledBack(code) => code,
+        Exhausted => 503,
+        Failed(code) => 500,
+    }
+}
+
+test "tx pg: a booking that loses a serialization race is retried and then commits" {
+    let h = db()
+    assert(h >= 0)
+    assert(run(h, "drop table if exists seats; create table seats (seat int primary key, taken bool not null, version int not null); insert into seats values (12, false, 0)") == 1)
+    ATTEMPTS = 0
+    assert_eq(book_seat(h, 12), 0)
+    assert_eq(ATTEMPTS, 2)
+    assert_eq(number(h, "select taken::int from seats where seat = 12"), 1)
+    assert_eq(number(h, "select version from seats where seat = 12"), 1)
+    ATTEMPTS = 0
+    assert_eq(book_seat(h, 12), 1)
+}
+
+// ── a deadlock between two transactions, resolved by the retry ────────────────────────────
+
+// The other client takes row 2, the first attempt row 1; then the other client asks for row 1
+// and the attempt for row 2, and each waits on the other. The other client waits 30 s before it
+// looks for a deadlock, so with the server's default of 1 s the attempt is the one aborted. On the
+// next attempt the other client has row 1 and commits first; the attempt then takes both rows.
+#[idempotent]
+fn rival_begins(n: i64) -> i64 {
+    ATTEMPTS = ATTEMPTS + 1
+    let c = pgtx_conn(rival())
+    if ATTEMPTS == 1 {
+        pgx_query(c, "begin; set local deadlock_timeout = '30s'; select balance from accounts where id = 2 for update")
+    } else if RIVAL_DONE == 0 {
+        pg_collect(c)
+        pgx_query(c, "commit")
+        RIVAL_DONE = 1
+    }
+    0
+}
+
+// Sends the other client's request for row 1 without waiting for it: it waits on the attempt.
+#[idempotent]
+fn rival_asks(n: i64) -> i64 {
+    if ATTEMPTS == 1 {
+        pg_send(pgtx_conn(rival()), pg_query("select balance from accounts where id = 1 for update"))
+    }
+    0
+}
+
+fn crossed(db: i64) -> TxOutcome {
+    transaction tx in db retry 3 {
+        rival_begins(0)
+        let a = for update tx_row(tx, ACCOUNTS, 1)
+        rival_asks(a)
+        let b = for update tx_row(tx, ACCOUNTS, 2)
+        if a + b < 0 { rollback 1 }
+        tx_add(tx, 1, 0 - 100)
+        tx_add(tx, 2, 100)
+    }
+}
+
+test "tx pg: of two transactions locking two rows crosswise, the one aborted by the deadlock is retried and commits" {
+    let h = db()
+    assert(h >= 0)
+    assert(run(h, "drop table if exists accounts; create table accounts (id int primary key, balance bigint not null); insert into accounts values (1, 10000), (2, 500)") == 1)
+    ATTEMPTS = 0
+    RIVAL_DONE = 0
+    assert_eq(tag_of(crossed(h)), 0)
+    assert_eq(ATTEMPTS, 2)
+    assert_eq(RIVAL_DONE, 1)
+    assert_eq(number(h, "select balance from accounts where id = 1"), 9900)
+    assert_eq(number(h, "select balance from accounts where id = 2"), 600)
+}
+
+// ── a set of rows locked in key order ─────────────────────────────────────────────────────
+
+fn lock_skus(db: i64, keys: i64[], got: i64[]) -> TxOutcome {
+    transaction tx in db {
+        if tx_rows_ordered(tx, "select qty from stock where sku = $1", keys, 0, got) != 3 { rollback 1 }
+    }
+}
+
+test "tx pg: tx_rows_ordered locks the rows of a set of keys and answers each row" {
+    let h = db()
+    assert(h >= 0)
+    assert(run(h, "drop table if exists stock; create table stock (sku int primary key, qty bigint not null); insert into stock values (7, 70), (8, 80), (9, 90)") == 1)
+    let keys: i64[5]
+    keys[0] = 9
+    keys[1] = 7
+    keys[2] = 404
+    keys[3] = 8
+    keys[4] = 7
+    let got: i64[5]
+    assert_eq(tag_of(lock_skus(h, keys, got)), 0)
+    assert_eq(got[0], 90)
+    assert_eq(got[1], 70)
+    assert_eq(got[2], 0 - 1)
+    assert_eq(got[3], 80)
+    assert_eq(got[4], 70)
+}
+
+// ── what the driver answers without a server ───────────────────────────────────────────────
+
+test "tx pg: a handle the driver never gave fails every call, and a refused connection gets no handle" {
+    let args: i64[1]
+    let out: i64[1]
+    assert_eq(tx_begin(999, 0), 0 - PGTX_CONNECTION_FAILURE)
+    assert_eq(tx_commit(999), PGTX_CONNECTION_FAILURE)
+    assert_eq(tx_rollback(999), PGTX_CONNECTION_FAILURE)
+    assert_eq(tx_savepoint(999, "a"), PGTX_CONNECTION_FAILURE)
+    assert_eq(tx_release(999, "a"), PGTX_CONNECTION_FAILURE)
+    assert_eq(tx_rollback_to(999, "a"), PGTX_CONNECTION_FAILURE)
+    assert_eq(tx_lock_row(999, "select 1 where 1 = $1", 1, 0), 0 - 1)
+    assert_eq(tx_exec(999, "select $1", args), PGTX_CONNECTION_FAILURE)
+    assert_eq(tx_query(999, "select $1", args, out), 0 - PGTX_CONNECTION_FAILURE)
+    assert_eq(tx_rows_ordered(999, "select 1 where 1 = $1", args, 0, out), 0)
+    assert_eq(tx_sleep_ms(1), 0)
+    // Nothing listens on port 1.
+    assert_eq(pgtx_handle(pgx_connect(PG_HOST, 1, PG_USER, PG_PASS, PG_DB)), 0 - 1)
+}
+
+test "tx pg: SQLSTATEs pack as the library's codes, and cells read as integers" {
+    assert_eq(pgtx_pack(bytes_from_str("40001")), TX_SERIALIZATION_FAILURE)
+    assert_eq(pgtx_pack(bytes_from_str("40P01")), TX_DEADLOCK)
+    assert_eq(pgtx_int(bytes_from_str("-1234")), 0 - 1234)
+    assert_eq(pgtx_int(bytes_from_str("t")), 1)
+    assert_eq(pgtx_int(bytes_from_str("f")), 0)
+    assert_eq(pgtx_int(bytes_from_str("")), 0)
+    assert_eq(pgtx_int(bytes_from_str("12.50")), 12)
+}

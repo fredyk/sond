@@ -135,6 +135,18 @@ impl Tx for host {
     fn tx_release(tx: i64, name: string) -> i64 { 0 }
     fn tx_rollback_to(tx: i64, name: string) -> i64 { 0 }
     fn tx_lock_row(tx: i64, sql: string, key: i64, mode: i64) -> i64 { 0 }
+    fn tx_rows_ordered(tx: i64, sql: string, keys: i64[], mode: i64, out: i64[]) -> i64 {
+        let mut locked = 0
+        let mut at = tx_key_after(keys, 0, true)
+        for at >= 0 && at < keys.len {
+            let k = keys[at]
+            let got = tx_lock_row(tx, sql, k, mode)
+            if got != 0 - 1 { locked = locked + 1 }
+            tx_spread(keys, k, got, out)
+            at = tx_key_after(keys, k, false)
+        }
+        locked
+    }
     fn tx_exec(tx: i64, sql: string, args: i64[]) -> i64 { syscall(39) }
     fn tx_query(tx: i64, sql: string, args: i64[], out: i64[]) -> i64 { syscall(39) }
     fn tx_sleep_ms(ms: i64) -> i64 { 0 }
@@ -169,6 +181,45 @@ fn main() -> i64 {
 #[test]
 fn a_transaction_on_the_tx_driver_is_an_intercepted_input() {
     accepted(&tx_program("use Tx\nuse TxLog", RUN_ONE));
+}
+
+const LOCK_SET: &str = "\
+fn run(keys: i64[], got: i64[]) -> TxOutcome {
+    transaction tx in 1 {
+        tx_rows_ordered(tx, \"select v from t where k = $1\", keys, 0, got)
+    }
+}
+fn main() -> i64 {
+    let keys: i64[2]
+    let got: i64[2]
+    let o = run(keys, got)
+    0
+}";
+
+// `tx_rows_ordered` is not one of the runtime's: the driver's runs on every replica, and each row
+// lock it takes is a `tx_lock_row`, which the runtime intercepts and puts on the tape.
+#[test]
+fn a_set_of_rows_locked_in_key_order_goes_through_the_intercepted_row_locks() {
+    accepted(&tx_program("use Tx\nuse TxLog", LOCK_SET));
+}
+
+#[test]
+fn a_tx_rows_ordered_that_reaches_the_database_by_itself_is_not_intercepted() {
+    let start = DRIVERS.find("    fn tx_rows_ordered").unwrap();
+    let end = start + DRIVERS[start..].find("    fn tx_exec").unwrap();
+    let drivers = format!(
+        "{}    fn tx_rows_ordered(tx: i64, sql: string, keys: i64[], mode: i64, out: i64[]) -> i64 {{ syscall(39) }}\n{}",
+        &DRIVERS[..start],
+        &DRIVERS[end..]
+    );
+    let src = format!(
+        "{}\n{}\n{drivers}\nuse Tx\nuse TxLog\n{LOCK_SET}\n",
+        library("lib/any/db/tx.snd"),
+        library("lib/any/db/tx_log.snd")
+    );
+    let msg = refused(&src);
+    assert!(msg.contains("tx_rows_ordered"), "the message must name the driver function: {msg}");
+    assert!(msg.contains("not intercepted"), "{msg}");
 }
 
 #[test]

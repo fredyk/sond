@@ -3,7 +3,7 @@
 | Field       | Value |
 |-------------|-------|
 | RFC         | 0022 |
-| Status      | **Part A phase 1 IMPLEMENTED** (`money<C>`, literals, same-currency `+ - *int` and comparisons, refusals E2201-E2210, `lib/any/decimal.snd`, `lib/any/money.snd`). **Part B phases B1-B2 IMPLEMENTED** (parser and AST for §5, the rewrite of §6 in `compiler/src/transaction.rs`, refusals E2220-E2224, E2226, E2228 and E2231, `ensures` at commit, `for update` as a call to the driver, `lib/any/db/tx.snd` with the `Tx` interface of §7.6). **Phase B5 IMPLEMENTED** (replicated mode, §7.7: `compiler/src/replicated_tx_runtime.snd`, the `TxLog` port of `lib/any/db/tx_log.snd`, the failover test). E2225, E2227, E2229 and the PostgreSQL driver are still SPECIFIED (see §10.1). |
+| Status      | **Part A phase 1 IMPLEMENTED** (`money<C>`, literals, same-currency `+ - *int` and comparisons, refusals E2201-E2210, `lib/any/decimal.snd`, `lib/any/money.snd`). **Part B phases B1-B5 IMPLEMENTED** (parser and AST for §5, the rewrite of §6 in `compiler/src/transaction.rs`, refusals E2220-E2231, `ensures` at commit, `for update` as a call to the driver, `lib/any/db/tx.snd` with the `Tx` interface of §7.6 and its method `tx_rows_ordered`, the effect search of §7.1 in `compiler/src/transaction_effects.rs`, the PostgreSQL driver `lib/any/db/postgres/tx_driver.snd` with the examples of §8 run against a real server by `ci/tx-pg-tests.sh`; replicated mode, §7.7: `compiler/src/replicated_tx_runtime.snd`, the `TxLog` port of `lib/any/db/tx_log.snd`, the failover test, and its PostgreSQL provider `lib/any/db/postgres/tx_log.snd`). |
 | Date        | 2026-12-12 |
 | Authors     | Jhon Magdalena Vila |
 | Motivation  | Business code is about amounts of money and about changes to a database that must happen entirely or not at all. In the languages in use today both depend on discipline: money held in a float or a bare integer, and transactions opened and closed by hand. In Sond both become rules the compiler checks. |
@@ -475,20 +475,36 @@ As built (`compiler/src/replicated_tx_runtime.snd`, appended to a `--replicas` b
   `tx_log_record` writes the id and the results so far into `sond_tx_log` inside the open
   transaction, right before COMMIT; a failure there rolls the attempt back and is its commit's
   result. `tx_log_resolve` returns a committed id's record, or records atomically that the id never
-  committed (so a commit of it still in flight fails on that row) and returns -1. A replicated
-  program with `use Tx` must also `use TxLog`; the program never calls these two itself (the
-  replicated-mode check refuses it, since the provider reaches the database directly).
+  committed (so a commit of it still in flight fails on that row) and returns -1. When the
+  database gives no answer it returns `TX_LOG_UNANSWERED` (-2), never -1, and the leader asks
+  again. A replicated program with `use Tx` must also `use TxLog`; the program never calls these
+  two itself (the replicated-mode check refuses it, since the provider reaches the database
+  directly).
+- **On PostgreSQL** (`lib/any/db/postgres/tx_log.snd`, on the connections of `tx_driver.snd`):
+  `sond_tx_log (id bigint primary key, n bigint not null, tape bigint[] not null)`, made by the
+  provider when it is missing. `tx_log_record` sends the table's `create table if not exists` and
+  the insert of the record in one statement batch inside the open transaction; after an earlier
+  failed statement it answers that statement's error and sends nothing. `tx_log_resolve` inserts
+  the id with `n = -1` and `on conflict (id) do nothing`, so it waits for a commit of the id still
+  in flight, then reads `n` and the words. The primary key decides: a commit that comes after the
+  claim fails on the key (23505). Tested against a server by
+  `lib/any/db/postgres/tx_log_pg_test.snd` (`ci/tx-pg-tests.sh`).
+- **`tx_rows_ordered` is not intercepted.** The driver's runs on every replica; each row it locks
+  is a `tx_lock_row`, which is on the tape. A driver whose `tx_rows_ordered` reaches the database
+  by itself is refused in replicated mode (`compiler/tests/replicated_mode.rs`).
 - **Failover.** A new leader that finds a `TXBEGIN` with no `TXEND`, which it did not append
   itself, calls `tx_log_resolve`: a committed id becomes a `TXEND` with its record and a successful
   COMMIT, and the attempt is replayed, not run again; an id that never committed becomes a `TXEND`
-  of -1, which every replica skips, and the attempt is opened again under a new id.
+  of -1, which every replica skips, and the attempt is opened again under a new id; no answer
+  appends nothing, and the leader asks again.
 - **A leader that loses its leadership inside an attempt** rolls it back and exits (code 74), and
   replays from the log when it is started again.
 - **Tests** (`compiler/tests/replicated_run.rs`, three replicas and a database driver kept in one
   file by the test): `a_transaction_runs_once_on_the_leader_and_replays_on_the_followers`,
-  `killing_the_leader_between_commit_and_log_append_resolves_the_outcome` (the B5 criterion of §9)
-  and `killing_the_leader_before_its_commit_runs_the_transaction_again`. The compile-time rules are
-  in `compiler/tests/replicated_mode.rs`.
+  `killing_the_leader_between_commit_and_log_append_resolves_the_outcome` (the B5 criterion of
+  §9), `killing_the_leader_before_its_commit_runs_the_transaction_again` and
+  `a_database_that_gives_no_answer_is_asked_again`. The compile-time rules are in
+  `compiler/tests/replicated_mode.rs`.
 
 ### 7.8 Part B error codes
 
@@ -603,8 +619,8 @@ fn book_seat(db: Db, seat: i64) -> i64 {
 | A3 | JSON and PostgreSQL NUMERIC codecs | round trip of the edge values (MIN, MAX, scale 0 and 4) |
 | **B1 (done)** | parser and AST for §5 | every `#[ignore]` test in `compiler/tests/transaction_syntax.rs` passes and loses its attribute |
 | **B2 (done)** | desugaring and the checks E2220-E2224 | a sondc refusal test per code; a fake `Tx` driver records begin/commit/rollback order |
-| B3 | E2225-E2229 (effects, concurrency, locks) | refusal tests; a two-transaction deadlock test resolved by retry |
-| B4 | PostgreSQL driver; `ensures`; retry against a real server | the 4 examples of §8 run against PostgreSQL in CI |
+| **B3 (done)** | E2225-E2229 (effects, concurrency, locks) | refusal tests; a two-transaction deadlock test resolved by retry |
+| **B4 (done)** | PostgreSQL driver; `ensures`; retry against a real server | the 4 examples of §8 run against PostgreSQL in CI |
 | **B5 (done)** | replicated mode (§7.7) | failover test: kill the leader between COMMIT and log append, the new leader resolves the outcome |
 
 ## 10. Limits of phase 1, as built
@@ -616,7 +632,7 @@ fn book_seat(db: Db, seat: i64) -> i64 {
   the pointer pass has been that a false refusal is worse than a missed one.
 - **Amounts in arrays.** Arrays of amounts are `i64[]` with `money_minor` on the way in.
 
-### 10.1 Limits of part B, as built (B1-B2)
+### 10.1 Limits of part B, as built (B1-B5)
 
 - **Built:** the rewrite of §6 with retry, backoff, `Exhausted` and `Failed`; savepoints and
   `rollback to`; nested transactions as anonymous savepoints; `after commit`, run once after a
@@ -625,10 +641,39 @@ fn book_seat(db: Db, seat: i64) -> i64 {
   E2221, E2222, E2223, E2224, E2226, E2228 and E2231. Tests: `compiler/tests/transaction_syntax.rs`,
   `compiler/tests/transaction_lowering.rs` (a fake driver records the order of its calls) and
   `lib/any/db/tx_test.snd`.
-- **Not built:** E2225 (effects that cannot be undone), E2227 (a lock that escapes), E2229 (lock
-  order), the static proof of `ensures` and the PostgreSQL driver (B4), with its `TxLog` provider.
-  Replicated mode (B5) is built: see §7.7.
-  `for update` returns the driver's `i64`, not a `Locked<T>`.
+- **Built in B3:** E2225, E2227 and E2229, with `#[effect(reversible)]`, `#[idempotent]` and
+  `#[lock_rank(N)]`, and `tx_rows_ordered`, a method of the `Tx` port each driver writes with the
+  helpers `tx_key_after` and `tx_spread` (a library function cannot call a port's method); a deadlock reported at commit is retried (tests in
+  `compiler/tests/transaction_lowering.rs`).
+  - E2225 follows calls by name from the body. A `syscall` is irreversible unless it is one that
+    acts only inside the process (memory, clocks, its own identity, waiting, `read`), known by its
+    `SYS_*` name or, for a bare number, its x86-64 Linux number. A call through a method or a
+    function value, and the body of a generic function, are not followed. A channel send is a call
+    of `send`. The methods of `Tx` are the transaction's own connection and are not followed.
+  - E2227 tracks the names bound to `for update` and the names bound to them in turn. A lock is
+    refused in an `after commit` block, in the code of a `rollback`, and stored in a variable
+    declared outside the nested transaction that took it; storing it outside the outermost
+    transaction is E2224, and `return` is E2221.
+  - E2229 refuses only an order that is known to be wrong: on one query, a literal key after a
+    larger one, `k + a` after `k + b` with `a < b`, or two variables locked in one order where the
+    same function also locks them in the other; across query constants, a lower `#[lock_rank]`
+    after a higher one. The prover is not asked whether keys ascend: an order the compiler cannot
+    read compiles, and a deadlock between such locks is left to the retry (§7.5).
+- **Built in B4:** `lib/any/db/postgres/tx_driver.snd`, the `Tx` driver over the wire protocol of
+  `client.snd`. `pgtx_handle(conn)` registers a connection. The first failed statement of a
+  transaction is kept, the statements after it are not sent, and `tx_commit` rolls back and answers
+  it, so 40001 and 40P01 met by any statement reach the retry; `rollback to` a savepoint forgets
+  it. Statement parameters are integers sent as text; `tx_lock_row` appends the locking clause and
+  answers the first column of the row as an integer (-1 when no row was locked); `tx_query` writes
+  the rows' columns as integers into `out` and answers the row count, or 0 minus the error.
+  `lib/any/db/postgres/tx_pg_test.snd` runs §8.1 to §8.4 and a two-connection deadlock against
+  PostgreSQL (`ci/tx-pg-tests.sh` installs and starts the server).
+- **Built in B5:** replicated mode, see §7.7.
+- **Built in B5:** the `TxLog` provider for PostgreSQL, `lib/any/db/postgres/tx_log.snd` (§7.7).
+- **Not built:** the static proof of `ensures`. `for update` returns the driver's `i64`, not a
+  `Locked<T>`; the driver reads cells as integers only. A replicated program cannot open its
+  PostgreSQL connection yet: `pgx_connect` reaches the kernel and is not intercepted (RFC-0018
+  §8), so the provider is tested outside replicated mode.
 - **Nested transactions are found by name.** A transaction whose `in` names an enclosing
   transaction is nested; any other transaction inside a body is refused. There is no `Conn` type
   distinct from `Tx` yet.

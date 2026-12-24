@@ -1,0 +1,82 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// lib/any/db/postgres/tx_log.snd: the PostgreSQL provider of the `TxLog` port (RFC-0022 §7.7), on
+// the connections of tx_driver.snd. A replicated program that runs its transactions on
+// PostgreSQL includes this file and says `use TxLog` next to `use Tx`; the runtime calls the two
+// functions, the program never does.
+//
+// The table, made by the provider when it is missing (the role needs CREATE on its schema):
+//
+//   sond_tx_log (id bigint primary key, n bigint not null, tape bigint[] not null)
+//
+// `n` is the number of words of a committed attempt's record, or -1 for an id that never
+// committed. The primary key decides between a late commit and a new leader: whichever writes the
+// id first wins, and the other fails on the key (a commit) or finds the row (a leader).
+
+include "any/db/tx_log.snd"
+include "any/db/postgres/tx_driver.snd"
+
+let PGTXLOG_CREATE: string = "create table if not exists sond_tx_log (id bigint primary key, n bigint not null, tape bigint[] not null)"
+
+// `sql` with the decimal digits of `id` appended.
+fn pgtxlog_with_id(sql: string, id: i64) -> *Bytes {
+    let q = bytes_from_str(sql)
+    bytes_append_int(q, id)
+    q
+}
+
+// The statement that records the first `n` words of `tape` under `id`: integers only, written
+// into the text by the provider, so the statement needs no parameters.
+fn pgtxlog_insert(id: i64, tape: i64[], n: i64) -> *Bytes {
+    let q = bytes_from_str(PGTXLOG_CREATE)
+    bytes_append_str(q, "; insert into sond_tx_log (id, n, tape) values (")
+    bytes_append_int(q, id)
+    bytes_append_str(q, ", ")
+    bytes_append_int(q, n)
+    bytes_append_str(q, ", '{")
+    for k in 0..n {
+        if k > 0 { bytes_push(q, 44) }                 // ','
+        if k >= 0 && k < tape.len { bytes_append_int(q, tape[k]) }
+    }
+    bytes_append_str(q, "}')")
+    q
+}
+
+impl TxLog for host {
+    fn tx_log_record(tx: i64, id: i64, tape: i64[], n: i64) -> i64 {
+        if pgtx_valid(tx) == 0 { return PGTX_CONNECTION_FAILURE }
+        if pgtx_err(tx) != 0 { return pgtx_err(tx) }
+        // A record longer than its tape is not sent: the transaction cannot commit it.
+        if n < 0 || n > tape.len { return PGTX_IN_FAILED_TRANSACTION }
+        // Inside the open transaction: the record commits with it, or not at all.
+        pgtx_note(tx, pgtx_state(pgtx_simple(pgtx_conn(tx), pgtxlog_insert(id, tape, n))))
+    }
+    fn tx_log_resolve(conn: i64, id: i64, tape: i64[]) -> i64 {
+        if pgtx_valid(conn) == 0 { return TX_LOG_UNANSWERED }
+        let c = pgtx_conn(conn)
+        // Claims the id for "never committed", making the table first when it is missing. A
+        // commit of the id still in flight holds the key: the insert waits for it, and does
+        // nothing when it committed.
+        let claim = bytes_from_str(PGTXLOG_CREATE)
+        bytes_append_str(claim, "; insert into sond_tx_log (id, n, tape) values (")
+        bytes_append_int(claim, id)
+        bytes_append_str(claim, ", -1, '{}') on conflict (id) do nothing returning n")
+        let r = pgtx_simple(c, claim)
+        if pgtx_state(r) != 0 { return TX_LOG_UNANSWERED }
+        if pgx_nrows(r) == 1 { return 0 - 1 }
+        // The id was there already: a committed record, or an earlier claim. A row per word, or
+        // one row with no word.
+        let q = pgtxlog_with_id("select n, coalesce(w, 0) from sond_tx_log left join lateral unnest(tape) with ordinality as u(w, k) on true where id = ", id)
+        bytes_append_str(q, " order by k")
+        let rows = pgtx_simple(c, q)
+        if pgtx_state(rows) != 0 || pgx_nrows(rows) == 0 { return TX_LOG_UNANSWERED }
+        let n = pgtx_int(pgx_val(rows, 0, 0))
+        if n < 0 { return 0 - 1 }
+        let got = pgx_nrows(rows)
+        for k in 0..n {
+            if k >= 0 && k < tape.len && k < got { tape[k] = pgtx_int(pgx_val(rows, k, 1)) }
+        }
+        n
+    }
+}

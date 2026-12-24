@@ -620,9 +620,18 @@ impl Parser {
             // gate) marks the next `fn` as compiled for that CPU feature (see `crate::vector`).
             let mut keep = true;
             let mut target_features: Vec<String> = Vec::new();
+            // RFC-0022 §7.1 and §7.3: `#[effect(reversible)]`, `#[idempotent]` on a function and
+            // `#[lock_rank(N)]` on a query constant.
+            let mut attrs: Vec<String> = Vec::new();
+            let mut lock_rank: Option<(i64, usize)> = None;
             while self.peek() == Some(&Token::Hash) {
                 if let Some(tf) = self.parse_optional_target_feature() {
                     target_features.push(tf);
+                } else if let Some((attr, at)) = self.parse_optional_tx_attr() {
+                    match attr.strip_prefix("lock_rank=") {
+                        Some(n) => lock_rank = Some((n.parse().expect("digits"), at)),
+                        None => attrs.push(attr),
+                    }
                 } else {
                     keep &= self.parse_optional_feature_gate();
                 }
@@ -642,6 +651,27 @@ impl Parser {
                 self.fail_at(
                     self.pos,
                     "`#[target_feature(..)]` applies to a function: put it on the line before `fn`"
+                        .to_string(),
+                );
+            }
+            let item_kind = if matches!(self.peek(), Some(Token::Pub | Token::Priv)) {
+                self.tokens.get(self.pos + 1)
+            } else {
+                self.peek()
+            };
+            if !attrs.is_empty() && !matches!(item_kind, Some(Token::Fn | Token::Wrapping | Token::Interrupt)) {
+                self.fail_at(
+                    self.pos,
+                    format!("`#[{}]` applies to a function: put it on the line before `fn`", attrs[0]),
+                );
+            }
+            if let Some((_, at)) = lock_rank
+                && !matches!(item_kind, Some(Token::Let) | Some(Token::Ident(_)))
+            {
+                self.fail_at(
+                    at,
+                    "`#[lock_rank(N)]` applies to a module-level query constant: put it on the line \
+                     before `let NAME: string = \"..\"`"
                         .to_string(),
                 );
             }
@@ -780,6 +810,7 @@ impl Parser {
                 Some(Token::Fn | Token::Interrupt | Token::Wrapping) => {
                     let mut f = self.parse_function();
                     f.target_features = target_features;
+                    f.attrs = attrs;
                     if keep {
                         funcs.push(f);
                     }
@@ -844,6 +875,7 @@ impl Parser {
                             ty,
                             init: value,
                             is_unsafe,
+                            lock_rank: lock_rank.map(|(n, _)| n),
                         });
                     }
                 }
@@ -1074,6 +1106,55 @@ impl Parser {
         Some(name)
     }
 
+    /// Parses `#[effect(reversible)]` or `#[idempotent]` (answered as `effect(reversible)` and
+    /// `idempotent`) or `#[lock_rank(N)]` (answered as `lock_rank=N`), with the position of the
+    /// `#`; `None`, consuming nothing, before any other attribute (RFC-0022 §7.1 and §7.3).
+    fn parse_optional_tx_attr(&mut self) -> Option<(String, usize)> {
+        if self.peek() != Some(&Token::Hash) || self.peek_at(1) != Some(&Token::LBracket) {
+            return None;
+        }
+        let word = match self.peek_at(2) {
+            Some(Token::Ident(k)) if ["effect", "idempotent", "lock_rank"].contains(&k.as_str()) => k.clone(),
+            _ => return None,
+        };
+        let at = self.pos;
+        self.advance(); // `#`
+        self.advance(); // `[`
+        self.advance(); // the word
+        let attr = match word.as_str() {
+            "idempotent" => word,
+            "effect" => {
+                self.expect(Token::LParen);
+                let what_pos = self.pos;
+                let what = self.expect_ident();
+                if what != "reversible" {
+                    self.fail_at(
+                        what_pos,
+                        format!(
+                            "`#[effect({what})]`: the one effect an attribute declares is \
+                             `reversible`, an effect that goes through the transaction's own \
+                             connection and is undone with it"
+                        ),
+                    );
+                }
+                self.expect(Token::RParen);
+                "effect(reversible)".to_string()
+            }
+            _ => {
+                self.expect(Token::LParen);
+                let n_pos = self.pos;
+                let n = match self.advance() {
+                    Token::Int(n) => n,
+                    _ => self.fail_at(n_pos, "`#[lock_rank(N)]` takes a whole number: the rank".to_string()),
+                };
+                self.expect(Token::RParen);
+                format!("lock_rank={n}")
+            }
+        };
+        self.expect(Token::RBracket);
+        Some((attr, at))
+    }
+
     /// Parses an optional `#[feature(NAME)]` / `#[feature(!NAME)]` gate on the next top-level
     /// item and returns whether that item is KEPT: present when the feature is active, or, negated,
     /// present when it is not. A gate on a feature nothing declares is refused, so a typo can
@@ -1090,8 +1171,9 @@ impl Parser {
             self.fail_at(
                 kw_pos,
                 format!(
-                    "unknown attribute `{kw}`; the attributes are `#[feature(NAME)]` and \
-                     `#[target_feature(NAME)]`"
+                    "unknown attribute `{kw}`; the attributes are `#[feature(NAME)]`, \
+                     `#[target_feature(NAME)]`, `#[effect(reversible)]`, `#[idempotent]` and \
+                     `#[lock_rank(N)]`"
                 ),
             );
         }
@@ -1320,7 +1402,7 @@ impl Parser {
     /// struct instances that exist, see `generics.rs`.
     fn parse_generic_impl(&mut self) -> crate::generics::GenericImpl {
         self.expect(Token::Impl);
-        let _own = self.parse_type_params();
+        let own = self.parse_type_params();
         let base = self.expect_ident();
         let mut header_args = Vec::new();
         if self.eat(Token::Lt) {
@@ -1348,7 +1430,7 @@ impl Parser {
             self.skip_semicolons();
         }
         self.expect(Token::RBrace);
-        crate::generics::GenericImpl { base, header_args, methods }
+        crate::generics::GenericImpl { base, header_args, tparams: own, methods }
     }
 
     pub fn parse_function(&mut self) -> Function {
@@ -1412,6 +1494,7 @@ impl Parser {
             is_unsafe,
             unsafe_blocks,
             target_features: Vec::new(),
+            attrs: Vec::new(),
             body,
             origin: crate::ast::Origin { line, is_const, parents: 0 },
         };

@@ -122,7 +122,7 @@ No `..=`, step or reverse range: use the three-part `for`. `for i in 0..n` is TH
 - `struct P { x: i64, y: f64 }`; `P { x: 1, y: 2.0 }` or `let p: P` (zeroed); methods in `impl P { fn m(self) -> i64 {..} }`, `p.m()`.
 - **Value vs pointer**: a struct parameter is read-only; to mutate take `*P` and pass the variable: `fn inc(c: *P) { c.x = c.x + 1 }`, `inc(p)`. Methods fix the kind: with `fn m(self)` the struct is a value and never `*P`; with `fn m(self: *P)` it is always `*P`. `a[i].x` on an array of structs is refused: keep the element behind its own `*P`.
 - `enum Shape { Circle(i64), Square(i64) }`; `match s { Circle(r) => 3 * r * r, Square(w) => w * w }`.
-- Generics: `fn first<T>(a: T, b: T) -> T`, `struct Pair<T> { a: T, b: T }`, `vec_new<i64>()`.
+- Generics: `fn first<T>(a: T, b: T) -> T`, `struct Pair<T> { a: T, b: T }`, `vec_new<i64>()`. A body uses only what its bounds grant (E2903): `<` needs `T: Ordered`, `+ - * /` `Number`, `% & |` `Integer`, `==` `Equatable`; a bare `T` is only moved.
 
 ```sond
 include "any/result.snd"
@@ -178,8 +178,8 @@ fn main() -> i64 {
 
 - `linear type File` (in `x86_64/linux/io.snd`): from `let f: File = fd` on, every path calls `close_fd(f)` exactly once; `read_buf(f, buf, n)` and `write_buf` borrow. Check `fd < 0` BEFORE binding. `fd_stdout()` is in `x86_64/linux/fd.snd`.
 - `money<EUR>`: `+ -` and comparisons within one currency, `*` by an integer; no `/`, no `as`, overflow traps. `money_minor(m)`, `money_from_minor(n)`; division and tax in `any/money.snd`.
-- Transactions (`any/db/tx.snd` + a driver `impl Tx for host {..}` + `use Tx`): `let o = transaction tx in conn isolation serializable retry 3 { .. rollback 2 .. }` commits at the end of the body; `match o { Committed => .., RolledBack(c) => .., Exhausted => .., Failed(c) => .. }`. No `return` or `spawn` inside.
-- Replicated mode (`sondc app.snd --replicas=h1:7000,h2:7000,h3:7000`): the program reaches the outside only through `rep_accept`/`rep_read`/`rep_write`/`rep_close`, `rep_time_ns()`, `rep_random()` and `rep_read_file(path, buf, cap)`; with `use Tx` it also needs `include "any/db/tx_log.snd"` and `use TxLog`.
+- Transactions (`any/db/tx.snd` + a driver `impl Tx for host {..}` + `use Tx`): `let o = transaction tx in conn isolation serializable retry 3 { .. rollback 2 .. }` commits at the end of the body; `match o { Committed => .., RolledBack(c) => .., Exhausted => .., Failed(c) => .. }`. No `return` or `spawn` inside; a call reaching `print`, a `syscall` or `spawn` goes in `after commit { .. }` (E2225). PostgreSQL driver: `include "any/db/postgres/tx_driver.snd"`, `pgtx_handle(pgx_connect(..))`.
+- Replicated mode (`sondc app.snd --replicas=h1:7000,h2:7000,h3:7000`): the program reaches the outside only through `rep_accept`/`rep_read`/`rep_write`/`rep_close`, `rep_time_ns()`, `rep_random()` and `rep_read_file(path, buf, cap)`; with `use Tx` it also needs `include "any/db/tx_log.snd"` and `use TxLog` (PostgreSQL: `any/db/postgres/tx_log.snd`).
 - `let mut stock = 10` at module level, then `on change stock(old, new) { .. }` runs when a write changes it (`on write` on every write).
 
 ## Contracts (proven at compile time)
@@ -331,9 +331,13 @@ match o { Committed => .., RolledBack(c) => .., Exhausted => .., Failed(c) => ..
 - `retry N` (a literal, E2231) re-runs the body on a serialization failure or a deadlock, waiting 1, 2, 4 .. 100 ms; past `N` the outcome is `Exhausted`. Any other error is `Failed(code)`; a false `ensures` at commit is `Failed(2230)`.
 - `transaction t2 in tx { .. }` inside `tx` is a nested transaction (a savepoint); no `retry` (E2223) and no `isolation` on it.
 - Refused in a body: `return`, or `break`/`continue` leaving it or a savepoint (E2221); `rollback to` outside its savepoint (E2222); assigning a name declared outside the body (E2224); `spawn`, `par`, `graph`, `fork` (E2226); a query literal that already locks (E2228).
+- Refused too: a call that reaches an effect no rollback undoes, `print*`, `write`, a `syscall` that acts outside the process, `spawn`/`par`/`graph`/`fork`, a channel `send` (E2225; the message names the path). `#[idempotent]` (safe to repeat) or `#[effect(reversible)]` (acts through the transaction) on a `fn` stops the search; `after commit { .. }` allows them.
+- A locked row may not leave its transaction: read in `after commit`, in a `rollback` code, or stored outside the nested transaction that locked it (E2227).
+- Locks in an order known to be wrong (E2229): one query with literal keys descending, or `k + 1` before `k`, or two variables locked in one order and elsewhere in the other; `#[lock_rank(N)]` on a query constant, taken in decreasing rank. Lock a set of keys with `tx_rows_ordered(tx, sql, keys, mode, out)`, a `Tx` method (a driver writes it with `tx_key_after` and `tx_spread`); an order the compiler cannot read compiles and is left to `retry`.
 - `transaction`, `savepoint`, `rollback`, `after`, `commit`, `update`, `nowait`, `skip`, `locked` are contextual: they stay usable as names.
-- Not yet: E2225 (irreversible effects), E2227/E2229 (lock escape and order), a PostgreSQL driver.
-- In replicated mode (RFC-0018, `--replicas`) a program with `use Tx` also includes `any/db/tx_log.snd` and has `use TxLog` with a provider (refused otherwise). The leader runs each attempt against the database and records its id and what its body read in `sond_tx_log`, inside the attempt, before COMMIT; the followers replay it from the log without the database. A new leader asks the database (`tx_log_resolve`) about an attempt its predecessor left open: committed, it is not run again; not committed, it runs again under a new id. A program never calls `tx_log_*` itself.
+- PostgreSQL: `lib/any/db/postgres/tx_driver.snd` is the `Tx` driver (`let db = pgtx_handle(pgx_connect(..))`). The first error of a statement aborts the transaction: later statements are not sent, and the commit rolls back and answers it, so 40001 and 40P01 reach `retry`. `tx_lock_row` answers the row's first column as an integer, -1 for no row; `tx_query` writes the rows' columns as integers into `out` and answers the row count.
+- In replicated mode (RFC-0018, `--replicas`) a program with `use Tx` also includes `any/db/tx_log.snd` and has `use TxLog` with a provider (refused otherwise). The leader runs each attempt against the database and records its id and what its body read in `sond_tx_log`, inside the attempt, before COMMIT; the followers replay it from the log without the database. A new leader asks the database (`tx_log_resolve`) about an attempt its predecessor left open: committed, it is not run again; not committed, it runs again under a new id. A program never calls `tx_log_*` itself. PostgreSQL's provider is `lib/any/db/postgres/tx_log.snd` (table `sond_tx_log`, made when missing).
+- Not yet: `for update` gives the driver's `i64`, not a `Locked<T>`.
 
 ### Replicated mode (RFC-0018)
 

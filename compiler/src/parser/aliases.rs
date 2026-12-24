@@ -165,6 +165,7 @@ impl Parser {
             is_unsafe,
             unsafe_blocks,
             target_features: Vec::new(),
+            attrs: Vec::new(),
             body,
             origin: crate::ast::Origin { line, is_const: false, parents: 0 },
         }

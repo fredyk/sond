@@ -125,7 +125,7 @@ pub fn check_replicated_with_trusted(src: &str, trusted: &[&str]) -> Result<(), 
     let uses: Vec<String> = parser.take_uses().into_iter().map(|u| u.port).collect();
     // A transaction that cannot be rewritten is refused later, with its own code; the rules here
     // then have nothing more to say about it.
-    if crate::transaction::lower(&mut funcs, &enums).is_err() {
+    if crate::transaction::lower(&mut funcs, &enums, &globals).is_err() {
         return Ok(());
     }
     let uses_tx = uses.iter().any(|u| u == "Tx");

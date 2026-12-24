@@ -1,0 +1,170 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// The PostgreSQL provider of `TxLog` (tx_log.snd) against a REAL server: a record commits or rolls
+// back with its transaction, `tx_log_resolve` gives a committed record back, and an id it finds
+// uncommitted is claimed so that a late commit of it fails.
+//
+// The server: 127.0.0.1, the port in SOND_PG_PORT (5432 when it is not set), role `sond` with
+// password `sond`, database `sond_tx`; ci/tx-pg-tests.sh starts one so. The calls the runtime of
+// a replicated program makes are made here by hand, one connection, one attempt at a time.
+
+include "any/db/postgres/tx_log.snd"
+include "x86_64/linux/env.snd"
+include "x86_64/linux/testing.snd"
+
+use Tx
+use TxLog
+
+// The server's port: SOND_PG_PORT, or 5432.
+fn pg_port() -> i64 {
+    let v = env_value("SOND_PG_PORT")
+    if v.len == 0 { return 5432 }
+    let mut n = 0
+    for i in 0..v.len {
+        if v[i] >= 48 && v[i] <= 57 { n = n * 10 + (v[i] - 48) }
+    }
+    n
+}
+
+let mut DB = 0 - 1
+
+// The test's connection, registered with the driver, or -1 with the reason printed.
+fn db() -> i64 {
+    if DB < 0 {
+        DB = pgtx_handle(pgx_connect("127.0.0.1", pg_port(), "sond", "sond", "sond_tx"))
+        if DB < 0 {
+            print("  no PostgreSQL server: tx_log_pg_test needs one on 127.0.0.1 at SOND_PG_PORT (default 5432), role sond with password sond, database sond_tx\n")
+        }
+    }
+    DB
+}
+
+// Runs `sql` outside any transaction; 1 when the server accepted it.
+fn run(h: i64, sql: string) -> i64 {
+    pgx_res_ok(pgx_query(pgtx_conn(h), sql))
+}
+
+// The integer in the first column of the first row of `sql`, run outside any transaction.
+fn number(h: i64, sql: string) -> i64 {
+    pgtx_int(pgx_val(pgx_query(pgtx_conn(h), sql), 0, 0))
+}
+
+// A connection with no sond_tx_log table: the provider makes it.
+fn fresh() -> i64 {
+    let h = db()
+    assert(h >= 0)
+    assert(run(h, "drop table if exists sond_tx_log") == 1)
+    h
+}
+
+test "tx log pg: a record commits with its transaction and resolves to its words" {
+    let h = fresh()
+    let tape: i64[3]
+    tape[0] = 7
+    tape[1] = 0 - 9000000000
+    tape[2] = 42
+    let tx = tx_begin(h, 3)
+    assert(tx >= 0)
+    assert_eq(tx_log_record(tx, 4294967301, tape, 3), 0)
+    assert_eq(tx_commit(tx), 0)
+    let back: i64[8]
+    assert_eq(tx_log_resolve(h, 4294967301, back), 3)
+    assert_eq(back[0], 7)
+    assert_eq(back[1], 0 - 9000000000)
+    assert_eq(back[2], 42)
+    assert_eq(back[3], 0)
+    // Asked again, the answer is the same.
+    assert_eq(tx_log_resolve(h, 4294967301, back), 3)
+}
+
+test "tx log pg: a record rolled back leaves the id uncommitted, and a late commit of it fails" {
+    let h = fresh()
+    let tape: i64[2]
+    tape[0] = 1
+    tape[1] = 2
+    let tx = tx_begin(h, 0)
+    assert(tx >= 0)
+    assert_eq(tx_log_record(tx, 77, tape, 2), 0)
+    assert_eq(tx_rollback(tx), 0)
+    let back: i64[2]
+    assert_eq(tx_log_resolve(h, 77, back), 0 - 1)
+    assert_eq(number(h, "select n from sond_tx_log where id = 77"), 0 - 1)
+    // The id is claimed: the attempt, committing late, fails on its record and rolls back.
+    let late = tx_begin(h, 0)
+    assert(late >= 0)
+    assert_eq(tx_log_record(late, 77, tape, 2), pgtx_pack(bytes_from_str("23505")))
+    assert_eq(tx_commit(late), pgtx_pack(bytes_from_str("23505")))
+    assert_eq(tx_log_resolve(h, 77, back), 0 - 1)
+    assert_eq(number(h, "select count(*) from sond_tx_log"), 1)
+}
+
+test "tx log pg: an id nobody recorded is claimed as never committed" {
+    let h = fresh()
+    let back: i64[1]
+    assert_eq(tx_log_resolve(h, 5, back), 0 - 1)
+    assert_eq(number(h, "select count(*) from sond_tx_log where id = 5 and n = -1"), 1)
+}
+
+test "tx log pg: a long record keeps every word in order" {
+    let h = fresh()
+    let tape: i64[2000]
+    for k in 0..2000 {
+        tape[k] = k * 1000003 - 999
+    }
+    let tx = tx_begin(h, 0)
+    assert(tx >= 0)
+    assert_eq(tx_log_record(tx, 9, tape, 2000), 0)
+    assert_eq(tx_commit(tx), 0)
+    let back: i64[2000]
+    assert_eq(tx_log_resolve(h, 9, back), 2000)
+    let mut same = 1
+    for k in 0..2000 {
+        if back[k] != k * 1000003 - 999 { same = 0 }
+    }
+    assert_eq(same, 1)
+}
+
+test "tx log pg: a transaction that already failed answers its first error and records nothing" {
+    let h = fresh()
+    assert(run(h, "create table if not exists sond_tx_log (id bigint primary key, n bigint not null, tape bigint[] not null)") == 1)
+    let tape: i64[1]
+    let args: i64[1]
+    let tx = tx_begin(h, 0)
+    assert(tx >= 0)
+    let failed = tx_exec(tx, "select v from no_such_table where v = $1", args)
+    assert(failed != 0)
+    assert_eq(tx_log_record(tx, 11, tape, 1), failed)
+    assert_eq(tx_commit(tx), failed)
+    assert_eq(number(h, "select count(*) from sond_tx_log"), 0)
+}
+
+test "tx log pg: a handle the driver never gave gets no answer, never a -1" {
+    let tape: i64[1]
+    assert_eq(tx_log_record(999, 1, tape, 1), PGTX_CONNECTION_FAILURE)
+    assert_eq(tx_log_resolve(999, 1, tape), TX_LOG_UNANSWERED)
+}
+
+test "tx log pg: a record longer than its tape is refused and sends nothing" {
+    let h = fresh()
+    let tape: i64[1]
+    let tx = tx_begin(h, 0)
+    assert(tx >= 0)
+    assert_eq(tx_log_record(tx, 12, tape, 2), PGTX_IN_FAILED_TRANSACTION)
+    assert_eq(tx_log_record(tx, 12, tape, 0 - 1), PGTX_IN_FAILED_TRANSACTION)
+    assert_eq(tx_rollback(tx), 0)
+    let back: i64[1]
+    assert_eq(tx_log_resolve(h, 12, back), 0 - 1)
+}
+
+test "tx log pg: a sond_tx_log the provider cannot read gets no answer, never a -1" {
+    let h = fresh()
+    let back: i64[1]
+    // No column n: the claim fails.
+    assert(run(h, "create table sond_tx_log (id bigint primary key)") == 1)
+    assert_eq(tx_log_resolve(h, 3, back), TX_LOG_UNANSWERED)
+    // The id is there, and its tape is no array: the read fails.
+    assert(run(h, "drop table sond_tx_log; create table sond_tx_log (id bigint primary key, n bigint not null, tape text not null); insert into sond_tx_log values (3, 1, 'x')") == 1)
+    assert_eq(tx_log_resolve(h, 3, back), TX_LOG_UNANSWERED)
+    assert(run(h, "drop table sond_tx_log") == 1)
+}

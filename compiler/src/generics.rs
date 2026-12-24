@@ -32,6 +32,8 @@ pub struct GenericImpl {
     pub base: String,
     /// the names written in the impl's own `Vec<U>` header, one per type argument of the struct
     pub header_args: Vec<String>,
+    /// the impl's own `impl<U: Bound>` list: the constraints its methods are checked against
+    pub tparams: Vec<TParam>,
     pub methods: Vec<Function>,
 }
 
@@ -138,7 +140,7 @@ pub fn parse_text(s: &str) -> Type {
 }
 
 /// `Vec<i64>` -> ("Vec", ["i64"]).
-fn split_applied(name: &str) -> Option<(String, Vec<String>)> {
+pub(crate) fn split_applied(name: &str) -> Option<(String, Vec<String>)> {
     let open = name.find('<')?;
     if !name.ends_with('>') {
         return None;
@@ -162,7 +164,7 @@ fn mangle_text(t: &Type) -> String {
     }
 }
 
-fn subst(t: &Type, map: &HashMap<String, Type>) -> Type {
+pub(crate) fn subst(t: &Type, map: &HashMap<String, Type>) -> Type {
     match t {
         Type::Named(n) => {
             if let Some(r) = map.get(n) {
@@ -244,6 +246,8 @@ pub fn instantiate(
     {
         return Ok(());
     }
+    // E2903: every generic body is typed against its constraints before any copy is made.
+    crate::generic_bounds::check(&gfns, &gstructs, &impls, structs, funcs)?;
     let generic_names: HashSet<String> = gfns.iter().map(|g| g.func.name.clone()).collect();
     funcs.retain(|f| !generic_names.contains(&f.name));
     let mut g = G {
