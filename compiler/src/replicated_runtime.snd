@@ -4,8 +4,9 @@
 // The replicated-mode runtime (RFC-0018). The compiler appends this file to every program built
 // with --replicas, after the rule checks, together with `rep_list_text()`, which returns the
 // --replicas list as a NUL-terminated string. The program reaches the network only through
-// rep_listen, rep_accept, rep_read, rep_write and rep_close: each one consumes the next entry of
-// the replicated log. The leader performs the real operation and appends its result; a follower
+// rep_listen, rep_accept, rep_read, rep_write and rep_close, and the clock, randomness and files
+// only through rep_time_ns, rep_random and rep_read_file: each one consumes the next entry of the
+// replicated log. The leader performs the real operation and appends its result; a follower
 // returns the recorded result and performs no output.
 //
 // Step 1 of the MVP: replica 0 is the fixed leader. Elections, persistence and the tie-break rule
@@ -29,6 +30,7 @@ let REP_SYS_listen = 50
 let REP_SYS_setsockopt = 54
 let REP_SYS_fcntl = 72
 let REP_SYS_clock_gettime = 228
+let REP_SYS_getrandom = 318
 let REP_SYS_exit = 60
 
 let REP_EAGAIN = 0 - 11
@@ -40,6 +42,12 @@ let REP_E_ACCEPT = 1
 let REP_E_READ = 2
 let REP_E_WRITE = 3
 let REP_E_CLOSE = 4
+let REP_E_TIME = 5
+let REP_E_RANDOM = 6
+let REP_E_FILE = 7
+// A transaction's start and its end (RFC-0022 section 7.7, in replicated_tx_runtime.snd).
+let REP_E_TXBEGIN = 8
+let REP_E_TXEND = 9
 
 // Message types on the Raft wire.
 let REP_M_APPEND = 1
@@ -57,6 +65,8 @@ let REP_BATCH = 8
 let REP_HB_MS = 20
 let REP_RETRY_MS = 200
 let REP_MAXREAD = 4096
+// The most bytes one file read logs.
+let REP_MAXFILE = 65536
 
 // Words of the state block (REP_MEM), by index.
 let REP_F_ID = 0
@@ -117,6 +127,7 @@ let mut REP_LOAD = 0
 let mut REP_NAMES = 0
 let mut REP_HOSTS = 0
 let mut REP_HP = 0
+let mut REP_FSCR = 0
 
 // Room for /etc/hosts (read whole on each lookup).
 let REP_HOSTS_SIZE = 1048576
@@ -599,6 +610,15 @@ fn rep_send_append(j: i64) {
     let loglen = rep_get(REP_F_LOGLEN)
     let mut cnt = loglen - nx
     if cnt > REP_BATCH { cnt = REP_BATCH }
+    // A frame must fit the receiver's buffer: entries are added while their bytes fit, and the
+    // first one always goes (an entry's data is at most REP_MAXFILE bytes, well under the buffer).
+    let mut bytes = 64 + 32 + rep_e_len(nx)
+    let mut fit = 1
+    for fit < cnt && bytes + 32 + rep_e_len(nx + fit) < REP_RBUF_SIZE / 2 {
+        bytes = bytes + 32 + rep_e_len(nx + fit)
+        fit = fit + 1
+    }
+    if cnt > fit { cnt = fit }
     let mut pt = 0
     if nx - 1 >= 0 { pt = rep_e_term(nx - 1) }
     rep_sb_begin()
@@ -1075,7 +1095,65 @@ fn rep_live(kind: i64, conn: i64, buf: i64, cap: i64) {
     if kind == REP_E_CLOSE {
         rep_append(REP_E_CLOSE, term, conn, 0, 0)
         rep_set(REP_F_LIVE, loglen)
+        return
     }
+    if kind == REP_E_TIME {
+        // CLOCK_REALTIME: the wall clock, in nanoseconds since 1970.
+        let ts: i64[2]
+        syscall(REP_SYS_clock_gettime, 0, ts)
+        rep_append(REP_E_TIME, term, ts[0] * 1000000000 + ts[1], 0, 0)
+        return
+    }
+    if kind == REP_E_RANDOM {
+        // A short or interrupted read is tried again on the next round.
+        let r = syscall(REP_SYS_getrandom, REP_SCR, 8, 0)
+        if r != 8 { return }
+        rep_append(REP_E_RANDOM, term, *((REP_SCR + 0) as *i64), 0, 0)
+        return
+    }
+    if kind == REP_E_FILE {
+        // conn is the address of the NUL-terminated path; the value is the byte count or the error.
+        let fd = syscall(REP_SYS_open, conn, 0, 0)
+        if fd < 0 {
+            rep_append(REP_E_FILE, term, fd, 0, 0)
+            return
+        }
+        let mut want = cap
+        if want > REP_MAXFILE { want = REP_MAXFILE }
+        let got = rep_read_whole(fd, want)
+        syscall(REP_SYS_close, fd)
+        if got < 0 {
+            rep_append(REP_E_FILE, term, got, 0, 0)
+            return
+        }
+        rep_append(REP_E_FILE, term, got, got, REP_FSCR)
+    }
+}
+
+// Reads the open file fd from where it stands into REP_FSCR, at most want bytes, until its end:
+// the byte count, or a negative error. An interrupted read is tried again.
+fn rep_read_whole(fd: i64, want: i64) -> i64 {
+    let mut got = 0
+    for got < want {
+        let r = syscall(REP_SYS_read, fd, REP_FSCR + got, want - got)
+        if r == 0 { return got }
+        if r < 0 && r != 0 - 4 { return r }
+        if r > 0 { got = got + r }
+    }
+    got
+}
+
+// Copies the data of entry idx, at most cap bytes, to buf and returns how many bytes it copied.
+fn rep_copy_out(idx: i64, buf: i64, cap: i64) -> i64 {
+    let mut m = rep_e_len(idx)
+    if m > cap { m = cap }
+    let src = rep_e_data(idx)
+    let mut i = 0
+    for i < m {
+        *((buf + i) as *u8) = *((src + i) as *u8)
+        i = i + 1
+    }
+    m
 }
 
 // The result of a committed entry, as the program sees it. Outputs happen only for the entry this
@@ -1086,15 +1164,12 @@ fn rep_apply(idx: i64, buf: i64, cap: i64) -> i64 {
     if kind == REP_E_READ {
         let len = rep_e_len(idx)
         if len < 0 { return len }
-        let mut m = len
-        if m > cap { m = cap }
-        let src = rep_e_data(idx)
-        let mut i = 0
-        for i < m {
-            *((buf + i) as *u8) = *((src + i) as *u8)
-            i = i + 1
-        }
-        return m
+        return rep_copy_out(idx, buf, cap)
+    }
+    if kind == REP_E_TIME || kind == REP_E_RANDOM { return rep_e_value(idx) }
+    if kind == REP_E_FILE {
+        if rep_e_value(idx) < 0 { return rep_e_value(idx) }
+        return rep_copy_out(idx, buf, cap)
     }
     if kind == REP_E_WRITE {
         if idx == rep_get(REP_F_LIVE) {
@@ -1310,6 +1385,7 @@ fn rep_boot() {
     REP_RBUF = rep_map(REP_SLOTS * REP_RBUF_SIZE)
     REP_SB = rep_map(4194304)
     REP_SCR = rep_map(REP_MAXREAD)
+    REP_FSCR = rep_map(REP_MAXFILE)
     REP_ENVBUF = rep_map(16384)
     REP_DIR = rep_map(4096)
     REP_PA = rep_map(4096)
@@ -1375,6 +1451,27 @@ fn rep_write(c: i64, buf: u8[], n: i64) -> i64 {
 
 fn rep_close(c: i64) -> i64 {
     rep_call(REP_E_CLOSE, c, 0, 0)
+}
+
+// The wall clock, in nanoseconds since 1970. The leader reads it and logs it; every replica,
+// replaying, gets the logged value.
+fn rep_time_ns() -> i64 {
+    rep_call(REP_E_TIME, 0, 0, 0)
+}
+
+// 64 random bits, drawn by the leader from the kernel and logged.
+fn rep_random() -> i64 {
+    rep_call(REP_E_RANDOM, 0, 0, 0)
+}
+
+// Reads the file at `path` from its start into buf, at most cap bytes (and at most REP_MAXFILE),
+// and returns how many bytes it read, or a negative error. The leader reads the file and logs the
+// bytes; a replica replaying gets the logged bytes, whatever the file holds by then.
+fn rep_read_file(path: string, buf: u8[], cap: i64) -> i64 {
+    let mut m = cap
+    if m > buf.len { m = buf.len }
+    if m < 0 { m = 0 }
+    rep_call(REP_E_FILE, path.utf8, buf.ptr, m)
 }
 
 // A byte buffer for the program's reads and replies, carved from the runtime's region. A typed

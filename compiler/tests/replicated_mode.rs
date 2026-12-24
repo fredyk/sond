@@ -117,3 +117,104 @@ fn replica_list_refuses_malformed_entries() {
     assert!(parse_replica_list("localhost:70000").is_err(), "a port above 65535 is an error");
     assert!(parse_replica_list("").is_err(), "an empty list is an error");
 }
+
+// ---- inputs reached through a port, and transactions (RFC-0018 section 7, RFC-0022 section 7.7) ----
+
+fn library(path: &str) -> String {
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(path);
+    std::fs::read_to_string(&p).unwrap_or_default()
+}
+
+/// A `Tx` driver and a `TxLog` provider that reach the kernel directly, as a real driver does.
+const DRIVERS: &str = "\
+impl Tx for host {
+    fn tx_begin(conn: i64, isolation: i64) -> i64 { syscall(39) }
+    fn tx_commit(tx: i64) -> i64 { syscall(39) }
+    fn tx_rollback(tx: i64) -> i64 { syscall(39) }
+    fn tx_savepoint(tx: i64, name: string) -> i64 { 0 }
+    fn tx_release(tx: i64, name: string) -> i64 { 0 }
+    fn tx_rollback_to(tx: i64, name: string) -> i64 { 0 }
+    fn tx_lock_row(tx: i64, sql: string, key: i64, mode: i64) -> i64 { 0 }
+    fn tx_exec(tx: i64, sql: string, args: i64[]) -> i64 { syscall(39) }
+    fn tx_query(tx: i64, sql: string, args: i64[], out: i64[]) -> i64 { syscall(39) }
+    fn tx_sleep_ms(ms: i64) -> i64 { 0 }
+}
+impl TxLog for host {
+    fn tx_log_record(tx: i64, id: i64, tape: i64[], n: i64) -> i64 { syscall(39) }
+    fn tx_log_resolve(conn: i64, id: i64, tape: i64[]) -> i64 { syscall(39) }
+}
+";
+
+/// The transaction libraries, the drivers, the `use` lines given, then `rest`.
+fn tx_program(uses: &str, rest: &str) -> String {
+    format!(
+        "{}\n{}\n{DRIVERS}\n{uses}\n{rest}\n",
+        library("lib/any/db/tx.snd"),
+        library("lib/any/db/tx_log.snd")
+    )
+}
+
+const RUN_ONE: &str = "\
+fn run(a: i64[]) -> TxOutcome {
+    transaction tx in 1 {
+        tx_exec(tx, \"update t set v = $1\", a)
+    }
+}
+fn main() -> i64 {
+    let a: i64[1]
+    let o = run(a)
+    0
+}";
+
+#[test]
+fn a_transaction_on_the_tx_driver_is_an_intercepted_input() {
+    accepted(&tx_program("use Tx\nuse TxLog", RUN_ONE));
+}
+
+#[test]
+fn a_replicated_program_that_uses_tx_must_also_use_tx_log() {
+    let msg = refused(&tx_program("use Tx", RUN_ONE));
+    assert!(msg.contains("TxLog"), "the message must name the missing port: {msg}");
+    assert!(msg.contains("replicated"), "{msg}");
+}
+
+#[test]
+fn a_raw_syscall_inside_a_transaction_body_is_not_intercepted() {
+    let msg = refused(&tx_program(
+        "use Tx\nuse TxLog",
+        "fn run() -> TxOutcome {\n    transaction tx in 1 {\n        syscall(39)\n    }\n}\nfn main() -> i64 {\n    let o = run()\n    0\n}",
+    ));
+    assert!(msg.contains("not intercepted"), "{msg}");
+}
+
+#[test]
+fn the_tx_log_port_is_the_runtime_s_and_not_the_program_s() {
+    let msg = refused(&tx_program(
+        "use Tx\nuse TxLog",
+        "fn main() -> i64 {\n    let t: i64[4]\n    tx_log_resolve(1, 7, t)\n}",
+    ));
+    assert!(msg.contains("tx_log_resolve"), "the message must name the provider function: {msg}");
+    assert!(msg.contains("not intercepted"), "{msg}");
+}
+
+#[test]
+fn a_port_provider_that_reaches_a_syscall_is_not_intercepted() {
+    let msg = refused(
+        "pub port Clock {\n    fn clock_now() -> i64\n}\nimpl Clock for host {\n    fn clock_now() -> i64 { syscall(201) }\n}\n\
+         use Clock\nfn main() -> i64 {\n    clock_now()\n}\n",
+    );
+    assert!(msg.contains("clock_now"), "the message must name the provider function: {msg}");
+    assert!(msg.contains("not intercepted"), "{msg}");
+}
+
+#[test]
+fn time_randomness_and_file_reads_have_interceptors() {
+    use sondc::replicated::{TRUSTED_RUNTIME, check_replicated_with_trusted};
+    for name in ["rep_time_ns", "rep_random", "rep_read_file"] {
+        assert!(TRUSTED_RUNTIME.contains(&name), "`{name}` must be one of the runtime's interceptors");
+    }
+    let src = "fn main() -> i64 {\n    let b: u8[8]\n    rep_time_ns() + rep_random() + rep_read_file(\"/etc/hostname\", b, 8)\n}\n";
+    if let Err(e) = check_replicated_with_trusted(src, TRUSTED_RUNTIME) {
+        panic!("a program that reads the time, randomness and a file through the interceptors must be accepted: {e}");
+    }
+}

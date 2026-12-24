@@ -3,7 +3,7 @@
 | Field       | Value |
 |-------------|-------|
 | RFC         | 0022 |
-| Status      | **Part A phase 1 IMPLEMENTED** (`money<C>`, literals, same-currency `+ - *int` and comparisons, refusals E2201-E2210, `lib/any/decimal.snd`, `lib/any/money.snd`). **Part B phases B1-B2 IMPLEMENTED** (parser and AST for §5, the rewrite of §6 in `compiler/src/transaction.rs`, refusals E2220-E2224, E2226, E2228 and E2231, `ensures` at commit, `for update` as a call to the driver, `lib/any/db/tx.snd` with the `Tx` interface of §7.6); E2225, E2227, E2229, the PostgreSQL driver and replicated mode are still SPECIFIED (see §10.1). |
+| Status      | **Part A phase 1 IMPLEMENTED** (`money<C>`, literals, same-currency `+ - *int` and comparisons, refusals E2201-E2210, `lib/any/decimal.snd`, `lib/any/money.snd`). **Part B phases B1-B2 IMPLEMENTED** (parser and AST for §5, the rewrite of §6 in `compiler/src/transaction.rs`, refusals E2220-E2224, E2226, E2228 and E2231, `ensures` at commit, `for update` as a call to the driver, `lib/any/db/tx.snd` with the `Tx` interface of §7.6). **Phase B5 IMPLEMENTED** (replicated mode, §7.7: `compiler/src/replicated_tx_runtime.snd`, the `TxLog` port of `lib/any/db/tx_log.snd`, the failover test). E2225, E2227, E2229 and the PostgreSQL driver are still SPECIFIED (see §10.1). |
 | Date        | 2026-12-12 |
 | Authors     | Jhon Magdalena Vila |
 | Motivation  | Business code is about amounts of money and about changes to a database that must happen entirely or not at all. In the languages in use today both depend on discipline: money held in a float or a bare integer, and transactions opened and closed by hand. In Sond both become rules the compiler checks. |
@@ -443,7 +443,7 @@ PostgreSQL is the first implementation, over the wire protocol, with `NUMERIC` c
 §3.6. A driver for another database must state which isolation levels it supports; a transaction
 that asks for one the driver lacks is refused at the connection, never quietly downgraded.
 
-### 7.7 Replicated mode (RFC-0018)
+### 7.7 Replicated mode (RFC-0018)  **[implemented]**
 
 - **One log entry per transaction.** The leader runs the transaction. Its outcome, together with
   the values the body read, becomes a single Raft log entry. Followers replay the entry with
@@ -453,6 +453,42 @@ that asks for one the driver lacks is refused at the connection, never quietly d
   without a recorded outcome looks that id up in the table and learns whether the commit happened.
 - **What this changes in RFC-0018 §8.** Database effects become exactly-once. Effects in
   `after commit` stay at-least-once, as RFC-0018 §8 says for every external effect.
+
+As built (`compiler/src/replicated_tx_runtime.snd`, appended to a `--replicas` build that has
+`use Tx`):
+
+- **The unit is an attempt.** From `tx_begin` to the `tx_commit` or `tx_rollback` that ends it,
+  so a retried transaction is one attempt per try. Its log entries are `TXBEGIN`, appended and
+  committed by a quorum before the leader opens the database transaction, and `TXEND`, which holds
+  every driver result of the attempt in order, with the words each query wrote to `out`. The id is
+  the term of `TXBEGIN` times 2^32 plus its log index.
+- **The table.** The driver's side is a port of its own, `TxLog` (`lib/any/db/tx_log.snd`), so
+  `Tx` and its drivers do not change:
+
+  ```
+  pub port TxLog {
+      fn tx_log_record(tx: i64, id: i64, tape: i64[], n: i64) -> i64
+      fn tx_log_resolve(conn: i64, id: i64, tape: i64[]) -> i64
+  }
+  ```
+
+  `tx_log_record` writes the id and the results so far into `sond_tx_log` inside the open
+  transaction, right before COMMIT; a failure there rolls the attempt back and is its commit's
+  result. `tx_log_resolve` returns a committed id's record, or records atomically that the id never
+  committed (so a commit of it still in flight fails on that row) and returns -1. A replicated
+  program with `use Tx` must also `use TxLog`; the program never calls these two itself (the
+  replicated-mode check refuses it, since the provider reaches the database directly).
+- **Failover.** A new leader that finds a `TXBEGIN` with no `TXEND`, which it did not append
+  itself, calls `tx_log_resolve`: a committed id becomes a `TXEND` with its record and a successful
+  COMMIT, and the attempt is replayed, not run again; an id that never committed becomes a `TXEND`
+  of -1, which every replica skips, and the attempt is opened again under a new id.
+- **A leader that loses its leadership inside an attempt** rolls it back and exits (code 74), and
+  replays from the log when it is started again.
+- **Tests** (`compiler/tests/replicated_run.rs`, three replicas and a database driver kept in one
+  file by the test): `a_transaction_runs_once_on_the_leader_and_replays_on_the_followers`,
+  `killing_the_leader_between_commit_and_log_append_resolves_the_outcome` (the B5 criterion of §9)
+  and `killing_the_leader_before_its_commit_runs_the_transaction_again`. The compile-time rules are
+  in `compiler/tests/replicated_mode.rs`.
 
 ### 7.8 Part B error codes
 
@@ -569,7 +605,7 @@ fn book_seat(db: Db, seat: i64) -> i64 {
 | **B2 (done)** | desugaring and the checks E2220-E2224 | a sondc refusal test per code; a fake `Tx` driver records begin/commit/rollback order |
 | B3 | E2225-E2229 (effects, concurrency, locks) | refusal tests; a two-transaction deadlock test resolved by retry |
 | B4 | PostgreSQL driver; `ensures`; retry against a real server | the 4 examples of §8 run against PostgreSQL in CI |
-| B5 | replicated mode (§7.7) | failover test: kill the leader between COMMIT and log append, the new leader resolves the outcome |
+| **B5 (done)** | replicated mode (§7.7) | failover test: kill the leader between COMMIT and log append, the new leader resolves the outcome |
 
 ## 10. Limits of phase 1, as built
 
@@ -590,7 +626,8 @@ fn book_seat(db: Db, seat: i64) -> i64 {
   `compiler/tests/transaction_lowering.rs` (a fake driver records the order of its calls) and
   `lib/any/db/tx_test.snd`.
 - **Not built:** E2225 (effects that cannot be undone), E2227 (a lock that escapes), E2229 (lock
-  order), the static proof of `ensures`, the PostgreSQL driver (B4) and replicated mode (B5).
+  order), the static proof of `ensures` and the PostgreSQL driver (B4), with its `TxLog` provider.
+  Replicated mode (B5) is built: see §7.7.
   `for update` returns the driver's `i64`, not a `Locked<T>`.
 - **Nested transactions are found by name.** A transaction whose `in` names an enclosing
   transaction is nested; any other transaction inside a body is refused. There is no `Conn` type

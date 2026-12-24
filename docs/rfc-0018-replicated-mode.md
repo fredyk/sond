@@ -1,6 +1,6 @@
 # RFC-0018: Replicated mode
 
-Status: **draft, MVP in progress** (steps 1 to 5 done and tested in CI; what is still not yet is marked below). Every item below is marked **[implemented]** or **[not yet]**.
+Status: **draft, MVP in progress** (steps 1 to 5 done, and the interceptors of time, randomness and file reads with the transactions of RFC-0022 section 7.7; what is still not yet is marked below). Every item below is marked **[implemented]** or **[not yet]**.
 An item is implemented only when a test in the repository runs it. Anything marked not yet is a
 design commitment, not a feature.
 
@@ -23,7 +23,7 @@ Status: **[implemented, steps 1 to 5]** (leader election: `killing_the_leader_ke
 binary wiring (`--replicas` appends the runtime) and the `rep_*` interceptors for accept, read,
 write and close, with an elected leader (section 3). Tested by `compiler/tests/replicated_run.rs`:
 the counter answers 1, 2, 3 through the leader; the tie-break is tested for N = 2 and N = 4
-(section 3). **[not yet]**: the time, randomness and file-read interceptors (section 7).
+(section 3). The time, randomness and file-read interceptors (section 7) **[implemented]**.
 
 ## 2. Replica list and name resolution
 
@@ -111,9 +111,14 @@ Limits of this rule, all conservative:
 - **Raw input and output** reachable from `main` are refused as **not intercepted**: `syscall`,
   `print`, `print_int`, `print_char`, `write`, `serial_print`. A program reaches the outside world
   only through `rep_*` interceptors in the trusted runtime. The rule follows calls by name, so a
-  library function that reaches a syscall is refused too. **[implemented]** The `rep_*` interceptors
-  (`rep_listen`, `rep_accept`, `rep_read`, `rep_write`, `rep_close`, `rep_buf`) **[implemented,
-  step 1]**; a program's buffers come from `rep_buf`, since a typed array is not an i64 address.
+  library function that reaches a syscall is refused too. **[implemented]** The rule also follows
+  the functions of every port provider the program `use`s (RFC-0014): a provider is ordinary code
+  that reaches the kernel. **[implemented]** (`a_port_provider_that_reaches_a_syscall_is_not_intercepted`).
+  The one exception is the `Tx` driver of RFC-0022, whose calls the runtime intercepts (section 7).
+  The `rep_*` interceptors (`rep_listen`, `rep_accept`, `rep_read`, `rep_write`, `rep_close`,
+  `rep_buf`) **[implemented, step 1]**, and `rep_time_ns`, `rep_random`, `rep_read_file`
+  **[implemented]**; a program's buffers come from `rep_buf` or `rep_bytes`, since a typed array is
+  not an i64 address.
 - Without `--replicas`, nothing in this section applies. **[implemented]** The driver
   (`compiler/src/main.rs`) runs `check_replicated_with_trusted`, strips `unreplicated` and appends
   the runtime only when `--replicas` is given.
@@ -144,7 +149,7 @@ Each replica keeps a directory, `SOND_REPLICA_DIR` (default `./replica-<id>/`):
 
 The log grows without bound. There are no snapshots in the MVP. **[not yet]**
 
-## 7. Input interception and replay  **[implemented for sockets; not yet for time, randomness and file reads]**
+## 7. Input interception and replay  **[implemented]**
 
 Every nondeterministic input is intercepted: accepted connections, reads, time, randomness, file
 reads. The leader appends each input to the log, waits for a quorum, then delivers it. A replayed
@@ -154,9 +159,36 @@ log gives the same values in the same order.
   `rep_write` and `rep_close` for the outputs; the trusted list is `TRUSTED_RUNTIME` in
   `compiler/src/replicated.rs`). Replay from the log is tested by
   `restarting_every_replica_keeps_the_counter` and `killing_the_leader_keeps_the_counter`.
-- Time, randomness and file reads: **[not yet]**. No interceptor exists; a program that reaches
-  them through a syscall is refused by section 5, so replicated mode stays a compile error for any
-  input the MVP does not intercept.
+- Time, randomness and file reads: **[implemented]**, with one interceptor each:
+  - `rep_time_ns() -> i64`: the wall clock (`CLOCK_REALTIME`) in nanoseconds since 1970;
+  - `rep_random() -> i64`: 64 bits from the kernel's `getrandom`;
+  - `rep_read_file(path: string, buf: u8[], cap: i64) -> i64`: the file from its start, at most
+    `cap` bytes and at most 64 KiB, into `buf`; the byte count, or a negative error.
+
+  The leader makes the real call and appends its result to the log (entry kinds 5, 6 and 7; a file
+  read carries its bytes). The value reaches the program once a quorum holds it, and a replica that
+  replays the log gets the logged value: the same time, the same bits, the bytes the file held when
+  the leader read it. Tested by `time_randomness_and_file_reads_are_logged_by_the_leader_and_replayed`
+  in `compiler/tests/replicated_run.rs`: the file changes and the leader is killed, and the new
+  leader answers with the logged time, bits and bytes; a new read after that reads afresh. A program
+  that reaches the clock, randomness or a file through a syscall is still refused by section 5.
+- Database transactions (RFC-0022 section 7.7): **[implemented]**. A program built with
+  `--replicas` that uses `Tx` gets `compiler/src/replicated_tx_runtime.snd`: the driver's functions
+  are renamed with the prefix `rep_drv_`, and the program's `tx_*` calls reach the runtime. Each
+  attempt is two log entries, `TXBEGIN` (committed before the leader touches the database; its term
+  and index are the attempt's id) and `TXEND` (every driver result of the attempt, in order, with
+  the rows its queries read). The leader records the id and those results in `sond_tx_log` through
+  the `TxLog` port (`lib/any/db/tx_log.snd`) inside the attempt, before COMMIT. Followers replay the
+  attempt from `TXEND` without the database. A leader that finds a `TXBEGIN` with no `TXEND` asks
+  the database (`tx_log_resolve`): a committed id gives its record back and is not run again; an id
+  that never committed is recorded as such, so a late commit of it fails, and the attempt runs
+  again under a new id. A program with `use Tx` and without `use TxLog` is refused. Tested by
+  `a_transaction_runs_once_on_the_leader_and_replays_on_the_followers`,
+  `killing_the_leader_between_commit_and_log_append_resolves_the_outcome` and
+  `killing_the_leader_before_its_commit_runs_the_transaction_again`, with a database driver kept in
+  one file by the test.
+- Appends are batched by size: an APPEND frame carries entries while their bytes fit the
+  receiver's buffer, so a file read of 64 KiB never breaks the stream. **[implemented]**
 
 ## 8. Limits
 
@@ -165,7 +197,11 @@ log gives the same values in the same order.
 - **Client connections drop on failover.** A client reconnects to the new leader. **[not yet]**
 - **External side effects may repeat or be lost at failover.** A write sent to the outside world
   before a crash can be sent again by the new leader, or not sent. This is a property of the design,
-  not a bug to fix. **[not yet]**
+  not a bug to fix. **[not yet]** Database writes made through a replicated transaction are the
+  exception: they happen exactly once (section 7). **[implemented]**
+- **The database connection is the program's.** The `conn` of `transaction tx in conn` is a value
+  the program gives; opening a connection to a real server is the driver's business and is not
+  intercepted yet. **[not yet]**
 - **Threads need lock-order replication.** Single-threaded programs only in the MVP. **[future]**
 - **Binary upgrades need a state handover.** A new binary cannot read the old log's state without a
   migration. **[future]**

@@ -500,3 +500,437 @@ fn only_the_leader_writes_the_client_reply() {
     }
     assert_eq!(writers.len(), 1, "exactly the leader must write the reply; the replicas that wrote it: {writers:?}");
 }
+
+// ---- time, randomness and file reads (RFC-0018 section 7) ------------------------------------
+
+/// Builds a program written into the cluster's directory, with `--replicas` for the given ports.
+/// `@DIR@` in a source is replaced by that directory, so a program can name its files.
+fn start_source_cluster(tag: &str, files: &[(&str, &str)], raft_ports: &[u16]) -> (Cluster, PathBuf) {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("replicated-run-{tag}"));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    for (name, text) in files {
+        std::fs::write(root.join(name), text.replace("@DIR@", &root.to_string_lossy())).unwrap();
+    }
+    let list: Vec<String> = raft_ports.iter().map(|p| format!("127.0.0.1:{p}")).collect();
+    let bin = root.join("replica");
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_sondc"));
+    cmd.arg(root.join(files[0].0)).arg(format!("--replicas={}", list.join(","))).arg("-o").arg(&bin);
+    let status = run_with_deadline(cmd, BUILD_DEADLINE, "sondc --replicas");
+    assert!(status.success(), "sondc --replicas must build {}", files[0].0);
+    let children = (0..list.len()).map(|id| start_replica(&bin, id, &root)).collect();
+    (Cluster { children }, root)
+}
+
+/// The client port of the inputs program.
+const FACTS_PORT: u16 = 9400;
+
+/// `stamp` reads the wall clock, 64 random bits and the file `fact.txt` through the interceptors and
+/// keeps them in replicated state; `show` answers what was kept. The answer is the three values in
+/// hexadecimal, then the bytes of the file.
+const FACTS: &str = r#"
+let FACTS_PORT = 9400
+
+let mut stamp_time = 0
+let mut stamp_random = 0
+let mut stamp_len = 0
+
+// The byte of `b` at `i`, or 0 outside it; a write outside `b` is dropped.
+fn at(b: u8[], i: i64) -> i64 {
+    if i < 0 || i >= b.len { return 0 }
+    b[i]
+}
+
+fn put(b: u8[], i: i64, v: i64) {
+    if i >= 0 && i < b.len { b[i] = v }
+}
+
+fn hex(rep: u8[], p: i64, v: i64) -> i64 {
+    for k in 0..16 {
+        let d = (v >>> (60 - 4 * k)) & 15
+        if d < 10 { put(rep, p + k, 48 + d) } else { put(rep, p + k, 87 + d) }
+    }
+    put(rep, p + 16, 32)
+    p + 17
+}
+
+fn answer(rep: u8[], fb: u8[]) -> i64 {
+    let mut p = hex(rep, 0, stamp_time)
+    p = hex(rep, p, stamp_random)
+    p = hex(rep, p, stamp_len)
+    let mut k = 0
+    for k < stamp_len && k < 32 {
+        put(rep, p, at(fb, k))
+        p = p + 1
+        k = k + 1
+    }
+    put(rep, p, 10)
+    p + 1
+}
+
+fn serve_one(l: i64, req: u8[], rep: u8[], fb: u8[]) {
+    let c = rep_accept(l)
+    if c < 0 { return }
+    let n = rep_read(c, req, req.len)
+    if n > 0 {
+        // "stamp" reads the three inputs; "show" (and anything else) only answers.
+        if at(req, 0) == 115 && at(req, 1) == 116 {
+            stamp_time = rep_time_ns()
+            stamp_random = rep_random()
+            stamp_len = rep_read_file("@DIR@/fact.txt", fb, fb.len)
+        }
+        rep_write(c, rep, answer(rep, fb))
+    }
+    rep_close(c)
+}
+
+fn main() -> i64 {
+    let l = rep_listen(FACTS_PORT)
+    let req = rep_bytes(4096)
+    let rep = rep_bytes(128)
+    let fb = rep_bytes(64)
+    for {
+        serve_one(l, req, rep, fb)
+    }
+    0
+}
+"#;
+
+fn wall_ns() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64
+}
+
+/// The three hexadecimal fields and the file bytes of an answer of the inputs program.
+fn facts(answer: &str) -> (u64, u64, i64, String) {
+    let f: Vec<&str> = answer.splitn(4, ' ').collect();
+    assert_eq!(f.len(), 4, "an answer has four fields, got {answer:?}");
+    let h = |s: &str| u64::from_str_radix(s, 16).unwrap_or_else(|_| panic!("`{s}` must be hexadecimal in {answer:?}"));
+    (h(f[0]), h(f[1]), h(f[2]) as i64, f[3].to_string())
+}
+
+#[test]
+fn time_randomness_and_file_reads_are_logged_by_the_leader_and_replayed() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut cluster, root) = start_source_cluster("inputs", &[("facts.snd", FACTS)], &[7421, 7422, 7423]);
+    std::fs::write(root.join("fact.txt"), "first").unwrap();
+    let before = wall_ns();
+    let first = ask_line(FACTS_PORT, "stamp", Duration::from_secs(40));
+    let after = wall_ns();
+    let first = first.unwrap_or_else(|| panic!("stamp must be answered\n{}", replica_logs(&mut cluster, &root)));
+    let (t, r, len, text) = facts(&first);
+    assert!(t >= before && t <= after, "the time must be the leader's wall clock at the stamp: {t} not in {before}..{after}");
+    assert_eq!((len, text.as_str()), (5, "first"), "the file must be read whole");
+    // The file changes and the leader dies. The new leader replays the stamp from the log: the same
+    // time, the same random bits, and the bytes the old leader read, not the file as it is now.
+    std::fs::write(root.join("fact.txt"), "second").unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    let leader = listening_replica(&cluster, FACTS_PORT).expect("a leader must listen on the client port");
+    kill_replica(&mut cluster, leader);
+    let shown = ask_line(FACTS_PORT, "show", Duration::from_secs(40));
+    assert_eq!(shown.as_deref(), Some(first.as_str()), "a replayed stamp must give the logged values\n{}", replica_logs(&mut cluster, &root));
+    // A new stamp reads afresh: a later time, new random bits, the file as it is now.
+    let again = ask_line(FACTS_PORT, "stamp", Duration::from_secs(20)).expect("a second stamp must be answered");
+    let (t2, r2, len2, text2) = facts(&again);
+    assert!(t2 > t, "the second stamp must read the clock again");
+    assert_ne!(r2, r, "the second stamp must draw new random bits");
+    assert_eq!((len2, text2.as_str()), (6, "second"));
+}
+
+// ---- transactions in replicated mode (RFC-0022 section 7.7) ---------------------------------
+
+/// The client port of the ledger program.
+const LEDGER_PORT: u16 = 9300;
+
+/// A ledger: `add D` adds the digit D to a balance held in a database, in a transaction, and answers
+/// the new balance; `get` answers the balance the replicated state holds. The database is the file
+/// driver of `FAKEDB`.
+const LEDGER: &str = r#"
+include "any/db/tx.snd"
+include "any/db/tx_log.snd"
+include "fakedb.snd"
+
+use Tx
+use TxLog
+
+let LEDGER_PORT = 9300
+
+let mut total = 0
+
+fn bput(b: u8[], i: i64, v: i64) {
+    if i >= 0 && i < b.len { b[i] = v }
+}
+
+fn bget(b: u8[], i: i64) -> i64 {
+    if i < 0 || i >= b.len { return 0 }
+    b[i]
+}
+
+fn digits(rep: u8[], v0: i64) -> i64 {
+    let mut v = v0
+    for k in 0..8 {
+        bput(rep, 7 - k, 48 + v % 10)
+        v = v / 10
+    }
+    bput(rep, 8, 10)
+    9
+}
+
+fn committed(o: TxOutcome) -> i64 {
+    match o {
+        Committed => 1,
+        RolledBack(c) => 0,
+        Exhausted => 0,
+        Failed(c) => 0
+    }
+}
+
+fn add(amount: i64) -> TxOutcome {
+    transaction tx in 1 {
+        let args: i64[1]
+        let got: i64[1]
+        tx_query(tx, "select balance from ledger", args, got)
+        let next = got[0] + amount
+        args[0] = next
+        tx_exec(tx, "update ledger set balance = $1", args)
+        after commit {
+            total = next
+        }
+    }
+}
+
+fn serve_one(l: i64, req: u8[], rep: u8[]) {
+    let c = rep_accept(l)
+    if c < 0 { return }
+    let n = rep_read(c, req, req.len)
+    if n > 0 {
+        let mut len = 0
+        if bget(req, 0) == 97 {
+            if committed(add(bget(req, 4) - 48)) == 1 { len = digits(rep, total) }
+        }
+        if bget(req, 0) == 103 { len = digits(rep, total) }
+        if len > 0 { rep_write(c, rep, len) }
+    }
+    rep_close(c)
+}
+
+fn main() -> i64 {
+    let l = rep_listen(LEDGER_PORT)
+    let req = rep_bytes(4096)
+    let rep = rep_bytes(16)
+    for {
+        serve_one(l, req, rep)
+    }
+    0
+}
+"#;
+
+/// A database for the test, in one file of 4096 words: word 0 is the balance, word 1 the number of
+/// `sond_tx_log` rows, and row r takes the 128 words from 8 + 128 r (its id, its length or -1 for an
+/// id that never committed, its words). A transaction works on a copy of the file and its commit
+/// replaces the file (a temporary file, fsync, rename). The commit dies on purpose, once, when the
+/// file `crash-before-commit` or `crash-after-commit` exists: the leader is lost at that point.
+const FAKEDB: &str = r#"
+unsafe
+
+let mut FDB: i64[4096]
+
+// The word of `s` at `i`, or 0 outside it; a write outside `s` is dropped.
+fn wget(s: i64[], i: i64) -> i64 {
+    if i < 0 || i >= s.len { return 0 }
+    s[i]
+}
+
+fn wput(s: i64[], i: i64, v: i64) {
+    if i >= 0 && i < s.len { s[i] = v }
+}
+
+fn fdb_path() -> string { "@DIR@/db" }
+fn fdb_tmp() -> string { "@DIR@/db.tmp" }
+fn fdb_before() -> string { "@DIR@/crash-before-commit" }
+fn fdb_after() -> string { "@DIR@/crash-after-commit" }
+
+fn fdb_load() {
+    for i in 0..4096 {
+        FDB[i] = 0
+    }
+    let path = fdb_path()
+    let fd = unsafe { syscall(2, path.utf8, 0, 0) }
+    if fd >= 0 {
+        unsafe {
+            syscall(0, fd, FDB, 32768)
+            syscall(3, fd)
+        }
+    }
+}
+
+fn fdb_save() {
+    let tmp = fdb_tmp()
+    let path = fdb_path()
+    unsafe {
+        let fd = syscall(2, tmp.utf8, 577, 420)
+        syscall(1, fd, FDB, 32768)
+        syscall(74, fd)
+        syscall(3, fd)
+        syscall(82, tmp.utf8, path.utf8)
+    }
+}
+
+// Dies once when the marker file exists: the marker is removed first.
+fn fdb_crash_if(marker: string) {
+    unsafe {
+        let fd = syscall(2, marker.utf8, 0, 0)
+        if fd >= 0 {
+            syscall(3, fd)
+            syscall(87, marker.utf8)
+            syscall(60, 9)
+        }
+    }
+}
+
+impl Tx for host {
+    fn tx_begin(conn: i64, isolation: i64) -> i64 {
+        fdb_load()
+        1
+    }
+    fn tx_commit(tx: i64) -> i64 {
+        fdb_crash_if(fdb_before())
+        fdb_save()
+        fdb_crash_if(fdb_after())
+        0
+    }
+    fn tx_rollback(tx: i64) -> i64 { 0 }
+    fn tx_savepoint(tx: i64, name: string) -> i64 { 0 }
+    fn tx_release(tx: i64, name: string) -> i64 { 0 }
+    fn tx_rollback_to(tx: i64, name: string) -> i64 { 0 }
+    fn tx_lock_row(tx: i64, sql: string, key: i64, mode: i64) -> i64 { key }
+    fn tx_exec(tx: i64, sql: string, args: i64[]) -> i64 {
+        FDB[0] = wget(args, 0)
+        0
+    }
+    fn tx_query(tx: i64, sql: string, args: i64[], out: i64[]) -> i64 {
+        wput(out, 0, FDB[0])
+        0
+    }
+    fn tx_sleep_ms(ms: i64) -> i64 { 0 }
+}
+
+impl TxLog for host {
+    fn tx_log_record(tx: i64, id: i64, tape: i64[], n: i64) -> i64 {
+        let w: i64[] = FDB[0:4096]
+        let r = FDB[1]
+        if r >= 31 || n > 126 { return 1 }
+        let b = 8 + r * 128
+        wput(w, b, id)
+        wput(w, b + 1, n)
+        for k in 0..n {
+            wput(w, b + 2 + k, wget(tape, k))
+        }
+        FDB[1] = r + 1
+        0
+    }
+    fn tx_log_resolve(conn: i64, id: i64, tape: i64[]) -> i64 {
+        fdb_load()
+        let w: i64[] = FDB[0:4096]
+        for r in 0..FDB[1] {
+            let b = 8 + r * 128
+            if wget(w, b) == id {
+                let n = wget(w, b + 1)
+                for k in 0..n {
+                    wput(tape, k, wget(w, b + 2 + k))
+                }
+                return n
+            }
+        }
+        let r = FDB[1]
+        let b = 8 + r * 128
+        wput(w, b, id)
+        wput(w, b + 1, 0 - 1)
+        FDB[1] = r + 1
+        fdb_save()
+        0 - 1
+    }
+}
+"#;
+
+/// The balance in the database file, as the test reads it from outside the cluster.
+fn db_balance(root: &Path) -> i64 {
+    let bytes = std::fs::read(root.join("db")).expect("the database file must exist");
+    i64::from_le_bytes(bytes[0..8].try_into().unwrap())
+}
+
+/// The ids recorded in the database's `sond_tx_log`, with the length of each (-1: never committed).
+fn db_log_rows(root: &Path) -> Vec<(i64, i64)> {
+    let bytes = std::fs::read(root.join("db")).expect("the database file must exist");
+    let w = |i: usize| i64::from_le_bytes(bytes[i * 8..i * 8 + 8].try_into().unwrap());
+    (0..w(1) as usize).map(|r| (w(8 + r * 128), w(8 + r * 128 + 1))).collect()
+}
+
+fn expect_ledger(cluster: &mut Cluster, root: &Path, line: &str, want: u64, deadline: Duration) {
+    let got = ask_line(LEDGER_PORT, line, deadline).and_then(|s| s.parse::<u64>().ok());
+    if got != Some(want) {
+        panic!("`{line}` must answer {want}, got {got:?}\n{}", replica_logs(cluster, root));
+    }
+}
+
+/// Makes the leader die inside its next commit (the marker names where), sends `add D`, and returns
+/// the index of the replica that died.
+fn add_and_lose_the_leader(cluster: &mut Cluster, root: &Path, marker: &str, line: &str) -> usize {
+    let leader = listening_replica(cluster, LEDGER_PORT).expect("a leader must listen on the client port");
+    std::fs::write(root.join(marker), "").unwrap();
+    let lost = ask_line(LEDGER_PORT, line, Duration::from_secs(10));
+    let status = wait_for_exit(&mut cluster.children[leader], Duration::from_secs(20));
+    assert_eq!(status.code(), Some(9), "the leader must die in its commit, answered {lost:?}\n{}", replica_logs(cluster, root));
+    assert!(!root.join(marker).exists(), "the marker must have been taken by the commit");
+    leader
+}
+
+#[test]
+fn a_transaction_runs_once_on_the_leader_and_replays_on_the_followers() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut cluster, root) =
+        start_source_cluster("ledger", &[("ledger.snd", LEDGER), ("fakedb.snd", FAKEDB)], &[7431, 7432, 7433]);
+    expect_ledger(&mut cluster, &root, "add 5", 5, Duration::from_secs(40));
+    expect_ledger(&mut cluster, &root, "add 3", 8, Duration::from_secs(20));
+    assert_eq!(db_balance(&root), 8, "the database must hold every committed transaction once");
+    assert_eq!(db_log_rows(&root).len(), 2, "each commit must record its id in sond_tx_log");
+    // A follower that becomes leader computes the balance from the log, without the database.
+    let leader = listening_replica(&cluster, LEDGER_PORT).expect("a leader must listen on the client port");
+    kill_replica(&mut cluster, leader);
+    expect_ledger(&mut cluster, &root, "get", 8, Duration::from_secs(40));
+    assert_eq!(db_balance(&root), 8, "a replay must not touch the database");
+}
+
+#[test]
+fn killing_the_leader_between_commit_and_log_append_resolves_the_outcome() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut cluster, root) =
+        start_source_cluster("ledger-commit", &[("ledger.snd", LEDGER), ("fakedb.snd", FAKEDB)], &[7441, 7442, 7443]);
+    expect_ledger(&mut cluster, &root, "add 5", 5, Duration::from_secs(40));
+    // The commit reaches the database and the leader dies before the outcome reaches the log. The
+    // new leader finds the transaction's id in sond_tx_log: it committed, so it is not run again.
+    let dead = add_and_lose_the_leader(&mut cluster, &root, "crash-after-commit", "add 7");
+    assert_eq!(db_balance(&root), 12, "the commit of the lost leader is in the database");
+    expect_ledger(&mut cluster, &root, "get", 12, Duration::from_secs(40));
+    assert_eq!(db_balance(&root), 12, "the new leader must not run the committed transaction again");
+    restart_replica(&mut cluster, &root, dead);
+    expect_ledger(&mut cluster, &root, "add 1", 13, Duration::from_secs(20));
+    assert_eq!(db_balance(&root), 13);
+}
+
+#[test]
+fn killing_the_leader_before_its_commit_runs_the_transaction_again() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut cluster, root) =
+        start_source_cluster("ledger-begin", &[("ledger.snd", LEDGER), ("fakedb.snd", FAKEDB)], &[7451, 7452, 7453]);
+    expect_ledger(&mut cluster, &root, "add 5", 5, Duration::from_secs(40));
+    // The leader dies inside the transaction, before COMMIT: the database never saw it. The new
+    // leader finds no committed id, records that the id never committed, and runs the transaction
+    // again under a new id.
+    add_and_lose_the_leader(&mut cluster, &root, "crash-before-commit", "add 7");
+    assert_eq!(db_balance(&root), 5, "nothing of the lost transaction is in the database");
+    expect_ledger(&mut cluster, &root, "get", 12, Duration::from_secs(40));
+    assert_eq!(db_balance(&root), 12, "the new leader must run the transaction exactly once");
+    let rows = db_log_rows(&root);
+    assert!(rows.iter().any(|&(_, len)| len == -1), "the lost id must be recorded as never committed: {rows:?}");
+    assert_eq!(rows.iter().filter(|&&(_, len)| len >= 0).count(), 2, "two commits, two records: {rows:?}");
+}

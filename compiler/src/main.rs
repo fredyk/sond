@@ -299,8 +299,13 @@ fn main() -> ExitCode {
     if debug {
         src.push_str(sondc::debug_agent::SOURCE);
     }
+    // A program that uses `Tx` gets the runtime's transactions too (RFC-0022 section 7.7).
+    let replicated_tx = replicas_list.is_some() && sondc::replicated::uses_tx(&src);
     if let Some(list) = &replicas_list {
         src.push_str(&sondc::replicated::runtime_for(list));
+        if replicated_tx {
+            src.push_str(sondc::replicated::TX_RUNTIME_SOURCE);
+        }
     }
     // RFC-0001 section 4.16: a run-time `++` is joined by a helper written in Sond, generic over
     // the element type, so only the element types a program joins get a copy. The heap one calls
@@ -513,7 +518,13 @@ fn main() -> ExitCode {
     // pipeline (typeck, codegen) sees them as ordinary functions.
     let port_target = if pic16 { "pic16" } else { target_tag };
     match sondc::ports::resolve_ports(&ports, &providers, &uses, port_target) {
-        Ok(spliced) => funcs.extend(spliced),
+        Ok(mut spliced) => {
+            // Replicated mode: the program's calls of `Tx` reach the runtime, which drives the driver.
+            if replicated_tx {
+                sondc::replicated::wrap_tx_driver(&mut spliced);
+            }
+            funcs.extend(spliced)
+        }
         Err(msg) => {
             eprintln!("sondc: {msg}");
             return ExitCode::FAILURE;

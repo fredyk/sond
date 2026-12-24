@@ -1,0 +1,24 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// RFC-0022 section 7.7: what a transaction needs from the database in replicated mode (RFC-0018).
+//
+// The leader of a replicated program runs each transaction against the database; the followers
+// replay it from the replicated log, without the database. Before COMMIT the leader records the
+// transaction's id (the term and the log index of its start) and what the body read, inside the
+// same database transaction, in the table `sond_tx_log`. A leader that takes over a transaction
+// its predecessor started and never closed asks the database what became of it.
+//
+// A program built with `--replicas` that uses `Tx` must also `use TxLog`; the runtime calls these
+// two functions, the program never does. The words of `tape` are the runtime's own record of the
+// transaction; a provider stores and returns them as they are.
+
+pub port TxLog {
+    // Inside the open transaction `tx`: records the first `n` words of `tape` under `id`, so the
+    // record commits or rolls back with the transaction. 0 on success, or the driver's error code.
+    fn tx_log_record(tx: i64, id: i64, tape: i64[], n: i64) -> i64
+    // On the connection `conn`, outside any transaction: when `id` committed, copies its words into
+    // `tape` and returns how many. Otherwise records, atomically, that `id` never committed, so a
+    // commit of it still in flight fails on that record, and returns -1.
+    fn tx_log_resolve(conn: i64, id: i64, tape: i64[]) -> i64
+}

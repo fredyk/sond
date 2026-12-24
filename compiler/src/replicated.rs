@@ -9,12 +9,15 @@
 //   check_replicated(src) -> Result<(), String>                 every rule, on one source
 //   check_replicated_with_trusted(src, trusted) -> Result<(), String>
 //   check_program(funcs, globals, unrep, trusted) -> Result<(), String>
+//   uses_tx(src) -> bool, wrap_tx_driver(spliced)                transactions (RFC-0022 section 7.7)
 //
 // The rules, each refused with a message that names the function and the variable:
 //   1. No spawn, par or fork: the MVP runs single-threaded programs.
 //   2. No raw input or output reachable from the entry point, except through a function the
 //      runtime marks trusted. A syscall, print or write that the program reaches directly is an
-//      input the MVP does not intercept, and it is an error, never a silent pass-through.
+//      input the MVP does not intercept, and it is an error, never a silent pass-through. A port
+//      provider the program uses is followed like any function; the `Tx` driver is reached only
+//      through the runtime, which needs `TxLog` beside it.
 //   3. No flow from an `unreplicated` value into replicated state: not by assignment, not by
 //      control flow (a write under an unreplicated condition, or after an early exit guarded by
 //      one), not through a local, and not through a call whose callee writes replicated state.
@@ -106,12 +109,40 @@ pub fn check_replicated(src: &str) -> Result<(), String> {
 /// Runs every replicated-mode rule on one source. The functions named in `trusted` are the
 /// runtime's own interceptors: they may reach raw input and output, and the rules do not look
 /// inside them.
+///
+/// The program is checked as it will run: its transactions rewritten into the calls they become,
+/// and the functions of every port provider it `use`s included, so a provider that reaches the
+/// kernel directly is an input that is not intercepted like any other function. The exception is
+/// the `Tx` driver: in replicated mode its calls go through the runtime (`TX_RUNTIME_SOURCE`),
+/// which runs them on the leader and replays them from the log on the followers.
 pub fn check_replicated_with_trusted(src: &str, trusted: &[&str]) -> Result<(), String> {
     let (stripped, unrep) = strip_unreplicated(src);
     let mut parser = Parser::new(tokenize(&stripped));
-    let funcs = parser.parse_program();
+    let mut funcs = parser.parse_program();
     let globals = parser.take_globals();
-    check_program(&funcs, &globals, &unrep, trusted)
+    let enums = parser.take_enums();
+    let providers = parser.take_providers();
+    let uses: Vec<String> = parser.take_uses().into_iter().map(|u| u.port).collect();
+    // A transaction that cannot be rewritten is refused later, with its own code; the rules here
+    // then have nothing more to say about it.
+    if crate::transaction::lower(&mut funcs, &enums).is_err() {
+        return Ok(());
+    }
+    let uses_tx = uses.iter().any(|u| u == "Tx");
+    if uses_tx && !uses.iter().any(|u| u == "TxLog") {
+        return Err("replicated mode: the program uses `Tx` but not `TxLog`; a replicated transaction \
+                    records its id in the database through `TxLog` (lib/any/db/tx_log.snd), so a new \
+                    leader can learn whether it committed (RFC-0022 section 7.7)"
+            .into());
+    }
+    for p in providers.iter().filter(|p| uses.contains(&p.port)) {
+        funcs.extend(p.methods.iter().cloned());
+    }
+    let mut trusted: Vec<&str> = trusted.to_vec();
+    if uses_tx {
+        trusted.extend_from_slice(TX_PORT_FUNCTIONS);
+    }
+    check_program(&funcs, &globals, &unrep, &trusted)
 }
 
 /// The rules over an already parsed program. `unrep` names the `unreplicated` declarations.
@@ -599,7 +630,57 @@ pub const RUNTIME_SOURCE: &str = include_str!("replicated_runtime.snd");
 
 /// The interceptors of the runtime: the only functions a replicated program may use for network
 /// input and output. The rules do not enter them.
-pub const TRUSTED_RUNTIME: &[&str] = &["rep_listen", "rep_accept", "rep_read", "rep_write", "rep_close", "rep_buf", "rep_bytes"];
+pub const TRUSTED_RUNTIME: &[&str] = &[
+    "rep_listen",
+    "rep_accept",
+    "rep_read",
+    "rep_write",
+    "rep_close",
+    "rep_buf",
+    "rep_bytes",
+    "rep_time_ns",
+    "rep_random",
+    "rep_read_file",
+];
+
+/// The functions of the `Tx` port (`lib/any/db/tx.snd`). In replicated mode the runtime defines
+/// each of them, and the driver's own are renamed by `wrap_tx_driver`.
+pub const TX_PORT_FUNCTIONS: &[&str] = &[
+    "tx_begin",
+    "tx_commit",
+    "tx_rollback",
+    "tx_savepoint",
+    "tx_release",
+    "tx_rollback_to",
+    "tx_lock_row",
+    "tx_exec",
+    "tx_query",
+    "tx_sleep_ms",
+];
+
+/// The prefix a `Tx` driver's functions take in a replicated build.
+pub const TX_DRIVER_PREFIX: &str = "rep_drv_";
+
+/// The transactions of a replicated program (RFC-0022 section 7.7), appended after the runtime when
+/// the program uses `Tx`.
+pub const TX_RUNTIME_SOURCE: &str = include_str!("replicated_tx_runtime.snd");
+
+/// Whether the program has a `use Tx` line, which makes a replicated build append
+/// `TX_RUNTIME_SOURCE`.
+pub fn uses_tx(src: &str) -> bool {
+    src.lines().any(|l| {
+        let l = l.trim();
+        l == "use Tx" || l == "use Tx;" || l.starts_with("use Tx //")
+    })
+}
+
+/// Renames the functions of the `Tx` driver spliced in by `use Tx`, so the runtime's functions of the
+/// same names are the ones the program calls; the runtime calls the driver under the new names.
+pub fn wrap_tx_driver(spliced: &mut [Function]) {
+    for f in spliced.iter_mut().filter(|f| TX_PORT_FUNCTIONS.contains(&f.name.as_str())) {
+        f.name = format!("{TX_DRIVER_PREFIX}{}", f.name);
+    }
+}
 
 /// The `--replicas` value of a command line: `--replicas LIST` or `--replicas=LIST`.
 pub fn replicas_from_args(args: &[String]) -> Option<String> {

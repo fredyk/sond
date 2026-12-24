@@ -1,0 +1,347 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Transactions in replicated mode (RFC-0022 section 7.7, on RFC-0018). The compiler appends this
+// file after the replicated runtime when the program uses `Tx`, and renames the driver's functions
+// with the prefix rep_drv_, so every `tx_*` call of the program, and of the code a `transaction`
+// block becomes, lands here.
+//
+// One attempt of a transaction (from tx_begin to the tx_commit or tx_rollback that ends it) is two
+// log entries:
+//   TXBEGIN  appended and committed by a quorum before the leader touches the database; its term
+//            and index are the attempt's id.
+//   TXEND    the tape: for every driver call of the attempt, in order, the call's code, its result
+//            and the words it wrote to `out` (a query's row). Its value is 0, or -1 for an attempt
+//            that never committed and that every replica skips.
+// The leader runs the attempt against the database and writes its tape into `sond_tx_log`
+// (tx_log_record) inside the same database transaction, right before COMMIT; after COMMIT it
+// appends TXEND. A replica replaying the log gets every driver result from the tape and never
+// touches the database.
+//
+// A leader that finds a TXBEGIN with no TXEND after it, and did not append it itself, asks the
+// database (tx_log_resolve): when the id committed, the record is the tape up to COMMIT, and the
+// new leader appends it with a successful COMMIT; when it did not, the database records that the id
+// never committed, and the new leader appends a TXEND of -1 and opens the attempt again under a new
+// id. Database effects are exactly once; `after commit` effects stay at least once.
+//
+// Exit codes (see rep_fatal): 71 the program and the log disagree, 74 the leader lost its
+// leadership inside an attempt (it rolls the attempt back and restarts to replay), 83 a driver call
+// outside an attempt, 84 an attempt whose tape is longer than REP_TAPE_WORDS.
+
+let REP_TX_OP_BEGIN = 1
+let REP_TX_OP_COMMIT = 2
+let REP_TX_OP_ROLLBACK = 3
+let REP_TX_OP_SAVEPOINT = 4
+let REP_TX_OP_RELEASE = 5
+let REP_TX_OP_ROLLBACK_TO = 6
+let REP_TX_OP_LOCK_ROW = 7
+let REP_TX_OP_EXEC = 8
+let REP_TX_OP_QUERY = 9
+
+// The value of a TXEND for an attempt that never committed: the program never saw it.
+let REP_TX_VOID = 0 - 1
+// What rep_tx_open returns for such an attempt (a handle is never this low).
+let REP_TX_SKIP = 0 - 4611686018427387904
+
+let REP_TAPE_WORDS = 8192
+
+let mut REP_TAPE = 0
+// 0: no attempt open; 1: an attempt the leader runs against the database; 2: one replayed.
+let mut REP_TX_MODE = 0
+// Live: the words written to the tape; replay: the next word to read.
+let mut REP_TX_POS = 0
+// Replay: the words in the tape.
+let mut REP_TX_END = 0
+// The id of the open attempt: the term of its TXBEGIN times 2^32, plus its index.
+let mut REP_TX_ID = 0
+// The term in which this process opened its live attempt.
+let mut REP_TX_TERM = 0
+// The index of the TXBEGIN this process appended itself, or -1.
+let mut REP_TX_LIVE = 0 - 1
+
+fn rep_tx_boot() {
+    rep_boot()
+    if REP_TAPE != 0 { return }
+    REP_TAPE = rep_map(REP_TAPE_WORDS * 8)
+    REP_TX_LIVE = 0 - 1
+}
+
+fn rep_tape_get(i: i64) -> i64 { *((REP_TAPE + i * 8) as *i64) }
+fn rep_tape_set(i: i64, v: i64) { *((REP_TAPE + i * 8) as *i64) = v }
+
+// The word of `s` at `i`, or 0 outside it; a write outside `s` is dropped.
+fn rep_w_get(s: i64[], i: i64) -> i64 {
+    if i < 0 || i >= s.len { return 0 }
+    s[i]
+}
+
+fn rep_w_put(s: i64[], i: i64, v: i64) {
+    if i >= 0 && i < s.len { s[i] = v }
+}
+
+// The tape as the view the TxLog provider takes.
+fn rep_tape_view() -> i64[] {
+    let t: i64[] = ptr_from_int(REP_TAPE, REP_TAPE_WORDS)
+    t
+}
+
+// The next committed entry this process has not consumed, past the no-ops, consumed; or -1 when
+// the cursor has reached the commit index.
+fn rep_tx_next() -> i64 {
+    for rep_get(REP_F_CURSOR) < rep_get(REP_F_COMMIT) {
+        let cur = rep_get(REP_F_CURSOR)
+        rep_set(REP_F_CURSOR, cur + 1)
+        if rep_e_kind(cur) != REP_E_NOOP { return cur }
+    }
+    0 - 1
+}
+
+// 1 when this replica is the leader and has consumed its whole log: the place where it acts live.
+fn rep_tx_at_head() -> i64 {
+    if rep_get(REP_F_ROLE) == 2 && rep_get(REP_F_CURSOR) == rep_get(REP_F_LOGLEN) { return 1 }
+    0
+}
+
+// Live: one driver call on the tape.
+fn rep_tx_put(op: i64, r: i64, out: i64[], nout: i64) {
+    let p = REP_TX_POS
+    if p + 3 + nout > REP_TAPE_WORDS { rep_fatal(84) }
+    rep_tape_set(p, op)
+    rep_tape_set(p + 1, r)
+    rep_tape_set(p + 2, nout)
+    let mut k = 0
+    for k < nout {
+        rep_tape_set(p + 3 + k, rep_w_get(out, k))
+        k = k + 1
+    }
+    REP_TX_POS = p + 3 + nout
+}
+
+// Live: a call that writes nothing to an `out`.
+fn rep_tx_put0(op: i64, r: i64) {
+    let none: i64[1]
+    rep_tx_put(op, r, none, 0)
+}
+
+// Replay: the result of the next driver call, which must be `op`, with its words copied to out.
+fn rep_tx_take(op: i64, out: i64[], cap: i64) -> i64 {
+    let p = REP_TX_POS
+    if p + 3 > REP_TX_END || rep_tape_get(p) != op { rep_fatal(71) }
+    let n = rep_tape_get(p + 2)
+    let mut k = 0
+    for k < n && k < cap {
+        rep_w_put(out, k, rep_tape_get(p + 3 + k))
+        k = k + 1
+    }
+    REP_TX_POS = p + 3 + n
+    rep_tape_get(p + 1)
+}
+
+fn rep_tx_take0(op: i64) -> i64 {
+    let none: i64[1]
+    rep_tx_take(op, none, 0)
+}
+
+// Replay: the attempt ends; every call of its tape must have been made.
+fn rep_tx_replayed() {
+    if REP_TX_POS != REP_TX_END { rep_fatal(71) }
+    REP_TX_MODE = 0
+}
+
+// The calls an attempt makes between its begin and its end.
+fn rep_tx_in_attempt() {
+    if REP_TX_MODE != 1 && REP_TX_MODE != 2 { rep_fatal(83) }
+}
+
+// Live: this process must still lead in the term it opened the attempt in, or it must not commit.
+fn rep_tx_still_leader(tx: i64) {
+    if rep_get(REP_F_ROLE) != 2 || rep_get(REP_F_TERM) != REP_TX_TERM {
+        rep_drv_tx_rollback(tx)
+        rep_fatal(74)
+    }
+}
+
+// Appends a TXEND of the given value and tape length (in words), and waits until it is committed
+// and consumed. It must come back as the entry this process appended.
+fn rep_tx_append_end(value: i64, words: i64) {
+    let term = rep_get(REP_F_TERM)
+    let at = rep_append(REP_E_TXEND, term, value, words * 8, REP_TAPE)
+    for 1 == 1 {
+        let e = rep_tx_next()
+        if e >= 0 {
+            if e != at || rep_e_kind(e) != REP_E_TXEND || rep_e_term(e) != term { rep_fatal(71) }
+            return
+        }
+        rep_pump(10)
+    }
+}
+
+// Live: the attempt ends with its last call on the tape; the tape goes to the log.
+fn rep_tx_close() {
+    REP_TX_MODE = 0
+    if rep_get(REP_F_ROLE) != 2 || rep_get(REP_F_TERM) != REP_TX_TERM { rep_fatal(74) }
+    rep_tx_append_end(0, REP_TX_POS)
+}
+
+// The attempt whose TXBEGIN is entry idx, already consumed: replayed from its TXEND, resolved
+// when an earlier leader left it open, or run live when this process appended it. Returns the
+// handle of tx_begin, or REP_TX_SKIP for an attempt that never committed.
+fn rep_tx_open(conn: i64, isolation: i64, idx: i64) -> i64 {
+    REP_TX_ID = rep_e_term(idx) * 4294967296 + idx
+    for 1 == 1 {
+        let e = rep_tx_next()
+        if e >= 0 {
+            if rep_e_kind(e) != REP_E_TXEND { rep_fatal(71) }
+            if rep_e_value(e) == REP_TX_VOID { return REP_TX_SKIP }
+            let words = rep_e_len(e) / 8
+            if words > REP_TAPE_WORDS { rep_fatal(84) }
+            let src = rep_e_data(e)
+            let mut k = 0
+            for k < words {
+                rep_tape_set(k, *((src + k * 8) as *i64))
+                k = k + 1
+            }
+            REP_TX_END = words
+            REP_TX_POS = 0
+            REP_TX_MODE = 2
+            let h = rep_tx_take0(REP_TX_OP_BEGIN)
+            if h < 0 { rep_tx_replayed() }
+            return h
+        }
+        if rep_tx_at_head() == 1 && idx == REP_TX_LIVE {
+            REP_TX_LIVE = 0 - 1
+            REP_TX_TERM = rep_get(REP_F_TERM)
+            REP_TX_POS = 0
+            REP_TX_MODE = 1
+            let h = rep_drv_tx_begin(conn, isolation)
+            rep_tx_put0(REP_TX_OP_BEGIN, h)
+            // No transaction was opened: the attempt ends here.
+            if h < 0 { rep_tx_close() }
+            return h
+        }
+        if rep_tx_at_head() == 1 {
+            // An attempt an earlier leader began and never closed: the database knows its fate.
+            let n = tx_log_resolve(conn, REP_TX_ID, rep_tape_view())
+            if n >= 0 {
+                if n + 3 > REP_TAPE_WORDS { rep_fatal(84) }
+                REP_TX_POS = n
+                rep_tx_put0(REP_TX_OP_COMMIT, 0)
+                rep_append(REP_E_TXEND, rep_get(REP_F_TERM), 0, REP_TX_POS * 8, REP_TAPE)
+            } else {
+                rep_append(REP_E_TXEND, rep_get(REP_F_TERM), REP_TX_VOID, 0, 0)
+            }
+        } else {
+            rep_pump(10)
+        }
+    }
+    0
+}
+
+// ---- the `Tx` interface, as the program sees it ---------------------------------------------
+
+fn tx_begin(conn: i64, isolation: i64) -> i64 {
+    rep_tx_boot()
+    if REP_TX_MODE != 0 { rep_fatal(83) }
+    for 1 == 1 {
+        let idx = rep_tx_next()
+        if idx >= 0 {
+            if rep_e_kind(idx) != REP_E_TXBEGIN { rep_fatal(71) }
+            let h = rep_tx_open(conn, isolation, idx)
+            if h != REP_TX_SKIP { return h }
+        } else if rep_tx_at_head() == 1 {
+            REP_TX_LIVE = rep_append(REP_E_TXBEGIN, rep_get(REP_F_TERM), isolation, 0, 0)
+        } else {
+            rep_pump(10)
+        }
+    }
+    0
+}
+
+fn tx_commit(tx: i64) -> i64 {
+    rep_tx_in_attempt()
+    if REP_TX_MODE == 2 {
+        let r = rep_tx_take0(REP_TX_OP_COMMIT)
+        rep_tx_replayed()
+        return r
+    }
+    rep_tx_still_leader(tx)
+    // The record commits with the transaction, or not at all.
+    let mut r = tx_log_record(tx, REP_TX_ID, rep_tape_view(), REP_TX_POS)
+    if r != 0 {
+        rep_drv_tx_rollback(tx)
+    } else {
+        r = rep_drv_tx_commit(tx)
+    }
+    rep_tx_put0(REP_TX_OP_COMMIT, r)
+    rep_tx_close()
+    r
+}
+
+fn tx_rollback(tx: i64) -> i64 {
+    rep_tx_in_attempt()
+    if REP_TX_MODE == 2 {
+        let r = rep_tx_take0(REP_TX_OP_ROLLBACK)
+        rep_tx_replayed()
+        return r
+    }
+    let r = rep_drv_tx_rollback(tx)
+    rep_tx_put0(REP_TX_OP_ROLLBACK, r)
+    rep_tx_close()
+    r
+}
+
+fn tx_savepoint(tx: i64, name: string) -> i64 {
+    rep_tx_in_attempt()
+    if REP_TX_MODE == 2 { return rep_tx_take0(REP_TX_OP_SAVEPOINT) }
+    let r = rep_drv_tx_savepoint(tx, name)
+    rep_tx_put0(REP_TX_OP_SAVEPOINT, r)
+    r
+}
+
+fn tx_release(tx: i64, name: string) -> i64 {
+    rep_tx_in_attempt()
+    if REP_TX_MODE == 2 { return rep_tx_take0(REP_TX_OP_RELEASE) }
+    let r = rep_drv_tx_release(tx, name)
+    rep_tx_put0(REP_TX_OP_RELEASE, r)
+    r
+}
+
+fn tx_rollback_to(tx: i64, name: string) -> i64 {
+    rep_tx_in_attempt()
+    if REP_TX_MODE == 2 { return rep_tx_take0(REP_TX_OP_ROLLBACK_TO) }
+    let r = rep_drv_tx_rollback_to(tx, name)
+    rep_tx_put0(REP_TX_OP_ROLLBACK_TO, r)
+    r
+}
+
+fn tx_lock_row(tx: i64, sql: string, key: i64, mode: i64) -> i64 {
+    rep_tx_in_attempt()
+    if REP_TX_MODE == 2 { return rep_tx_take0(REP_TX_OP_LOCK_ROW) }
+    let r = rep_drv_tx_lock_row(tx, sql, key, mode)
+    rep_tx_put0(REP_TX_OP_LOCK_ROW, r)
+    r
+}
+
+fn tx_exec(tx: i64, sql: string, args: i64[]) -> i64 {
+    rep_tx_in_attempt()
+    if REP_TX_MODE == 2 { return rep_tx_take0(REP_TX_OP_EXEC) }
+    let r = rep_drv_tx_exec(tx, sql, args)
+    rep_tx_put0(REP_TX_OP_EXEC, r)
+    r
+}
+
+// The words a query wrote to `out` are on the tape: a replica replaying gets the same row.
+fn tx_query(tx: i64, sql: string, args: i64[], out: i64[]) -> i64 {
+    rep_tx_in_attempt()
+    if REP_TX_MODE == 2 { return rep_tx_take(REP_TX_OP_QUERY, out, out.len) }
+    let r = rep_drv_tx_query(tx, sql, args, out)
+    rep_tx_put(REP_TX_OP_QUERY, r, out, out.len)
+    r
+}
+
+// The wait between two attempts: only the leader at the head of its log waits; a replica
+// replaying has nothing to wait for.
+fn tx_sleep_ms(ms: i64) -> i64 {
+    if rep_tx_at_head() == 1 { rep_drv_tx_sleep_ms(ms) }
+    0
+}

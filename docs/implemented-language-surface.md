@@ -179,6 +179,7 @@ fn main() -> i64 {
 - `linear type File` (in `x86_64/linux/io.snd`): from `let f: File = fd` on, every path calls `close_fd(f)` exactly once; `read_buf(f, buf, n)` and `write_buf` borrow. Check `fd < 0` BEFORE binding. `fd_stdout()` is in `x86_64/linux/fd.snd`.
 - `money<EUR>`: `+ -` and comparisons within one currency, `*` by an integer; no `/`, no `as`, overflow traps. `money_minor(m)`, `money_from_minor(n)`; division and tax in `any/money.snd`.
 - Transactions (`any/db/tx.snd` + a driver `impl Tx for host {..}` + `use Tx`): `let o = transaction tx in conn isolation serializable retry 3 { .. rollback 2 .. }` commits at the end of the body; `match o { Committed => .., RolledBack(c) => .., Exhausted => .., Failed(c) => .. }`. No `return` or `spawn` inside.
+- Replicated mode (`sondc app.snd --replicas=h1:7000,h2:7000,h3:7000`): the program reaches the outside only through `rep_accept`/`rep_read`/`rep_write`/`rep_close`, `rep_time_ns()`, `rep_random()` and `rep_read_file(path, buf, cap)`; with `use Tx` it also needs `include "any/db/tx_log.snd"` and `use TxLog`.
 - `let mut stock = 10` at module level, then `on change stock(old, new) { .. }` runs when a write changes it (`on write` on every write).
 
 ## Contracts (proven at compile time)
@@ -332,6 +333,14 @@ match o { Committed => .., RolledBack(c) => .., Exhausted => .., Failed(c) => ..
 - Refused in a body: `return`, or `break`/`continue` leaving it or a savepoint (E2221); `rollback to` outside its savepoint (E2222); assigning a name declared outside the body (E2224); `spawn`, `par`, `graph`, `fork` (E2226); a query literal that already locks (E2228).
 - `transaction`, `savepoint`, `rollback`, `after`, `commit`, `update`, `nowait`, `skip`, `locked` are contextual: they stay usable as names.
 - Not yet: E2225 (irreversible effects), E2227/E2229 (lock escape and order), a PostgreSQL driver.
+- In replicated mode (RFC-0018, `--replicas`) a program with `use Tx` also includes `any/db/tx_log.snd` and has `use TxLog` with a provider (refused otherwise). The leader runs each attempt against the database and records its id and what its body read in `sond_tx_log`, inside the attempt, before COMMIT; the followers replay it from the log without the database. A new leader asks the database (`tx_log_resolve`) about an attempt its predecessor left open: committed, it is not run again; not committed, it runs again under a new id. A program never calls `tx_log_*` itself.
+
+### Replicated mode (RFC-0018)
+
+`sondc app.snd --replicas=a:7000,b:7000,c:7000 -o app`; each replica runs with `SOND_REPLICA_ID` and `SOND_REPLICA_DIR`.
+
+- Inputs and outputs go through the runtime's interceptors only: `rep_listen`, `rep_accept`, `rep_read`, `rep_write`, `rep_close`, `rep_bytes(n)` for buffers, `rep_time_ns()` (the wall clock), `rep_random()` (64 random bits) and `rep_read_file(path, buf, cap)` (the file from its start, at most 64 KiB). The leader performs each one and logs its result; a replica replaying the log gets the logged result: the same time, the same bits, the same bytes, whatever the file holds by then.
+- Refused: `spawn`, `par`, `fork`; a `syscall`, `print` or `write` the program reaches, also inside a port provider it `use`s; a flow from an `unreplicated` variable into replicated state.
 
 ## Expressions
 
